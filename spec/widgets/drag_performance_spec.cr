@@ -78,7 +78,7 @@ describe "Drag-and-drop performance" do
       CrymbleUI::LayerRenderer.reset_frame_counters
       renderer.mouse_move(start_x, y)
       renderer.render_frame(app)
-      total_recollects += CrymbleUI::LayerRenderer.frame_layer_recollect_count
+      total_recollects += CrymbleUI::LayerRenderer::FrameCounters.frame_layer_recollect_count
     end
 
     # Key assertion: layer recollection should NOT happen on every target change.

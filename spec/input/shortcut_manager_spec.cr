@@ -1,6 +1,7 @@
 require "../spec_helper"
 require "../../src/input/shortcut_manager"
 require "../../src/core/widget"
+require "../../src/widgets/menu_item"
 
 describe CrymbleUI::ShortcutManager do
     describe "#register and #handle_key_event" do
@@ -15,13 +16,8 @@ describe CrymbleUI::ShortcutManager do
 
             # Simulate Ctrl+S key press
             event = SF::Event::KeyPressedEvent.new
-            {% if flag?(:darwin) %}
-                event.system = true
-                event.control = false
-            {% else %}
-                event.control = true
-                event.system = false
-            {% end %}
+            event.control = true
+            event.system = false
             event.alt = false
             event.shift = false
             event.code = SF::Keyboard::S
@@ -43,11 +39,7 @@ describe CrymbleUI::ShortcutManager do
 
             # Simulate Ctrl+N (not registered)
             event = SF::Event::KeyPressedEvent.new
-            {% if flag?(:darwin) %}
-                event.system = true
-            {% else %}
-                event.control = true
-            {% end %}
+            event.control = true
             event.alt = false
             event.shift = false
             event.code = SF::Keyboard::N
@@ -76,13 +68,8 @@ describe CrymbleUI::ShortcutManager do
 
             # Simulate Ctrl+F with panel active
             event = SF::Event::KeyPressedEvent.new
-            {% if flag?(:darwin) %}
-                event.system = true
-                event.control = false
-            {% else %}
-                event.control = true
-                event.system = false
-            {% end %}
+            event.control = true
+            event.system = false
             event.alt = false
             event.shift = false
             event.code = SF::Keyboard::F
@@ -105,11 +92,7 @@ describe CrymbleUI::ShortcutManager do
 
             # Simulate Ctrl+S with a panel active (but panel doesn't have ^S)
             event = SF::Event::KeyPressedEvent.new
-            {% if flag?(:darwin) %}
-                event.system = true
-            {% else %}
-                event.control = true
-            {% end %}
+            event.control = true
             event.alt = false
             event.shift = false
             event.code = SF::Keyboard::S
@@ -138,5 +121,19 @@ describe CrymbleUI::ShortcutManager do
 
             result2.should be_false  # Conflict detected
         end
+    end
+
+    # A widget collected while it was still entered (its tree dropped whole, no leave) leaves nothing behind: the shown
+    # shortcuts are a weak table that sweeps its gone widgets as it grows (amortised O(1) per enter). The later widgets
+    # are MenuItems, another size than the collected Buttons, so none takes over a gone one's address (and its entry).
+    # Mutations: key the table by the plain object_id (it holds the Buttons alive); no sweep - both 2000.
+    it "lets go of the shown shortcuts of collected widgets" do
+        manager = CrymbleUI::ShortcutManager.new
+        1000.times { manager.enter(CrymbleUI::Button.new("x", shortcut: "Ctrl+K")) }
+        GC.collect
+        kept = Array.new(1000) { CrymbleUI::MenuItem.new("y", shortcut: "Ctrl+J").tap { |item| manager.enter(item) } }
+        manager.shown_size.should be < 1100
+        kept.each { |item| manager.leave(item) }
+        manager.shown_size.should be < 100
     end
 end

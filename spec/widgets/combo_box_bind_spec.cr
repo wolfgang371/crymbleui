@@ -3,6 +3,7 @@ require "../../src/testing/test_renderer"
 require "../../src/widgets/combo_box"
 require "../../src/widgets/window"
 require "../../src/layout/vstack"
+require "../../src/testing/driver"
 
 # Two-way Source binding: a caller-owned Source(Int32) handed to a ComboBox via bind: becomes its
 # selected-INDEX cell — a pick writes the Source directly (no callback, no rebuild), and every combo
@@ -80,7 +81,7 @@ describe "ComboBox two-way Source binding (bind:)" do
     app.find("a").not_nil!.as(CrymbleUI::ComboBox).select_and_close(2, ITEMS[2])
     src.get.should eq(2)
 
-    app.rebuild # build() re-runs → NEW ComboBox adopts the SAME src (reconcile:true carry is a no-op)
+    app.rebuild # build() re-runs → the NEW ComboBox adopts the SAME src (it was passed again)
 
     reconciled = app.find("a").not_nil!.as(CrymbleUI::ComboBox)
     reconciled.selected_index.should eq(2) # index persisted (adopted, not reseeded to 0)
@@ -116,5 +117,99 @@ describe "ComboBox two-way Source binding (bind:)" do
     expect_raises(ArgumentError, /index-only/) do
       CrymbleUI::ComboBox.new(ITEMS, selected: 1, bind: src)
     end
+  end
+end
+
+# A rebuild that REBINDS the combo to another row's cell, or drops bind:, through the app as a user acts.
+# A reconciled field that holds a caller's cell is never carried: the current build's cell, or its build value,
+# wins (docs/REACTIVITY.md, bind:).
+private class RebindApp < CrymbleUI::App
+  getter rows : Array(CrymbleUI::Source(Int32))
+  property row = 0
+  property bound = true
+
+  def initialize(@rows)
+    super()
+  end
+
+  def build : CrymbleUI::Widget
+    window = CrymbleUI::Window.new("Rebind", 400, 300)
+    stack = CrymbleUI::VStack.new
+    stack.add_child(@bound ? CrymbleUI::ComboBox.new(ITEMS, bind: @rows[@row], id: "rb") : CrymbleUI::ComboBox.new(ITEMS, id: "rb"))
+    window.add_child(stack)
+    window
+  end
+end
+
+private def rb_rebuild(driver) : Nil
+  driver.app.request_rebuild
+  driver.settle
+end
+
+private def rb_open(driver) : CrymbleUI::ComboBox
+  combo = driver.find("rb").as(CrymbleUI::ComboBox)
+  click_on(driver.app, combo)
+  driver.settle
+  combo
+end
+
+private def rb_pick(driver, combo : CrymbleUI::ComboBox, index : Int32) : Nil
+  click_on(driver.app, combo.current_popup.not_nil!.item_widgets[index])
+  driver.settle
+end
+
+describe "ComboBox bind: across a rebuild that rebinds it" do
+  it "writes a pick into the row it is bound to now, when both rows held the same value" do
+    a, b = CrymbleUI::Source(Int32).new(0), CrymbleUI::Source(Int32).new(0)
+    app = RebindApp.new([a, b])
+    driver = CrymbleUI::Testing::Driver.new(app, 400, 300)
+    app.row = 1
+    rb_rebuild(driver)
+    rb_pick(driver, rb_open(driver), 2)
+    {a.get, b.get}.should eq({0, 2}) # it wrote into the old row's cell
+  end
+
+  it "writes into the new row when the rebind happens while the list is open" do
+    a, b = CrymbleUI::Source(Int32).new(0), CrymbleUI::Source(Int32).new(0)
+    app = RebindApp.new([a, b])
+    driver = CrymbleUI::Testing::Driver.new(app, 400, 300)
+    combo = rb_open(driver)
+    app.row = 1
+    rb_rebuild(driver)
+    rb_pick(driver, driver.find("rb").as(CrymbleUI::ComboBox), 2)
+    {a.get, b.get}.should eq({0, 2})
+  end
+
+  it "DECISION: a combo whose app drops bind: starts from its build value, and leaves the old cell alone" do
+    a = CrymbleUI::Source(Int32).new(0)
+    app = RebindApp.new([a])
+    driver = CrymbleUI::Testing::Driver.new(app, 400, 300)
+    rb_pick(driver, rb_open(driver), 2)
+    a.get.should eq(2) # instrument: the bound pick landed
+
+    app.bound = false
+    rb_rebuild(driver)
+    driver.find("rb").as(CrymbleUI::ComboBox).selected_value.should eq(ITEMS[0]) # its own build value
+    rb_pick(driver, rb_open(driver), 1)
+    a.get.should eq(2) # the app let go of that cell
+  end
+
+  it "writes the new row when the rows held different values (control)" do
+    a, b = CrymbleUI::Source(Int32).new(0), CrymbleUI::Source(Int32).new(1)
+    app = RebindApp.new([a, b])
+    driver = CrymbleUI::Testing::Driver.new(app, 400, 300)
+    app.row = 1
+    rb_rebuild(driver)
+    rb_pick(driver, rb_open(driver), 2)
+    {a.get, b.get}.should eq({0, 2})
+  end
+
+  it "keeps an unbound combo's pick across a rebuild (control)" do
+    app = RebindApp.new([CrymbleUI::Source(Int32).new(0)])
+    app.bound = false
+    driver = CrymbleUI::Testing::Driver.new(app, 400, 300)
+    rb_pick(driver, rb_open(driver), 2)
+    rb_rebuild(driver)
+    driver.find("rb").as(CrymbleUI::ComboBox).selected_value.should eq(ITEMS[2])
   end
 end

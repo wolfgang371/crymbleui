@@ -85,7 +85,7 @@ describe "VirtualMatrix cell drag-and-drop" do
         app.drag_manager.state.phase.should_not eq(CrymbleUI::DragPhase::Idle)
 
         # drag_source_cell should be set
-        matrix.@drag_source_cell.should_not be_nil
+        matrix.drag_source_cell.should_not be_nil
 
         # Move past drag threshold (5px)
         renderer.mouse_move(80.0, 56.0)

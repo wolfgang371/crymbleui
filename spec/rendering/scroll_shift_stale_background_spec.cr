@@ -116,7 +116,9 @@ describe "RecursiveGrid inside a ScrollView" do
     layer.buffer_origin.y.should_not eq(origin_before)   # instrument: the buffer really recentered
     layer.scroll_offset.y.should eq(offset_at_bottom)    # instrument: same offset as the first read
 
-    # Same offset, same content: the cell colour must still be there.
+    # Same offset, same content: the cell colour must still be there. The 10 % tolerance stays: reads from different
+    # buffer origins are not pixel-equal by construction. The hole itself is caught under -Dcache_validation, where this
+    # file runs in the cache-coherency gate and the validator fails the frame that diverges.
     cell_pixels.call.should be >= (after_first_descent * 9 // 10)
   end
 end

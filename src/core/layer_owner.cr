@@ -16,9 +16,9 @@ module CrymbleUI
   # class MyPopup < Widget
   #   include LayerOwner
   #
-  #   def initialize(...)
-  #     super(...)
-  #     @internal_layer = Layer.new("popup_#{id}", Rect.zero, z_index: 1000, owner_widget: self)
+  #   def perform_layout(constraints, position)
+  #     @internal_layer ||= Layer.new("popup_#{id}", Rect.zero, z_index: 1000, owner_widget: self) # lazily
+  #     ...
   #   end
   # end
   # ```
@@ -43,16 +43,13 @@ module CrymbleUI
   # 3. Layer widgets must populate layer.widgets in perform_layout
   #
   module LayerOwner
-    # Internal layer storage (can be nil for conditional layer ownership)
-    # Widgets that always have a layer should create it in initialize()
-    # Widgets with conditional layers (MenuBar) create in perform_layout()
+    # Internal layer storage (can be nil for conditional layer ownership). Created lazily, at first layout
+    # (`@internal_layer ||= Layer.new(...)` in perform_layout), never in initialize(): the successor of a rebuild
+    # takes its predecessor's layer.
     #
-    # @[Reconcile]: carry the layer (with its backend + rendered state) across a rebuild instead of
-    # discarding the fresh Layer.new the new instance built in initialize — so the reconciled layer is
-    # NOT first_render? and its pixels survive (the keystone for a cheap rebuild). Mirrors the existing
-    # VirtualMatrix content_layer reconcile. Widget#copy_state_from re-points owner_widget to the new
-    # instance afterwards (a stale owner breaks in_tree?/bounds).
-    @[Reconcile]
+    # Carried across a rebuild by the own-layer rule (Widget#auto_copy_reconcile_properties: a Layer ivar the old
+    # widget owns goes to its successor, by type), with its backend and record: a rebuild with nothing changed
+    # repaints nothing. Created lazily (assert_no_constructor_layer), never in the constructor.
     @internal_layer : Layer?
 
     # Expose internal layer for renderer
@@ -61,8 +58,8 @@ module CrymbleUI
       @internal_layer
     end
 
-    # Pull-based bounds: compute the correct bounds for a given layer.
-    # Override in each LayerOwner to return the appropriate bounds.
+    # Pull-based bounds: compute the correct bounds for a given layer - over Widget's default (the rect set on
+    # the layer, for an owner that is no LayerOwner). Override in each LayerOwner to return the appropriate bounds.
     #
     # In CONTENT space - where the widget is laid out (absolute_bounds). The layer derives where it is
     # composited (Layer#bounds: minus the enclosing scroll) and paints its widgets relative to this, so an
@@ -70,12 +67,6 @@ module CrymbleUI
     # twice (content drawn a scroll away after the next repaint).
     def compute_bounds_for_layer(layer : Layer) : Rect
       absolute_bounds
-    end
-
-    # Pull-based scale: the factor `layer`'s content is drawn at, about its content rect's origin
-    # (Layer#render_scale). 1.0 - only a fitted scales what it holds.
-    def compute_scale_for_layer(layer : Layer) : Float64
-      1.0
     end
 
     # Layer-owning widgets must not skip layout.
@@ -89,22 +80,10 @@ module CrymbleUI
       super
     end
 
-    # Convenience method to check if this widget currently owns a layer
-    def has_layer? : Bool
-      !layer.nil?
-    end
-
     # Convenience method to get layer (raises if nil)
     # Use when you know the layer exists
     def layer! : Layer
       layer || raise "Layer not initialized for #{self.class.name}"
-    end
-
-    # === ANCESTOR NOTIFICATION CALLBACKS ===
-    # Called when an ancestor panel was raised (bring-to-front): repaint what it needs to. Order is not this
-    # callback's business - Layer.composite_order follows the panel's z.
-    def on_ancestor_raised
-      # Default: no-op
     end
   end
 end

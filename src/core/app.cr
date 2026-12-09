@@ -1,33 +1,155 @@
+require "weak_ref"
+require "./weak_key"
 require "./widget"
 require "./drag_manager"
 require "./overlay"
 require "../dsl/builder"
 
 module CrymbleUI
+  # What a Display error report is about, so an app can tell them apart (embrace adds where to report a defect):
+  # a frame that raised and was recovered from, geometry a gate could not paint, or a defect in the build itself
+  # (a miscompile the renderer detected). App#on_display_error receives it with report_display_error's message.
+  enum DisplayErrorKind
+    Frame
+    Unpaintable
+    Defect
+  end
+
+  # THE LIVE APPS - the one registry of the trees an App holds: every App that installed a root (App#root=), by weak
+  # reference - an App nothing else holds is gone, and so is its tree. Keyed by WeakKey (a dead entry's key may be
+  # reused: a live entry is the same object). Each entry carries the tick of its last root write, so a judgement can
+  # ask for the Apps noted since a mark (the surface census: each example's own). A module, not App's class variable:
+  # each App subclass would get its own copy of that.
+  module LiveApps
+    @@live = {} of UInt64 => {WeakRef(App), UInt64}
+    @@tick = 0_u64
+    @@building = 0 # Apps inside their build() now (one inside another's: a build that rebuilds another App)
+    # The roots the Apps hold, by WeakKey (weakly: a root nothing else holds is gone) - Widget#in_live_tree?'s answer
+    @@roots = {} of UInt64 => WeakRef(Widget)
+    # The widgets showing a shortcut that a running build's adds brought into its tree (Widget#join_live_own): no live
+    # tree until its install registers them (join_built)
+    @@built = [] of Widget
+
+    # Runs an App's build(): while any App is inside one, a tree is made that no App holds yet
+    def self.building(&)
+      @@building &+= 1
+      begin
+        yield
+      ensure
+        @@building &-= 1
+      end
+    end
+
+    # Whether some App is inside its build() - its tree made, not yet installed: no sweep may judge it
+    def self.building? : Bool
+      @@building > 0
+    end
+
+    # `widget` shows a shortcut and came into a build's tree (Widget#join_live_own)
+    def self.built(widget : Widget) : Nil
+      @@built << widget
+    end
+
+    # An App installed a tree (App#root=): what came into trees no App held registers where it is in the live tree now -
+    # O(built * depth), what came in. One a build still running made (a build inside another's) waits for that build's
+    # install; the rest is in no live tree (a widget the reconcile left out, a kept one the build moved into a detached
+    # container) and lets go: it may have been registered before the build moved it, and no leave runs while a build
+    # moves (Widget#live_moves?). If it joins later, the add that brings it in registers it.
+    def self.join_built : Nil
+      return if @@built.empty?
+      manager = Widget.shortcut_manager?
+      @@built.reject! do |widget|
+        if widget.in_live_tree?
+          manager.try &.enter(widget)
+          true
+        elsif building?
+          false
+        else
+          manager.try &.leave(widget)
+          true
+        end
+      end
+    end
+
+    # `app` wrote its root (App#root=), `old` the one it replaced. O(1).
+    def self.note(app : App, root : Widget, old : Widget?) : Nil
+      @@tick &+= 1
+      @@live[WeakKey.of(app)] = {WeakRef(App).new(app), @@tick}
+      old.try { |o| @@roots.delete(WeakKey.of(o)) unless o.same?(root) }
+      @@roots[WeakKey.of(root)] = WeakRef(Widget).new(root)
+    end
+
+    # `app` was released (App#release): it holds no live tree any more, its `root` none. O(1).
+    def self.forget(app : App, root : Widget) : Nil
+      @@live.delete(WeakKey.of(app))
+      @@roots.delete(WeakKey.of(root))
+    end
+
+    # Whether `widget` is a root an App holds now (THE LIVE TREE's top: Widget#in_live_tree?). O(1).
+    def self.root?(widget : Widget) : Bool
+      @@roots[WeakKey.of(widget)]?.try(&.value).same?(widget)
+    end
+
+    # A mark: the Apps noted after it are roots(since: mark)'s
+    def self.mark : UInt64
+      @@tick
+    end
+
+    # The roots the live Apps hold now - of the Apps noted after `since` (pruning the Apps that are gone)
+    def self.roots(since : UInt64 = 0_u64) : Array(Widget)
+      @@live.reject! { |_, entry| entry[0].value.nil? }
+      @@roots.reject! { |_, root| root.value.nil? }
+      roots = [] of Widget
+      @@live.each_value do |ref, tick|
+        next unless tick > since
+        ref.value.try(&.root).try { |root| roots << root }
+      end
+      roots
+    end
+  end
+
   # Base class for Crystal UI applications
   # Users extend this and implement build() to create their UI
   abstract class App
     include DSL::BuilderMethods
 
-    # Root widget of the application
-    getter root : Widget?
+    # Root widget of the application. Written only by root= (a lint in instrument_tripwires_spec holds it).
+    getter root : Widget? = nil
+
+    # THE ONE ROOT WRITE: the App holds this tree from now on, and LiveApps knows it (the rebuild's sweep and the surface
+    # census judge trees by the roots LiveApps knows): it is THE LIVE TREE, and what waited for it joins it (a build
+    # made it while no App held it: the shortcuts its adds brought in waited - LiveApps.join_built - and a holder of the
+    # keyboard in it is back). An App with no root yet holds no tree: nothing to note before. The root it replaces
+    # leaves before (install_root) or after (rebuild: its dispose).
+    private def root=(root : Widget) : Nil
+      old = @root
+      @root = root
+      LiveApps.note(self, root, old)
+      Widget.focus_manager?.try &.note_rejoined(root)
+      LiveApps.join_built
+    end
 
     # Callback for exceptions during event handling (set by app for statusbar warnings)
     property on_event_exception : Proc(String, Nil)? = nil
 
-    # Instrumentation: Track rebuild calls (for testing)
-    @@rebuild_count : Int32 = 0
+    # Display errors with their kind and, for a defect, the details to report (the short message names none).
+    # When it is not set, report_display_error falls back to on_event_exception with the message alone.
+    property on_display_error : Proc(String, DisplayErrorKind, String?, Nil)? = nil
+
+    # App's counters (CounterSet: a namespace module, so every App subclass's rebuild bumps the one copy). Cumulative
+    # and wrapping (`&+=`).
+    module Counters
+      class_property rebuild_count : Int32 = 0 # rebuild() calls
+
+      include CounterSet
+    end
 
     def self.rebuild_count : Int32
-      @@rebuild_count
+      Counters.rebuild_count
     end
 
     def self.reset_rebuild_count
-      @@rebuild_count = 0
-    end
-
-    def self.class_var_increment_rebuild_count
-      @@rebuild_count += 1
+      Counters.rebuild_count = 0
     end
 
     # Hover tracking (which widget is currently under the mouse)
@@ -37,10 +159,9 @@ module CrymbleUI
     # The panel in front takes the keyboard at the next frame (settle_keyboard)
     @enter_front_pending : Bool = false
 
-    # Cheap-rebuild staleness: set at the end of rebuild(), consumed by the renderer AFTER prepare_layout
-    # (once layer.widgets is repopulated) to run the per-layer content-staleness assessment
-    # (LayerRenderer#assess_rebuild_staleness). One-shot; replaces the old unconditional post-rebuild
-    # blanket clear so an unchanged layer keeps its carried buffer instead of full-re-rendering.
+    # Set at the end of rebuild(), consumed by the renderer AFTER prepare_layout (once layer.widgets is
+    # repopulated): every active layer is marked for a pass (LayerRenderer#mark_active_layers), whose record diff
+    # repaints only what changed - an unchanged layer keeps its carried buffer. One-shot.
     property rebuild_needs_assessment : Bool = false
 
     # Request a DSL rebuild on the next frame.
@@ -51,7 +172,7 @@ module CrymbleUI
     # on in place - embrace's per-cell write, whose rebuild only refreshes the OTHER views of the
     # data. Such a request is applied at the end of the batch, like any rebuild, without ending it:
     # a script typing into a grid would otherwise pay a rebuild per committed cell.
-    def request_rebuild(blocks_input : Bool = true)
+    def request_rebuild(blocks_input : Bool = true) : Nil
       @needs_rebuild = true
       @frame_before_input = true if blocks_input
       @root.try &.mark_needs_layout  # layout needed after rebuild
@@ -94,7 +215,38 @@ module CrymbleUI
     # Every registered widget is flushed even if one raises - one failure must not strand the others'
     # work behind a lowered barrier - and the first failure is raised after the last. What it means is
     # the renderer's to say, as for any frame: SFMLRenderer reports it, TestRenderer lets it out.
+    #
+    # Also true when a hover derivation is owed (hover_owed?: a grid's scroll served after this frame's derivation): the
+    # next frame derives it.
     def finish_frame : Bool
+      ran = false
+      begin
+        ran = flush_input_work
+      ensure # a flusher that raised must not keep a released holder the keyboard into the next input
+        released = reconcile_released_keyboard
+      end
+      ran || released || hover_owed?
+    end
+
+    # The keyboard's holder is out of its tree at the frame's end (Widget#release_own - a grid scrolled out the cell
+    # whose open list held it, a flush released it, its panel or a stack around it was removed): the keyboard is
+    # reconciled before the next input, as after a rebuild (reconcile_keyboard). True: it moves - the holder is out
+    # of its tree, and nothing placed the keyboard since (a list that handed it back to its box leaves nothing to do:
+    # FocusManager#holder_left? is false then).
+    private def reconcile_released_keyboard : Bool
+      return false unless (fm = Widget.focus_manager?) && fm.holder_left? && (root = @root)
+      reconcile_keyboard(fm, root)
+      true
+    end
+
+    # The keyboard reconciled to `root` (FocusManager#reconcile_focus, the rule for a cut chain): when it dropped out
+    # of a panel, the panel now in front takes it
+    private def reconcile_keyboard(fm : FocusManager, root : Widget) : Nil
+      enter_front_panel if fm.reconcile_focus(root)
+    end
+
+    # The registered widgets' structural work (finish_frame)
+    private def flush_input_work : Bool
       return false if @input_flushers.empty?
       flushers = @input_flushers
       @input_flushers = Set(Widget).new
@@ -123,10 +275,16 @@ module CrymbleUI
       end
     end
 
-    # A frame that raised was recovered from: `message` (the renderer already wrote the backtrace to STDERR) goes to
-    # on_event_exception (embrace: the status bar). Without one, nothing more to say.
-    def report_display_error(message : String) : Nil
-      @on_event_exception.try(&.call(message))
+    # A Display error the renderer recovered from - a frame that raised, geometry it could not paint, or a defect of
+    # the build it detected (`kind`; a defect brings `details`, what to report). The renderer already wrote the
+    # backtrace or the fault to STDERR. To on_display_error when set, else `message` alone to on_event_exception
+    # (embrace: the status bar). Without either, nothing more to say.
+    def report_display_error(message : String, kind : DisplayErrorKind = :frame, details : String? = nil) : Nil
+      if handler = @on_display_error
+        handler.call(message, kind, details)
+      else
+        @on_event_exception.try(&.call(message))
+      end
     end
 
     @input_flushers = Set(Widget).new
@@ -138,7 +296,13 @@ module CrymbleUI
     @frame_before_input = false
 
     @hovered_widget : Widget? = nil
+    # The pointer: where the last move (outside a gesture) or wheel was reported, nil before the first
     @last_mouse_position : Vec2? = nil
+    # What the hover was last derived from (update_hover): the pointer and the versions of what can move the geometry
+    # under it without a layout of the root - a widget laid out again in place, a scroll a hit test reads
+    @hover_derived_from : {Vec2?, UInt64, UInt64}? = nil
+    # The root was laid out or the front panel changed while a button was held: a derivation the gesture's end owes
+    @hover_owed : Bool = false
 
     # Get the currently hovered widget (ImGui-style API)
     def hovered_widget : Widget?
@@ -198,17 +362,23 @@ module CrymbleUI
       end
     end
 
-    # Mouse drag tracking
-    @mouse_down : Bool = false
+    # The gesture in progress: the button that pressed it (nil: none), the widget it pressed (nil when the press hit
+    # nothing) and where the pointer was last seen during it
+    @pressed_button : MouseButton? = nil
     @mouse_down_widget : Widget? = nil
+    @gesture_point : Vec2 = Vec2.zero
 
     # Drag-and-drop manager
     @drag_manager : DragManager = DragManager.new
 
-    # During a rebuild: the widgets the gesture in progress holds (the pressed one, the drag's) and their
-    # ancestors, each mapped to the new widget reconcile copied its state into, and whether that pairing was
-    # by id.
-    @counterparts = {} of UInt64 => {Widget, Bool}
+    # During a rebuild: the widgets the gesture in progress holds (the pressed one, the drag's), each mapped to the
+    # new widget reconcile copied its state into (to itself while unpaired).
+    @counterparts = {} of Widget => Widget
+
+    # During a rebuild: every widget of the old tree, taken before build() - a new child found in it is a widget the
+    # app kept across builds. It holds the old widgets alive until reconcile ends, so a freed address can never
+    # come back as a new widget's (identity: Widget's == is Reference's, its hash its creation serial - StableHash).
+    @old_tree = Set(Widget).new
 
     # Get the drag manager (for layer rendering)
     def drag_manager : DragManager
@@ -220,22 +390,8 @@ module CrymbleUI
 
     # Callback to quit the application (set by renderer)
     @quit_callback : Proc(Nil)? = nil
-    @needs_composite_only : Bool = false
 
     def initialize
-      @root = nil
-    end
-
-    # Request compositor-only frame (no layer render needed).
-    # Use for visibility toggles (opacity changes) that don't change content.
-    def request_composite
-      @needs_composite_only = true
-    end
-
-    def needs_composite_only? : Bool
-      res = @needs_composite_only
-      @needs_composite_only = false
-      res
     end
 
     # Request application quit (closes the window)
@@ -258,7 +414,9 @@ module CrymbleUI
     # Overlay primitives drawn directly to the window after all layers
     # Override in subclasses for splash screens, overlays, etc.
     # Receives window dimensions; primitives use absolute screen coordinates. Drawn straight to the
-    # window, with no clip stack: a PushClip/PopClip raises WindowDirectClipError.
+    # window, as handed, with no clip stack: a PushClip/PopClip raises WindowDirectClipError. Place their
+    # edges on whole pixels (PixelSnap.snap a centred position): on the window a pixel centre exactly on
+    # an edge is decided by the GL implementation, and drivers - and the web canvas - disagree.
     def overlay_primitives(window_width : Float64, window_height : Float64) : Array(DrawPrimitive)?
       nil
     end
@@ -289,7 +447,9 @@ module CrymbleUI
                     @{{declaration.var}}
                 end
 
-                def {{declaration.var}}=(value : {{declaration.type}})
+                # Nil, so `-> { self.x = v }` is a Proc(Nil) itself: a setter leaks no counter into the callbacks
+                # that end in one.
+                def {{declaration.var}}=(value : {{declaration.type}}) : Nil
                     @{{declaration.var}} = value
                     # Request rebuild — app state changed, DSL tree needs updating
                     request_rebuild
@@ -327,6 +487,12 @@ module CrymbleUI
 
     # Build the application UI (abstract - users implement this)
     # Should return the root widget
+    #
+    # A widget the build keeps (memoized in the App) may move between parents within one build. A kept widget that
+    # a build leaves out of every tree is disposed when the rebuild (or build_tree) ends - its children and links
+    # dropped - and is dead: a later build that adds it again raises. Keep it in every build, or build a new instance.
+    # One the build moves into a container outside the tree (one the App holds) is not disposed: it leaves the live
+    # tree (its shown shortcut goes: LiveApps.join_built) and may come back.
     abstract def build : Widget
 
     # Called once, when the app starts running: the renderer (and its scheduler, focus and shortcut
@@ -363,18 +529,43 @@ module CrymbleUI
 
     # Build and set the widget tree
     def build_tree
-      # Clear shortcuts before rebuilding to avoid duplicates. Skipped before the renderer installs the
-      # manager (first build); a real error from clear() now propagates instead of being swallowed by a
-      # blanket rescue. Shortcuts re-register as widgets are created.
-      Widget.shortcut_manager?.try(&.clear)
+      # Drop the app's shortcut actions before the build registers them again (the shortcuts widgets show follow
+      # their widgets). Skipped before the renderer installs the manager (first build).
+      Widget.shortcut_manager?.try(&.clear_actions)
 
-      install_root(build())
+      install_root(LiveApps.building { build() })
+    end
+
+    # The app is done with: its tree leaves for good, as a root build_tree replaces does (Widget#leave_tree) - its
+    # root disposed, its window's overlays closed, its layers released with the widgets standing on them, so nothing
+    # of it stays a dependent of the global theme and zoom Sources. The root stays the app's, dead; a second release
+    # finds nothing left. A released app holds no live tree (LiveApps forgets it), even when a hook of its raises - the
+    # raise goes on after.
+    def release : Nil
+      # once: a released app is no live one - a release a hook made raise is not run again (its tree is half told)
+      return unless (root = @root) && LiveApps.root?(root)
+      begin
+        root.leave_tree(terminal: true)
+      ensure # released whatever an app's hook raised in its leave
+        LiveApps.forget(self, root)
+      end
     end
 
     # Make `root` the app's tree as a first build does: its open panels count as seen (no raise), and the front
     # one takes the keyboard at the next frame, as any panel the app opens does - launch is an opening.
     protected def install_root(root : Widget) : Nil
-      @root = root
+      # A root it replaces leaves the app's tree for good, as a rebuild's old tree does (Widget#leave_tree): what the
+      # new tree did not take is disposed - dead, like a rebuild's left-out (see #build) - and its layers released; a
+      # window's overlays with it (Window#release_own)
+      @root.try do |old|
+        next if old.same?(root)
+        old.leave_tree(terminal: true, keep: root)
+      end
+      self.root = root
+      # the tree comes in whole - one a build made, or one installed as it is (made outside any build: no add queued
+      # what it shows): what it shows registers (idempotent for what the build queued). O(tree), what came in, once.
+      root.join_live_subtree
+      Widget.shortcut_manager?.try &.check_duplicates(root) # its actions meet what it shows, once
       root.find_all_panels.each { |panel| panel.seen_open = !panel.closed }
       enter_front_panel if root.find_topmost_panel
     end
@@ -419,38 +610,41 @@ module CrymbleUI
         end
       {% end %}
 
-      # Use explicit class reference to avoid subclass variable shadowing
-      CrymbleUI::App.class_var_increment_rebuild_count
+      Counters.rebuild_count &+= 1
 
-      # Clear shortcuts before rebuilding to avoid duplicates; a real error from clear() propagates
-      # (no blanket rescue). Shortcuts re-register as widgets are created.
-      Widget.shortcut_manager?.try(&.clear)
+      # Drop the app's shortcut actions before the build registers them again; the shortcuts widgets show follow
+      # their widgets (the old tree's leave with it, below: dispose_subtree)
+      Widget.shortcut_manager?.try(&.clear_actions)
 
       old_root = @root
 
       # The widgets a gesture in progress holds (the pressed one - crucial for e.g. scrollbar scrolling - and
-      # the drag's), with their ancestors: reconcile records what it pairs each with, and they are handed on
-      # after it.
+      # the drag's): reconcile records what it pairs each with, and they are handed on after it.
       @counterparts.clear
       held = @drag_manager.held_widgets
       @mouse_down_widget.try { |w| held << w }
-      held.each do |widget|
-        node = widget
-        while node
-          @counterparts[node.object_id] ||= {node, false}
-          node = node.parent
-        end
-      end
+      held.each { |widget| @counterparts[widget] ||= widget }
+      # The open anchored popups: each goes on from its anchor's successor (carry_popups) - an anchor is held, so
+      # reconcile records what it pairs it with
+      anchored = open_anchored(old_root)
+      anchored.try &.each { |popup| popup.anchor.try { |anchor| @counterparts[anchor] ||= anchor } }
+
+      # The old tree, before build() can move a kept widget out of it (add_child takes it from its old list). Within one
+      # build a kept widget may move between parents; one the build leaves out is disposed below and dead (see #build).
+      @old_tree.clear
+      old_root.try { |root| collect_old_tree(root) }
 
       # Build new tree
-      new_root = build()
+      new_root = LiveApps.building { build() }
 
       # Reconcile old and new trees. A panel open now that was not at the last rebuild (new, or reopened) comes to
       # the front and takes the keyboard - raise_z only: these instances are not laid out yet, settle_keyboard
       # hands the keyboard over at the next frame.
       if old_root
-        reconcile(old_root, new_root)
-        @root = new_root
+        # the reconcile is the build's: it moves what it carries (an open popup, re-anchored: carry_popups) into the
+        # tree no App holds yet - no way out of the live tree (Widget#live_moves?)
+        LiveApps.building { reconcile_tree(old_root, new_root, anchored) } if root_pairs?(old_root, new_root)
+        self.root = new_root
         opened = false
         new_root.find_all_panels.each do |panel|
           if !panel.closed && !panel.seen_open
@@ -464,8 +658,8 @@ module CrymbleUI
         install_root(new_root)
       end
 
-      # Clear hovered widget - it points to old tree now
-      # Will be re-detected on next layout+update_hover or mouse move
+      # The hovered widget is of the old tree: none until the next frame derives it on the new one (follow_pointer_hover:
+      # the rebuild lays the root out) or the pointer moves
       @hovered_widget = nil
 
       # Reconcile keyboard focus to the new tree. A reconciled widget already had
@@ -473,14 +667,27 @@ module CrymbleUI
       # (e.g. a closed dialog) leaves focus dangling on an orphan that keeps
       # eating key events (a stale TextInput swallows Alt+Left so the panel
       # shortcut never fires). Mirrors the @hovered_widget reset.
-      enter_front_panel if Widget.focus_manager?.try &.reconcile_focus(new_root)
+      Widget.focus_manager?.try { |fm| reconcile_keyboard(fm, new_root) }
 
       # Hand the gesture to the widgets that replaced the ones it holds - the pressed one (a drag of a
       # scrollbar or a panel goes on) and the drag's (a pending drag keeps the payload its pressed source
       # offered). Without this they point at dead nodes.
       @mouse_down_widget = @mouse_down_widget.try { |w| counterpart(w, new_root) }
       @drag_manager.rebind { |w| counterpart(w, new_root) }
+      # The DISCARDED tree is disposed now - once, BEFORE the sweep below: dispose_subtree tells it it leaves for good
+      # (a matrix releases its adapter's cells: the sweep's Layer#release would otherwise dispose them with the rest
+      # of a released layer's unreachable widgets) and kills it, so the sweep's release finds its widgets dead and
+      # does not dispose (nor tell) them again. Its own lists: a kept widget is the new tree's (its link moved with it)
+      # and is not walked. Disposing releases the old widgets' pull-cache nodes (Dynamic widgets' @primitives_node
+      # captured the immortal theme/zoom Sources; without this every rebuild would pin another dead generation) -
+      # safe: reconcile built new_root fresh and never copies @primitives_node, and the repointing above is done.
+      # (Overlays are migrated live out of old_root and disposed on their own drop paths.) NEVER on the live tree: a
+      # build() that memoizes its root (TestApp#build after root_widget=) makes old_root the new root - disposing it
+      # would gut the live tree.
+      old_root.try { |r| r.dispose_subtree unless r.same?(new_root) }
+      Widget.shortcut_manager?.try &.check_duplicates(new_root) # the build's actions meet the live tree, once
       @counterparts.clear
+      @old_tree.clear
 
       # Clean up orphaned layers from the registry
       # Old layers from the old widget tree are no longer reachable - remove them
@@ -498,185 +705,120 @@ module CrymbleUI
       # @[Reconcile]d — new widgets get appended, old ones accumulate.
       Layer.cleanup_orphaned_widgets(new_root)
 
-      # Release the DISCARDED tree's pull-cache nodes. Each Dynamic widget's @primitives_node captured
-      # the immortal global Sources (theme/zoom) during its last recompute; those Sources clear
-      # @dependents only on their own `set` (a rare theme/zoom toggle), so without this every rebuild
-      # would leave another dead generation pinned via Source→node→on_dirty→widget. Safe: reconcile
-      # built new_root fresh and never copies @primitives_node, so old and new node sets are disjoint;
-      # runs after all old→new ref repointing above. (Overlays are migrated-LIVE out of old_root and
-      # disposed on their own drop paths — see Window#remove_overlay / cleanup_orphaned_overlays.)
-      # NEVER on the LIVE tree. A build() that MEMOIZES its root — TestApp#build after
-      # root_widget=, and any consumer that caches the widget it returns — makes old_root and
-      # new_root the SAME object. dispose_subtree severs @children and drops backend references,
-      # and an imperatively-assembled tree cannot rebuild itself from build(), so that would gut
-      # the live tree unrecoverably. Window#copy_state_from guards the identical case at its own
-      # seam (`return if old_window.same?(self)`, window.cr).
-      old_root.try { |r| r.dispose_subtree unless r.same?(new_root) }
-
-      # Validate reconciliation integrity (debug mode only).
-      # Catches orphaned references that would cause rendering bugs.
-      {% if flag?(:DEBUG_INVARIANTS) %}
-        validate_reconciliation(new_root)
-      {% end %}
-
-      # After a rebuild a layer MAY have stale pixels from old widgets at positions no longer covered
-      # (ghost artifacts) — but a layer whose content is UNCHANGED does not, and clearing it wastes a
-      # full re-render (the v2 rebuild cost). So the decision is per-layer + deferred: overlay layers
-      # (cursor — CachePolicy::Never) refresh here (their widgets are already final); every other layer
-      # is assessed for content-staleness AFTER prepare_layout repopulates layer.widgets, in the
-      # renderer (LayerRenderer#assess_rebuild_staleness, gated on @rebuild_needs_assessment + did_layout).
-      Layer.active_layers(new_root).each do |layer|
-        if layer.skip_rebuild_clear
-          layer.mark_needs_render(layer.widgets.first) if layer.widgets.first?
-        end
-      end
+      # After a rebuild every layer gets a pass, deferred until prepare_layout repopulates layer.widgets:
+      # its record diff repaints what the new widgets changed and nothing else (LayerRenderer#mark_active_layers,
+      # gated on @rebuild_needs_assessment + did_layout).
       @rebuild_needs_assessment = true
-
-      # Clean up orphaned overlays (e.g., ComboBoxPopup from closed panels)
-      # Must happen AFTER reconciliation so ComboBoxes have their popup references
-      if new_root.is_a?(Window)
-        new_root.cleanup_orphaned_overlays
-      end
 
       @needs_rebuild = false
     end
 
-    {% if flag?(:DEBUG_INVARIANTS) %}
-      private def validate_reconciliation(root : Widget)
-        Layer.active_layers(root).each do |layer|
-          # Check 1: layer owner reachable from root
-          unless layer.in_tree?(root)
-            STDERR.puts "[INVARIANT] Layer '#{layer.id}' owner_widget not in tree after rebuild!"
-          end
-          # Check 2: all layer.widgets reachable from root
-          layer.widgets.each do |w|
-            unless w.widget_in_tree?(root)
-              STDERR.puts "[INVARIANT] Widget #{w.class.name.split("::").last}##{w.id} in layer '#{layer.id}' not in tree after rebuild!"
-            end
-          end
-        end
-      end
-    {% end %}
-
-    # Re-detect hover after layout changes
-    # Call this after rebuild+layout to restore hover state
-    def redetect_hover
-      if pos = @last_mouse_position
-        if root = @root
-          update_hover(pos)
-        end
-      end
+    # The rebuild's reconcile of the old tree into the new one, then the carry of the anchored popups open across it
+    private def reconcile_tree(old_root : Widget, new_root : Widget, anchored : Array(Popup)?) : Nil
+      reconcile(old_root, new_root)
+      anchored.try { |popups| carry_popups(popups, new_root) }
     end
 
-    # Reconcile old and new widget trees
-    # Reuses widget instances where possible to preserve state (positions, etc.)
+    # Reconcile old and new widget trees: copy each paired old widget's state into its new widget, then pair their
+    # children. Which widgets pair is reconcile_children's (and root_pairs?'s) decision; this one decides only by
+    # class - an id match across classes copies nothing, but its children are still paired.
     private def reconcile(old_widget : Widget, new_widget : Widget)
       {% if flag?(:DEBUG_RENDER) %}
         puts "[RECONCILE] old=#{old_widget.class.name.split("::").last}##{old_widget.path_id} vs new=#{new_widget.class.name.split("::").last}##{new_widget.path_id}"
       {% end %}
-
-      # If same type, copy state from old to new
-      # This works both for widgets with matching IDs and widgets matched by position
-      if old_widget.class == new_widget.class
-        # If both have IDs, they must match
-        if old_widget.id && new_widget.id
-          if old_widget.id == new_widget.id
-            {% if flag?(:DEBUG_RENDER) %}
-              puts "[RECONCILE] Same class + matching IDs -> copying state"
-            {% end %}
-            copy_widget_state(old_widget, new_widget)
-          else
-            {% if flag?(:DEBUG_RENDER) %}
-              puts "[RECONCILE] Same class but IDs differ (old=#{old_widget.id}, new=#{new_widget.id}) -> NOT copying"
-            {% end %}
-          end
-        else
-          # No IDs (or one has ID) - matched by position, still copy state
-          {% if flag?(:DEBUG_RENDER) %}
-            puts "[RECONCILE] Same class, no matching IDs -> copying state by position"
-          {% end %}
-          copy_widget_state(old_widget, new_widget)
-        end
-      else
-        {% if flag?(:DEBUG_RENDER) %}
-          puts "[RECONCILE] Different classes -> NOT copying state"
-        {% end %}
-      end
-
-      # Reconcile children
+      copy_widget_state(old_widget, new_widget) if old_widget.class == new_widget.class
       reconcile_children(old_widget, new_widget)
     end
 
-    # Reconcile children of two widgets
-    private def reconcile_children(old_parent : Widget, new_parent : Widget)
-      old_children = old_parent.children
-      new_children = new_parent.children
+    # The root pairs by the same rule as any child: a kept root stays itself (reconciled not at all), equal ids or
+    # two id-less roots of one class pair, anything else starts fresh.
+    private def root_pairs?(old_root : Widget, new_root : Widget) : Bool
+      return false if @old_tree.includes?(new_root)
+      (id = new_root.id) ? old_root.id == id : old_root.id.nil? && old_root.class == new_root.class
+    end
 
-      # Build map of old children by ID
-      old_by_id = {} of String => Widget
-      old_children.each do |child|
-        if id = child.id
-          old_by_id[id] = child
+    # Pair the children - EACH OLD CHILD AT MOST ONCE, or two new widgets share its Sources and its Layer:
+    # - a widget kept across builds (the same instance, in @old_tree) stays itself: it is not paired, and
+    #   counts toward nothing below;
+    # - ids match ids, in order: the k-th new child with an id takes the k-th old one with it;
+    # - id-less children match the id-less old ones in their order among themselves; an old head of
+    #   another class is used up, and the new child starts fresh (k-th with k-th);
+    # - an old child with an id is never paired by position.
+    # The two queues share no old child, so one pass in new-child order is enough (and keeps the side effects of
+    # copy_state_from in that order). A kept child the build moved into the new tree is in old_parent's list no more
+    # (add_child moves it: one list).
+    private def reconcile_children(old_parent : Widget, new_parent : Widget)
+      by_id = {} of String => Deque(Widget)
+      id_less = Deque(Widget).new
+      old_parent.children.each do |old_child|
+        # One list: a listed child's link names its lister. Only app code writing `children` breaks that - a checked
+        # build raises, a release build leaves that child unpaired.
+        unless old_child.parent.same?(old_parent)
+          {% if flag?(:verify_bounds) || flag?(:cache_validation) %}
+            raise "one list broken: #{old_child.class.name}##{old_child.id} is listed by #{old_parent.class.name}##{old_parent.id} but its parent is another"
+          {% end %}
+          next
+        end
+        if id = old_child.id
+          (by_id[id] ||= Deque(Widget).new) << old_child
+        else
+          id_less << old_child
         end
       end
 
-      # Match new children with old children
-      new_children.each_with_index do |new_child, index|
-        if id = new_child.id
-          # Try to find by ID first
-          if old_child = old_by_id[id]?
-            reconcile(old_child, new_child)
-          end
-        elsif index < old_children.size
-          # No ID - try to match by position if same type
-          old_child = old_children[index]
-          if old_child.class == new_child.class
-            reconcile(old_child, new_child)
-          end
+      new_parent.children.each do |new_child|
+        next if @old_tree.includes?(new_child)
+        old_child = (id = new_child.id) ? by_id[id]?.try(&.shift?) : id_less.shift?
+        if old_child.nil? || (id.nil? && old_child.class != new_child.class)
+          {% if flag?(:DEBUG_RENDER) %}
+            puts "[RECONCILE] no old match for #{new_child.class.name.split("::").last}##{new_child.id} -> fresh"
+          {% end %}
+          next
         end
+        reconcile(old_child, new_child)
       end
     end
 
-    # Copy state from old widget to new widget (preserves positions, etc.)
+    private def collect_old_tree(widget : Widget) : Nil
+      @old_tree << widget
+      widget.children.each { |child| collect_old_tree(child) }
+    end
+
+    # The anchored popups open in `root`'s window (its overlays), or nil when none is - no allocation then
+    private def open_anchored(root : Widget?) : Array(Popup)?
+      return nil unless overlays = root.as?(Window).try(&.overlays)
+      return nil unless overlays.any? { |o| o.as?(Popup).try(&.anchor) }
+      overlays.compact_map { |o| o.as?(Popup).try { |popup| popup if popup.anchor } }
+    end
+
+    # THE CARRY: an anchored popup open across a rebuild goes on from its anchor's successor - the widget reconcile
+    # paired the anchor with (counterpart) - and the successor is told (Widget#popup_carried): a library host's list, a
+    # menu's dropdown and an app's own popup alike. An anchor still in the new tree (kept, or inside an overlay the
+    # window migrated) needs none; one the build left out has no successor, and its popup closes with the old tree (its
+    # host's leave, else the window's rule: Window#follow_anchors); one the build itself closed (app code: close_popups)
+    # is no overlay any more and goes nowhere. Inside the build's reconcile: no way out of the live tree
+    # (Popup#anchor=).
+    private def carry_popups(popups : Array(Popup), new_root : Widget) : Nil
+      popups.each do |popup|
+        next unless popup.parent.same?(new_root) # still open: one the build closed was disposed (remove_overlay)
+        next unless (old = popup.anchor) && (successor = counterpart(old, new_root)) && !successor.same?(old)
+        popup.anchor = successor
+        successor.popup_carried(popup, from: old)
+      end
+    end
+
+    # Copy state from old to new widget (preserves positions, etc.)
     private def copy_widget_state(old : Widget, new : Widget)
       record_counterpart(old, new)
-      {% if flag?(:DEBUG_RENDER) %}
-        puts "[COPY_WIDGET_STATE] Copying from #{old.class.name.split("::").last}##{old.path_id} to #{new.class.name.split("::").last}##{new.path_id}"
-      {% end %}
-
-      # Copy bounds (preserves position/size)
       new.bounds = old.bounds
-
-      # Let widget copy its own state (virtual method)
-      {% if flag?(:DEBUG_RENDER) %}
-        puts "[COPY_WIDGET_STATE] About to call copy_state_from..."
-      {% end %}
       new.copy_state_from(old)
-      {% if flag?(:DEBUG_RENDER) %}
-        puts "[COPY_WIDGET_STATE] Done calling copy_state_from"
-      {% end %}
     end
 
-    # Remember `new` as the counterpart of a widget the gesture holds (or of one of its ancestors). An old
-    # widget can be paired twice - an id-less new sibling by index, an id'd one by id, in either order: the
-    # id match wins, never the reverse. Everything inside it is then paired under BOTH copies (by index): a
-    # pairing under the copy its container went to replaces one recorded under a copy the container has since
-    # left (counterpart answers only a pairing under the container's copy).
+    # Remember `new` as the counterpart of a widget the gesture holds. Reconcile pairs each old widget once, so
+    # this is the only pairing it gets.
     private def record_counterpart(old : Widget, new : Widget) : Nil
-      key = old.object_id
-      return unless recorded = @counterparts[key]?
-      container = container_copy(old)
-      by_id = !old.id.nil? && old.id == new.id
-      unpaired = recorded[0].same?(old)
-      left_behind = container && new.parent.same?(container) && !recorded[0].parent.same?(container)
-      @counterparts[key] = {new, by_id} if unpaired || left_behind || (by_id && !recorded[1])
-    end
-
-    # The copy `old`'s container was paired with, if it was paired with a new one (not kept as itself).
-    private def container_copy(old : Widget) : Widget?
-      up = old.parent || return nil
-      paired = @counterparts[up.object_id]?.try(&.[0])
-      paired unless paired.nil? || paired.same?(up)
+      return if @counterparts.empty? # no gesture held: the common rebuild, no probe for each reconciled widget
+      @counterparts[old] = new if @counterparts.has_key?(old)
     end
 
     # The widget that is `old` after the rebuild into `new_root`: `old` itself if it is still in the new tree
@@ -684,20 +826,9 @@ module CrymbleUI
     # reconcile paired it with; else nil (it is gone). (One false positive, accepted: an old child of a
     # memoized parent still points at it.)
     private def counterpart(old : Widget, new_root : Widget) : Widget?
-      node = old
-      while parent = node.parent
-        node = parent
-      end
-      return old if node.same?(new_root)
-      paired = @counterparts[old.object_id]?.try(&.[0])
-      return nil if paired.nil? || paired.same?(old)
-      # Paired under a copy its container has since left (the container went to its id match, which holds no
-      # counterpart for it): gone, as when reconcile paired the id match first. Checked up the whole chain -
-      # a container that is gone takes what is inside it along.
-      if (up = old.parent) && container_copy(old)
-        return nil unless paired.parent.same?(counterpart(up, new_root))
-      end
-      paired
+      return old if old.widget_in_tree?(new_root)
+      paired = @counterparts[old]?
+      paired unless paired.nil? || paired.same?(old)
     end
 
     # Update hover state based on what's under the mouse
@@ -705,19 +836,11 @@ module CrymbleUI
     def update_hover(point : Vec2) : Bool
       return false unless root = @root
 
-      # Store mouse position for rebuild hover re-detection
+      # The pointer reported: a frame derives the hover here again when what lies under it moves (follow_pointer_hover)
       @last_mouse_position = point
 
       # Find widget under mouse
       current_hover = root.hit_test(point)
-
-      {% if flag?(:DEBUG_HOVER) %}
-        # DEBUG: Log hover detection
-        if current_hover
-          bounds = current_hover.absolute_bounds
-          puts "[HOVER] Point (#{point.x.round(1)}, #{point.y.round(1)}) -> #{current_hover.class.name} bounds=(#{bounds.x.round(1)}, #{bounds.y.round(1)}, #{bounds.width.round(1)}x#{bounds.height.round(1)})"
-        end
-      {% end %}
 
       # Check if hover changed
       hover_changed = (current_hover != @hovered_widget)
@@ -732,6 +855,7 @@ module CrymbleUI
       if (hovered = current_hover) && hovered.responds_to?(:on_hover_move)
         hovered.on_hover_move(hovered.to_content(point))
       end
+      stamp_hover # before the callback: what the app's callback moves under the pointer is derived again
 
       # Always fire hover callback (position-dependent widgets like VirtualMatrix
       # need updates on every move, not just widget changes)
@@ -740,24 +864,35 @@ module CrymbleUI
       hover_changed
     end
 
-    # Handle mouse down events
+    # A press begins a GESTURE, its button's: only that button's release ends it (handle_mouse_up). A press of another
+    # button while one is held is no gesture of its own and is ignored whole; a press of the held button means its
+    # release was lost - that gesture ends first (end_gesture).
     def handle_mouse_down(point : Vec2, button : MouseButton = MouseButton::Left)
+      drop_keyboard_reveal
+      if held = @pressed_button
+        return unless held == button
+        end_gesture # first: it may rebuild, and the press lands in the tree it made
+      end
       return unless root = @root
 
       dismiss_popups(point)
 
-      @mouse_down = true
+      @pressed_button = button
+      @gesture_point = point
       # A press focuses what it hits - only a focusable widget, so a scrollbar leaves a TextInput its
       # focus - and clears focus on a press that hits nothing. Here, not in a renderer, so every path
       # to a press (both renderers, test helpers, a spec calling this) gives the focus a real one does.
       if widget = root.hit_test(point)
-        Widget.focus_manager?.try &.focus(widget) if widget.takes_focus_on_click?
+        focus_on_press(widget)
         @mouse_down_widget = widget
-        dismiss_menus(widget)
+        if dismiss_menus(widget) # it closed the menu it landed on: that is its whole effect
+          @mouse_down_widget = nil
+          return
+        end
 
         # Start drag tracking if widget or an ancestor is Draggable
-        if draggable = find_draggable_ancestor(widget)
-          @drag_manager.begin_drag_tracking(draggable, point)
+        if draggable = widget.find_ancestor(self_too: true, &.is_a?(Draggable))
+          @drag_manager.begin_drag_tracking(draggable, point, button)
         end
 
         # Into the widget's own space: hit_test already found it by converting the point on the
@@ -778,6 +913,15 @@ module CrymbleUI
       end
     end
 
+    # A press focuses what it hits - only a widget that takes the focus on a click - and files no reveal: the pressed
+    # widget is shown under the pointer, and a reveal would scroll it away before the press is delivered (it once
+    # landed a grid's border press on the line before). Tab and a programmatic focus reveal; an act the click
+    # triggers (a list's open) files its own reveal. Named, like the dismissals below, so the test Driver's act
+    # focuses as a press does.
+    def focus_on_press(widget : Widget) : Nil
+      Widget.focus_manager?.try &.focus(widget, reveal: false) if widget.takes_focus_on_click?
+    end
+
     # The two dismissals a mouse-down makes around its handler, named so the test Driver runs the
     # same ones for an act by id (src/testing/driver.cr). Their ORDER is part of the contract and
     # is kept by handle_mouse_down: popups first, before the hit test, so a popup a click outside
@@ -789,41 +933,25 @@ module CrymbleUI
       @root.as?(Window).try &.notify_overlays_of_click(point)
     end
 
-    # A click that landed outside every overlay surface dismisses the open menus. `target` is what
-    # the click landed on; nil (nothing hit) dismisses nothing, as ever.
-    def dismiss_menus(target : Widget?) : Nil
-      return unless (widget = target) && (root = @root)
-      close_all_menus(root) unless is_inside_overlay_surface?(widget)
-    end
-
-    # Did the mouse-down land inside a click-interactive overlay SURFACE (a Popup or an open
-    # Menu)? If so it's an interaction with that surface, not a dismiss gesture, so menus stay
-    # open. Asked via the OverlaySurface capability — the App never type-checks Popup/Menu.
-    private def is_inside_overlay_surface?(widget : Widget) : Bool
-      current = widget
-      while current
-        return true if current.is_a?(OverlaySurface)
-        current = current.parent
-      end
+    # A click dismisses every open menu it is not inside - by the one rule a popup closes by (Widget#within?: a click
+    # in its dropdown, or in a popup dropped from it, is inside the menu). `target` is what the click landed on; nil
+    # (nothing hit) dismisses nothing, as ever. A press on an open menu's label closes that menu - the one way its label
+    # closes it: a close is no act, so a menu that does not act closes so too - and is that press's whole effect: true,
+    # and no handler hears it and no click follows (the click would open it again).
+    def dismiss_menus(target : Widget?) : Bool
+      return false unless (widget = target) && (root = @root)
+      return true if widget.is_a?(Dismissable) && widget.dismiss_overlay
+      close_all_menus(root, outside_of: widget)
       false
-    end
-
-    # Find the closest Draggable ancestor (including the widget itself)
-    private def find_draggable_ancestor(widget : Widget) : Widget?
-      current : Widget? = widget
-      while current
-        return current if current.is_a?(Draggable)
-        current = current.parent
-      end
-      nil
     end
 
     # Dismiss every dismissable overlay in the tree (close menus, deactivate menubars).
     # Returns true iff something was actually open — so ESC can report it consumed the key.
     # Dispatched via the Dismissable capability; the App never type-checks Menu/MenuBar.
-    private def close_all_menus(widget : Widget) : Bool
+    private def close_all_menus(widget : Widget, outside_of hit : Widget? = nil) : Bool
       dismissed = false
       widget.find_all { |w| w.is_a?(Dismissable) }.each do |w|
+        next if hit.try(&.within?(w))
         dismissed = true if w.as(Dismissable).dismiss_overlay
       end
       dismissed
@@ -855,6 +983,8 @@ module CrymbleUI
     # Handle mouse move events (for dragging and hover)
     # Returns true if needs redraw, false otherwise
     def handle_mouse_move(point : Vec2) : Bool
+      @gesture_point = point if mouse_down?
+      drop_keyboard_reveal if mouse_down?
       # Drag-and-drop takes priority
       if @drag_manager.state.phase != DragPhase::Idle
         if root = @root
@@ -863,7 +993,7 @@ module CrymbleUI
       end
 
       # Handle widget dragging if mouse is down (WindowPanel, ScrollView, etc.)
-      if @mouse_down
+      if mouse_down?
         if widget = @mouse_down_widget
           widget.on_mouse_move(widget.to_content(point))
           # Rebuild only if explicitly requested (not for layout-only changes)
@@ -877,9 +1007,11 @@ module CrymbleUI
       update_hover(point)
     end
 
-    # Handle mouse up events
+    # The release of the gesture's button ends it: its drop, its widget's release and - Left - its click. Any other
+    # release (another button's, or one with no gesture held) is ignored.
     def handle_mouse_up(point : Vec2, button : MouseButton = MouseButton::Left)
       return unless root = @root
+      return unless button == @pressed_button
 
       # Complete drag-and-drop if active
       if @drag_manager.dragging?
@@ -888,7 +1020,7 @@ module CrymbleUI
         @drag_manager.follow_pointer(point, root)
         @drag_manager.end_drag(point)
         # Skip normal click processing after drag
-        @mouse_down = false
+        @pressed_button = nil
         @mouse_down_widget = nil
         return
       end
@@ -917,8 +1049,25 @@ module CrymbleUI
         end
       end
 
-      @mouse_down = false
+      @pressed_button = nil
       @mouse_down_widget = nil
+    end
+
+    # End the gesture in progress without its release - the release happened where the app never hears it (the window
+    # lost the focus), or was lost (the held button is pressed again). It ends as its release would, with no drop and
+    # no click: an active drag is cancelled (its source hears on_drag_end, undropped; the pressed widget hears nothing
+    # more, as after a drop), else a pending drag is cancelled and the pressed widget hears the release where the
+    # pointer was last seen.
+    def end_gesture : Nil
+      return unless button = @pressed_button
+      dragged = @drag_manager.dragging?
+      @drag_manager.cancel_drag
+      if !dragged && (widget = @mouse_down_widget)
+        widget.on_mouse_up(widget.to_content(@gesture_point), button)
+      end
+      @pressed_button = nil
+      @mouse_down_widget = nil
+      rebuild if needs_rebuild?
     end
 
     # Handle mouse wheel scroll events
@@ -929,13 +1078,13 @@ module CrymbleUI
     # mouse, innermost first, that zoom content of their own - `on_zoom_wheel(steps, point) : Bool`, the
     # point in the widget's space - and only when none takes it, the whole UI's font zoom.
     def handle_ctrl_wheel(steps : Float64, point : Vec2) : Nil
-      current : Widget? = @root.try(&.hit_test(point))
-      while current
-        if current.responds_to?(:on_zoom_wheel) && current.on_zoom_wheel(steps, current.to_content(point))
+      @last_mouse_position = point # the wheel reports the pointer as a move does: the frame derives the hover there
+      @root.try(&.hit_test(point)).try do |hit|
+        hit.each_ancestor(self_too: true) do |current|
+          next unless current.responds_to?(:on_zoom_wheel) && current.on_zoom_wheel(steps, current.to_content(point))
           rebuild if needs_rebuild?
           return
         end
-        current = current.parent
       end
       if steps > 0
         FontSizing.zoom_in
@@ -945,6 +1094,8 @@ module CrymbleUI
     end
 
     def handle_mouse_wheel(delta : Vec2, point : Vec2, shift : Bool = false)
+      drop_keyboard_reveal
+      @last_mouse_position = point # the wheel reports the pointer as a move does: the frame derives the hover there
       return unless root = @root
 
       # Find widget under mouse, then walk up the tree handing the wheel to each scroller in turn: each takes
@@ -952,16 +1103,22 @@ module CrymbleUI
       # own space, until nothing is left - a scroller that cannot move that way passes the wheel on
       if widget = root.hit_test(point)
         left = delta
-        current : Widget? = widget
-        while current && (left.x != 0.0 || left.y != 0.0)
+        widget.each_ancestor(self_too: true) do |current|
+          break if left.x == 0.0 && left.y == 0.0
           if current.responds_to?(:on_mouse_wheel)
             left = current.on_mouse_wheel(left, current.to_content(point), shift: shift)
           end
-          current = current.parent
         end
         # Rebuild only if explicitly requested
         rebuild if needs_rebuild?
       end
+    end
+
+    # A pointer gesture (a press, a drag's move, the wheel) after a keystroke, before its frame (one input batch): the
+    # user's newer act - what it scrolls or presses stands, and the keystroke's reveal is not served
+    # (FocusManager#reveal_keyboard_point)
+    private def drop_keyboard_reveal : Nil
+      Widget.focus_manager?.try &.drop_keyboard_reveal
     end
 
     # Get the widget currently under the mouse (for cursor updates)
@@ -971,7 +1128,7 @@ module CrymbleUI
 
     # Check if mouse is currently down (for cursor updates during drag)
     def mouse_down? : Bool
-      @mouse_down
+      !@pressed_button.nil?
     end
 
     # Prepare layout if needed, update topmost panel cache
@@ -981,13 +1138,29 @@ module CrymbleUI
       return false unless root = @root
 
       did_layout = false
+      Widget.flush_laid_out = false
+      # The root's layout (what a structural mark walked to), which ends with the flush of the told widgets (a layout
+      # input change: each re-lays out under its last constraints, its askers only while an answer moved) - else that
+      # flush alone. A mark the flush walks up to the root lays the root out again within it: the root is a relayout
+      # boundary (the App uses no size of it).
       if root.needs_layout?
-        constraints = BoxConstraints.loose(window_size)
-        root.layout(constraints, Vec2.new(0.0, 0.0))
+        root.layout(BoxConstraints.loose(window_size), Vec2.new(0.0, 0.0))
         root.state = WidgetState::Clean
         did_layout = true
-        Widget.increment_layout_count # Instrumentation
+        Widget::Counters.layout_count &+= 1 # Instrumentation
+      else
+        Widget.flush_pending_layouts(root)
       end
+      did_layout ||= Widget.flush_laid_out?
+
+      # A keystroke that moved or edited where the keyboard acts shows it now, on the tree this frame laid out
+      # (FocusManager#reveal_keyboard_point) - before the popups follow their anchors, which its scroll may move
+      Widget.focus_manager?.try &.reveal_keyboard_point
+
+      # Every anchored popup follows its anchor, or closes by the window's rule (Window#follow_anchors) - first, so
+      # what follows (the keyboard, a drag's hit test) meets only popups that live: an anchor may have moved (a scroll
+      # moves it without laying anything out), or left, been disabled or hidden in this layout
+      root.as?(Window).try(&.follow_anchors)
 
       settle_keyboard(root)
 
@@ -1000,8 +1173,48 @@ module CrymbleUI
       # A drag follows the tree moving under a still pointer (a scroll moves nothing through layout, a
       # re-layout may): its target, highlight and on_drag_over are what is under the pointer this frame.
       @drag_manager.follow_pointer(@drag_manager.state.current_position, root)
+      # So does the hover, on the tree laid out for this frame, before it paints
+      follow_pointer_hover(did_layout || topmost_changed)
 
       did_layout || topmost_changed
+    end
+
+    # THE HOVER FOLLOWS THE POINTER AND WHAT LIES UNDER IT (docs/RENDERING_LAWS.md, "Input follows paint"). A move
+    # derives it at once (update_hover); a frame derives it here, once, when what lies under the pointer may have
+    # changed since it was last derived: the root laid out or the front panel changed (`changed`), a widget laid out
+    # again in place, a scroll a hit test reads moved (hover_inputs), or the pointer reported elsewhere (the wheel).
+    # While a button is held the pressed widget owns the pointer and nothing derives: what fell due is owed to the first
+    # frame after the gesture's end.
+    private def follow_pointer_hover(changed : Bool) : Nil
+      @hover_owed ||= changed
+      derive_hover if hover_owed?
+    end
+
+    # Whether the next frame derives the hover: something fell due since the last derivation, and no button is held. A
+    # scroll served after this frame's derivation (a grid's, written to its chrome view, served in pre_render_flush or
+    # by finish_frame's input flush) is owed so: finish_frame asks for one more frame, and the derivation sees the scroll
+    # that frame paints. (A ScrollView's serve there owes nothing: Widget.scroll_version counts the offset its hit test
+    # reads, which moved with the layout, not the layer's composited offset.)
+    def hover_owed? : Bool
+      return false if mouse_down? || @root.nil?
+      @hover_owed || @hover_derived_from != hover_inputs
+    end
+
+    private def derive_hover : Nil
+      if point = @last_mouse_position
+        update_hover(point)
+      else
+        stamp_hover # no pointer yet: nothing lies under it
+      end
+    end
+
+    private def hover_inputs : {Vec2?, UInt64, UInt64}
+      {@last_mouse_position, Widget.relayout_version, Widget.scroll_version}
+    end
+
+    private def stamp_hover : Nil
+      @hover_derived_from = hover_inputs
+      @hover_owed = false
     end
 
     # The keyboard after a rebuild, on laid-out instances: a pending entry of the front panel (a panel opened,
@@ -1026,66 +1239,17 @@ module CrymbleUI
       outer
     end
 
-    # Get the current topmost panel (cached)
-    def topmost_panel : WindowPanel?
-      @topmost_panel
-    end
-
     # Update topmost panel cache (call after layout or panel changes)
     def update_topmost_panel_cache
       @topmost_panel = @root.try &.find_topmost_panel
     end
 
-    # Get cursor type for a point (decides based on panels and resize edges)
+    # The cursor over a point: what the widget a press there reaches (hit_test: the window's popups first, then its
+    # bars, then its panels by z) prefers at it in its own space - a panel's resize handle (its hit test takes the
+    # handles before its children), a text field's I-beam, a split's divider - else the arrow. A popup hides what lies
+    # below it, never what lies in it.
     def get_cursor_for_point(point : Vec2) : CursorType
-      return CursorType::Arrow unless root = @root
-
-      # FIRST: Check if point is inside any popup (popups block events to widgets below)
-      # Popups have high z-index (1000+) and should block resize cursors from panels below
-      popups = root.find_all_popups.sort_by(&.z_index).reverse!
-      popups.each do |popup|
-        if popup.absolute_bounds.contains_point(point)
-          # Point is inside popup - popup blocks cursor changes from widgets below
-          return CursorType::Arrow
-        end
-      end
-
-      # SECOND: the window's children front to back - its bars over the panels, the panels by z (the order a
-      # click takes): the first one under the point decides, and only a panel's edge sets a resize cursor
-      root.children_in_hit_order do |child|
-        next unless child.absolute_bounds.contains_point(point)
-        next if child.is_a?(WindowPanel) && child.closed
-        unless child.is_a?(WindowPanel)
-          next if child.hit_test(point).nil? # a click-through layer (a display-only LayerBox): what lies below decides
-          break
-        end
-        if child.resizable && !child.maximized
-          resize_edge = child.get_resize_edge(point)
-          if resize_edge != ResizeEdge::None
-            return case resize_edge
-            when ResizeEdge::TopLeft, ResizeEdge::BottomRight
-              CursorType::SizeNWSE
-            when ResizeEdge::TopRight, ResizeEdge::BottomLeft
-              CursorType::SizeNESW
-            when ResizeEdge::Left, ResizeEdge::Right
-              CursorType::SizeHorizontal
-            when ResizeEdge::Top, ResizeEdge::Bottom
-              CursorType::SizeVertical
-            else
-              CursorType::Arrow
-            end
-          end
-        end
-        break # over the panel but not on a resize edge
-      end
-
-      infer_widget_cursor(root, point)
-    end
-
-    # Infer cursor from widget under point via preferred_cursor
-    private def infer_widget_cursor(root : Widget, point : Vec2) : CursorType
-      widget = root.hit_test(point)
-      return CursorType::Arrow if widget.nil?
+      return CursorType::Arrow unless (root = @root) && (widget = root.hit_test(point))
       widget.preferred_cursor(widget.to_content(point)) || CursorType::Arrow
     end
 
@@ -1115,11 +1279,6 @@ module CrymbleUI
       @mouse_down_widget = nil
       @topmost_panel = nil
       @drag_manager.cancel_drag if @drag_manager.dragging?
-    end
-
-    # Dump widget tree for debugging
-    def dump_tree
-      @root.try &.dump_tree
     end
 
     # DEBUG: Find all widgets needing layout (for instrumentation)

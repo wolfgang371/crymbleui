@@ -68,8 +68,9 @@ fun crymble_font(ptr : UInt32*, len : UInt32*) : Nil
   len.value = CrymbleUI::EmbeddedFont::BYTES.bytesize.to_u32
 end
 
-# The shortcuts the app has right now - its registered ones and crymble-ui's built-ins - one per line, as
-# Shortcut#to_display_string writes them, copied into buf (up to cap bytes); returns the full length in bytes.
+# The shortcuts the app has right now - its registered ones and crymble-ui's built-ins - one per line, by name
+# (Shortcut#to_display_string; a typed built-in as "Ctrl+" and its character, KeyboardDispatch::BUILT_INS),
+# copied into buf (up to cap bytes); returns the full length in bytes.
 fun crymble_shortcuts(buf : UInt8*, cap : Int32) : Int32
   manager = CrymbleUI::Widget.shortcut_manager?
   names = (manager.try(&.registered.map(&.to_display_string)) || [] of String) + CrymbleUI::KeyboardDispatch::BUILT_INS

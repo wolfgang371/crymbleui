@@ -11,7 +11,7 @@ describe CrymbleUI::ComboBoxPopup do
         # NOTE: These tests PASS in headless mode but the bug exists in SFML mode.
         # The nested layer compositing works in TestRenderer but fails in SFMLRenderer.
         # We're simplifying the architecture (removing ScrollView) to fix this.
-        it "items have widget_backend after render (GUI behavior test)" do
+        it "items show on the dropdown after render (GUI behavior test)" do
             # Create popup with items using new constructor
             popup = CrymbleUI::ComboBoxPopup.new(
                 items: ["Apple", "Banana", "Cherry"],
@@ -29,11 +29,13 @@ describe CrymbleUI::ComboBoxPopup do
             renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
             renderer.settle_rendering(app)
 
-            # GUI BEHAVIOR TEST: Items must have widget_backend (actually rendered)
+            # GUI BEHAVIOR TEST: Items must leave ink on the layer that paints them (actually rendered), whatever
+            # that layer's model - read off its buffer, so a missing buffer is no ink, never a pass.
             # This catches the bug where demo shows empty gray area
             popup.item_widgets.size.should be > 0, "popup has no item widgets"
-            popup.item_widgets.first.widget_backend.should_not be_nil,
-                "First item has no widget_backend - item not rendered (GUI bug!)"
+            first = popup.item_widgets.first
+            first.painting_layer.not_nil!.viewport_cache.should be_true # instrument: the dropdown's ScrollView paints it
+            painted_ink?(first).should be_true, "First item shows no ink - item not rendered (GUI bug!)"
         end
 
         it "items have non-zero bounds after layout" do
@@ -117,6 +119,7 @@ describe CrymbleUI::ComboBoxPopup do
     describe "#layer" do
         it "creates internal layer after layout" do
             popup = CrymbleUI::ComboBoxPopup.new
+            in_a_window(popup) # a popup lies in a window
             constraints = CrymbleUI::BoxConstraints.new
             popup.layout(constraints, CrymbleUI::Vec2.zero)
 
@@ -125,6 +128,7 @@ describe CrymbleUI::ComboBoxPopup do
 
         it "composites among the overlays at z 1000" do
             popup = CrymbleUI::ComboBoxPopup.new
+            in_a_window(popup) # a popup lies in a window
             constraints = CrymbleUI::BoxConstraints.new
             popup.layout(constraints, CrymbleUI::Vec2.zero)
 
@@ -159,7 +163,7 @@ describe CrymbleUI::ComboBoxPopup do
     # the popup is a PURE CONTAINER — it paints NOTHING under its children.
     # Its background comes from the layer clear (compute_background_for_layer), and its
     # border is a FOREGROUND (drawn after children, at the edges). This makes a
-    # self-mark / selective re-render a pure-container skip that can't blit over the
+    # self-mark's repaint paint nothing of its own that could cover the
     # clean children (the "(select all) vanishes" footgun, structurally closed).
     describe "#to_primitives + border (pure container)" do
         it "to_primitives is EMPTY — no self-fill under children (background comes from the layer clear)" do
@@ -177,18 +181,19 @@ describe CrymbleUI::ComboBoxPopup do
         end
     end
 
-    describe "#owner" do
+    describe "#anchor" do
         it "can be set and retrieved" do
             popup = CrymbleUI::ComboBoxPopup.new
-            # Note: In real usage, owner would be a ComboBox
+            # Note: In real usage, the anchor is the ComboBox it drops from
             # For this test, we just verify the property works
-            popup.owner.should be_nil
+            popup.anchor.should be_nil
         end
     end
 
     describe "layout" do
         it "positions at given location" do
             popup = CrymbleUI::ComboBoxPopup.new(items: ["Test"])
+            in_a_window(popup) # a popup lies in a window
 
             constraints = CrymbleUI::BoxConstraints.new(min_width: 150.0, max_width: 150.0)
             position = CrymbleUI::Vec2.new(100.0, 200.0)
@@ -200,6 +205,7 @@ describe CrymbleUI::ComboBoxPopup do
 
         it "layer bounds match popup bounds" do
             popup = CrymbleUI::ComboBoxPopup.new(items: ["Test"])
+            in_a_window(popup) # a popup lies in a window
 
             constraints = CrymbleUI::BoxConstraints.new(min_width: 150.0, max_width: 150.0)
             position = CrymbleUI::Vec2.new(100.0, 200.0)
@@ -270,6 +276,7 @@ describe CrymbleUI::ComboBoxPopup do
                 items: ["Test"],
                 padding: 2.0
             )
+            in_a_window(popup) # a popup lies in a window
 
             # Layout popup at absolute position (100, 200)
             constraints = CrymbleUI::BoxConstraints.new(min_width: 150.0, max_width: 150.0)

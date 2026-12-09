@@ -2,8 +2,9 @@ require "../spec_helper"
 require "../../src/testing/test_renderer"
 
 # Test for buffer recenter bug: garbling when scrolling down then up
-# Root cause: When viewport_cache buffer recenters, visible widgets' background_backend
-# is NOT invalidated, causing stale backgrounds to be restored at wrong positions.
+# Root cause (of the old per-widget texture path): when the viewport_cache buffer recentered, the
+# backgrounds memorized behind visible widgets were not invalidated, so stale ones were restored at
+# wrong positions. Judged on pixels, whichever way the layer paints.
 describe "ScrollView buffer recenter" do
   describe "background invalidation on buffer recenter" do
     it "renders correctly during incremental scroll with buffer recenters" do

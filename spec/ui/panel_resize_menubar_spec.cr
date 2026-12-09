@@ -31,7 +31,7 @@ describe "Panel Resize with MenuBar" do
     initial_menubar_width.should eq(300.0)  # Initial width
 
     # Resize panel wider: 300px -> 400px
-    panel_right_edge = 100.0 + 300.0  # x=100, width=300
+    panel_right_edge = 100.0 + 300.0 - 1.0 # the panel's last column: it paints 100 .. 100 + width - 1
     renderer.mouse_down(panel_right_edge, 150.0)  # Start resize on right edge
     renderer.render_frame(app)
 

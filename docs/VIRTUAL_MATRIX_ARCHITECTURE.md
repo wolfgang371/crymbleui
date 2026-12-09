@@ -5,7 +5,7 @@
 
 **Status**: IMPLEMENTED
 **Last Updated**: 2026-06-19
-**Related**: See `REACTIVITY.md` for the reactive model (property macros, Source-backed `scroll_offset`, the matrix viewport-cache slot as the canonical "spatial coherence" axis), `LAYER_RENDERING_ARCHITECTURE.md` for the layer rendering pipeline, `RENDERING_PIPELINES.md` for rendering pipelines and cache validation
+**Related**: See `REACTIVITY.md` for the reactive model (property macros, Source-backed `scroll_offset`), `LAYER_RENDERING_ARCHITECTURE.md` for the layer rendering pipeline, `RENDERING_PIPELINES.md` for rendering pipelines and cache validation
 
 ## Overview
 
@@ -14,17 +14,16 @@ VirtualMatrix is a high-performance virtual grid widget that renders only the ce
 ## File Structure
 
 ```
-src/widgets/virtual_matrix.cr              (2184 lines) Core class, layout, cell management
-src/widgets/virtual_matrix/adapter.cr      (199 lines)  MatrixAdapter interface for data binding
-src/widgets/virtual_matrix/cursor.cr       (327 lines)  Cursor navigation, snap_to_cursor, proxy focus
-src/widgets/virtual_matrix/cursor_overlay.cr (152 lines) CursorOverlayWidget (highlight bands)
-src/widgets/virtual_matrix/event_handlers.cr (639 lines) Mouse/keyboard/text event dispatch
-src/widgets/virtual_matrix/ruler_widget.cr (188 lines)  4 ruler widgets (col/row/corner/corner_row_strip)
-src/widgets/virtual_matrix/sticky_reposition.cr (153 lines) Sticky cell screen-space repositioning
-src/widgets/virtual_matrix/sticky_math.cr  (347 lines)  Pure geometry: visibility ranges, sticky offsets, compound_axis
-src/widgets/virtual_matrix/blit_plan.cr    (409 lines)  Fast-path blit plans for sticky cells
+src/widgets/virtual_matrix.cr              (3752 lines) Core class, layout, cell management
+src/widgets/virtual_matrix/adapter.cr      (264 lines)  MatrixAdapter interface for data binding
+src/widgets/virtual_matrix/cursor.cr       (434 lines)  Cursor navigation, snap_to_cursor, proxy focus
+src/widgets/virtual_matrix/cursor_overlay.cr (232 lines) CursorOverlayWidget, DragOverlayWidget (derived overlays)
+src/widgets/virtual_matrix/event_handlers.cr (723 lines) Mouse/keyboard/text event dispatch
+src/widgets/virtual_matrix/ruler_widget.cr (236 lines)  4 ruler widgets (col/row/corner/corner_row_strip)
+src/widgets/virtual_matrix/sticky_reposition.cr (190 lines) Sticky cell screen-space repositioning
+src/widgets/virtual_matrix/sticky_math.cr  (392 lines)  Pure geometry: visibility ranges, sticky offsets, compound_axis
                                            ─────────
-                                           4630 lines total
+                                           6223 lines total
 ```
 
 ## Class Structure
@@ -40,7 +39,8 @@ VirtualMatrix < Widget
     RowRulerWidget          (row labels on sticky_col_layer)
     CornerRulerWidget       (corner + sticky col labels on sticky_corner_layer)
     CornerRowStripWidget    (sticky row labels on sticky_corner_layer)
-    CursorOverlayWidget     (row/col highlight bands on overlay layer)
+    CursorOverlayWidget     (row/col highlight bands, cell flash, change highlights on cursor_overlay_layer)
+    DragOverlayWidget       (cell drag decals on drag_overlay_layer)
 ```
 
 ## Data Model
@@ -61,11 +61,11 @@ Sizes are stored in **frame_height multiples** (like ImGui), converted to pixels
 @row_heights : Hash(Int32, Float64)    # Sparse: missing = DEFAULT_ROW_HEIGHT (1.0)
 @col_widths  : Hash(Int32, Float64)    # Sparse: missing = DEFAULT_COLUMN_WIDTH (5.0)
 
-pixel_size = GRID_SPACING + size_in_multiples * @frame_height
+pixel_size = grid_spacing + size_in_multiples * @frame_height
 ```
 
 Constants:
-- `GRID_SPACING = 3` pixels between cells
+- `GRID_SPACING_BASE = 3.0` pixels between cells at zoom 1.0 (`grid_spacing` scales it)
 - `DEFAULT_COLUMN_WIDTH = 5.0` (100px at default frame_height)
 - `DEFAULT_ROW_HEIGHT = 1.0` (20px + 3px spacing = 23px)
 - `MIN_COL_WIDTH = 0.5`, `MIN_ROW_HEIGHT = 0.5`
@@ -164,34 +164,31 @@ A sticky header cell is painted into its band (render_layer); a layer owner insi
                           └─────────────────────────────────────────┘
 ```
 
-**content_layer**: Owned directly by VirtualMatrix (via LayerOwner). Uses `viewport_cache = true` with `cache_extent = 100.0` for smooth scrolling. Cell widgets are registered to `layer.widgets` and rendered at fixed content-space positions; the compositor handles the viewport shift via `layer.scroll_offset`. The layer is rendered with a **Pull/SlotBuffer** model (see "Content-Layer Render Model" below): each frame it visits every visible cell and slot-skips the ones whose buffer already holds their current pixels.
+**content_layer**: Owned directly by VirtualMatrix (via LayerOwner). Uses `viewport_cache = true` with `cache_extent = 100.0` for smooth scrolling. Cell widgets are registered to `layer.widgets` and rendered at fixed content-space positions; the compositor handles the viewport shift via `layer.scroll_offset`. The layer **repaints damage** (see "Content-Layer Render Model" below): its cells hold no surface, and a pass repaints only what its damage record says changed. Its chrome ScrollView's own content layer holds no widget and repaints damage too.
 
-**Sticky layers**: Owned by the child ScrollView. Cells on sticky layers are repositioned to screen-space coordinates every frame (via `reposition_sticky_cells` or the fast-path `compute_sticky_blit_plans`), because these layers do NOT use viewport_cache.
+**Sticky layers** (the bands): Owned by the child ScrollView; they do NOT use viewport_cache and hold no scroll_offset.
+Their cells are placed at screen-space coordinates by the ONE placement rule, `sticky_cell_rect` (the sticky pass
+`reposition_sticky_cells` for the existing cells, `update_visible_cells` for the ones it creates). The bands **repaint
+damage** (RENDERING_LAWS, "A sticky band"): a band's record keeps the scroll its cells were painted at, and a scroll
+step SLIDES the band's pixels by the change of the painted scroll on its axis - the row band in x, the column band in
+y, the corner never - and repaints only what changed (cells that entered, left or resized, the strips the slide
+uncovered, a ruler whose axis moved). A position-only move of a cell marks its band, not its primitives (they are
+local: RENDERING_LAWS, "Primitives are local"). The grid pairs band widgets by its canonical cell key and the rulers
+by their role (`VirtualMatrix#damage_key`, asked through the chrome ScrollView).
 
-**Who paints the grid lines, and therefore who must clear.** `row_height_pixels` is
-`grid_spacing + content`, while a cell is laid out at `row_sizes[row] - grid_spacing`
-(`sticky_reposition.cr`, `blit_plan.cr`). So between every pair of rows — and every pair of columns —
-there is a `grid_spacing` strip that **no cell ever paints**. Those strips are the layer clear's
-share of the buffer, which makes "was this layer cleared?" a question with visible consequences.
+**Who paints the grid lines.** `row_height_pixels` is `grid_spacing + content`, while a cell is laid out at
+`row_sizes[row] - grid_spacing` (`sticky_reposition.cr`). So between every pair of rows — and every pair of columns —
+there is a `grid_spacing` strip that **no cell ever paints**: the band's background. A damage pass repaints it with
+whatever it damages - a cell that left damages what it showed, its strip included - so a band needs no clear when its
+cells change. Only a band something changed on is marked, by what changed: a moved cell marks its band
+(`note_position_change`), a resized one re-derives its primitives, a created one is marked where it is put on the band,
+a detached one marks the band it leaves (`detach_cell`) - on a jump every sticky cell is destroyed and recreated at
+its final place, and nothing moves (field report 2026-09-16, "remnants of other numbers"). A band nothing changed on
+runs no pass (a vertical step leaves the row band and the corner alone).
 
-The invariant: **a sticky layer must be cleared on any frame that changes which cells are on it.**
-The two passes divide that between them:
+**cursor_overlay_layer**: Owned directly by VirtualMatrix. Renders cross-hair highlight bands via CursorOverlayWidget, its one widget (`render_layer`), using additive blend (dark themes, `cursor_highlight_delta` >= 0) or subtractive blend (light themes, negative delta) - pulled from the grid (`compute_blend_for_layer`), so it follows the live delta. Transparent background color `(0,0,0,0)`. Like every layer it repaints damage; its widget is derived (see Cursor Overlay).
 
-| frame | pass | clears? |
-|---|---|---|
-| ordinary scroll (cells recycled a row at a time, cached textures alive) | `compute_sticky_blit_plans` | yes — its fast path clears the buffer, then re-blits |
-| a cell moved or resized but nothing blits | `reposition_sticky_cells`, `any_changed` | yes |
-| **every sticky cell destroyed and recreated at once** (thumb slammed to the end stop) | `reposition_sticky_cells`, `cells_destroyed` | yes — *this case was missing until 2026-09-16* |
-
-The third row is the subtle one and was the bug fixed on 2026-09-17: on such a frame nothing *moves* — the cells
-are new and are laid out at their final position, so `any_changed` is false — and nothing has a
-cached texture, so `sticky_cells_can_use_blit_plan?` bails and the clearing fast path never runs.
-`sync_cells_to_layers` then marks only the new cells for render, each paints its own box, and the
-strips keep the previous rows' glyphs. Hence `run_sticky_pass(cells_destroyed)`: destruction is the
-precise trigger, because a cell that went away leaves ink with nothing obliged to paint over it,
-while creation alone cannot leave any.
-
-**cursor_overlay_layer**: Owned directly by VirtualMatrix. Renders cross-hair highlight bands via CursorOverlayWidget using additive blend (dark themes, positive `cursor_highlight_delta`) or subtractive blend (light themes, negative delta). Transparent background color `(0,0,0,0)`.
+**drag_overlay_layer**: Owned directly by VirtualMatrix. Renders the cell drag decals via DragOverlayWidget, its one widget, at Normal blend and `DRAG_OVERLAY_OPACITY`; repaints damage, its widget derived like the cursor overlay's.
 
 ### Buffer-origin contract — one reader, one writer
 
@@ -206,11 +203,10 @@ The invariant is kept correct-by-construction by collapsing the math to **one re
 
 - **One reader** — `Layer#viewport_sample_origin(bw, bh, vw, vh)`: THE composite authority for "where in the
   buffer does the viewport start". Every composite path routes through it — `SFMLRenderer`, the
-  `TestRenderer`, the `immediate_mode_only` ground-truth blit, and the `-Dcache_validation` instrument
-  (`validate_immediate_mode`) — so no hand-mirrored copy can drift (the 2026-06-05 "content offset" hunt
+  `TestRenderer`, and the `-Dcache_validation` instrument (`validate_immediate_mode`) — so no hand-mirrored copy can drift (the 2026-06-05 "content offset" hunt
   ended with a correct compositor and a drifted capture mirror; that class is now structurally impossible).
   The `.clamp` inside it is a **defensive memory-safety bound** on the texture read (prevents an OOB
-  `blit_region`), **provably identity** under the invariant — not a behavioral fallback.
+  read), **provably identity** under the invariant — not a behavioral fallback.
 - **One writer** — `Layer#compute_buffer_origin(bw, bh)` computes the always-whole, always-fitting origin
   (preserving the `cache_extent` quantization grid away from capacity); `recenter_origin!` is the only
   public mutator and all first-render / needs_clear / recenter sites funnel through it.
@@ -286,14 +282,14 @@ Content cell (row=5, col=3):
 ### Cell Lifecycle Flow
 
 ```
-1. update_visible_cells(viewport_w, viewport_h)
+1. update_visible_cells   (the viewport: the cells' area of the last layout, @cells_area)
    │
-   ├── Compute visible indices via StickyMath.sticky()  [O(log n) bsearch + cached O(n)]
+   ├── Compute visible indices via StickyMath.sticky_fast()  [O(log n) bsearch + cached O(n)]
    │
    ├── Early-exit if visible_key unchanged              [O(1) cell-set gate]
-   │   └── reposition_sticky_cells or compute_sticky_blit_plans
-   │       (only gates cell create/destroy — content re-render is
-   │        decided per-slot at render time, see below)
+   │   └── reposition_sticky_cells
+   │       (only gates cell create/destroy — content repaint is
+   │        decided by the damage record at render time, see below)
    │
    ├── Compute creation/destruction regions (with buffers)
    │
@@ -311,7 +307,8 @@ Content cell (row=5, col=3):
    │
    ├── Compute visible compound sizes (sticky compounds only)
    │
-   ├── Re-layout during resize drag (content cells at affected positions)
+   ├── Re-place the live content cells when what places them moved (content_cell_rect;
+   │   a drag's cells past the line shifted with the content layer's resize move)
    │
    ├── Reposition sticky cells (screen-space)
    │
@@ -319,41 +316,37 @@ Content cell (row=5, col=3):
        └── get_cell_layer() routes to content/sticky_row/sticky_col/sticky_corner
 ```
 
-### Content-Layer Render Model (Pull / SlotBuffer)
+### Content-Layer Render Model (damage)
 
-The content layer is rendered with a **Pull/SlotBuffer** model, not a
-dirty-widgets / early-exit model. Every frame, the layer renderer **visits every
-visible cell** and decides re-render vs. skip per cell against a
-`{rev, buffer_pos}` slot key (see `REACTIVITY.md`, axis 2 "spatial coherence",
-for which the matrix viewport-cache slot is the canonical example; and
-`LAYER_RENDERING_ARCHITECTURE.md` for the generic render mechanics):
+The content layer repaints DAMAGE (as every layer does; RENDERING_LAWS.md, "A layer repaints
+damage", and `LAYER_RENDERING_ARCHITECTURE.md` for the generic mechanics). A pass walks every content cell once,
+records its span, the part it shows and its output, and repaints only where that record differs from the last one:
 
-- The slot key is `{content version, BUFFER position}` where the content version
-  is the cell's `primitives_version` (auto-captures theme/zoom/layout) and the
-  buffer position is `content_pos − buffer_origin`. The methods are
-  `slot_fresh?` / `slot_rev_matches?` / `stamp_slot` on `Widget`.
-- `slot_fresh?(buffer_pos)` → the buffer already holds this cell's current pixels
-  at this buffer position (rev *and* buffer_pos unchanged since the last blit) →
-  the renderer returns without touching it. This is the common smooth-scroll case.
-- The soundness invariant is that `buffer_pos` moves **in lockstep** with the
-  pixels: on a scroll recenter the buffer's pixels are **blit-shifted**, and
-  `shift_slot(dx, dy)` shifts each cell's stamp by the same amount; a reflow/clear
-  disposes the backend so the slot is forced stale. A re-entering or moved cell has
-  a stale `buffer_pos` (or no backend) and falls through to re-render. Only the
-  newly-exposed edge strip is actually re-rendered.
-
-This visit-all-then-slot-skip model re-renders roughly **6.5× fewer cells per
-scroll** than the previous dirty-widgets/early-exit approach, and it is
-correct-by-construction: visiting every visible cell means a change to any cell
-can never be missed.
+- **Pairing by what a cell stands for.** Cells come and go in no stable order, so the layer's owner keys each one
+  (`Widget#damage_key`): the matrix answers the `{row, col}` of the cell's merged region's canonical top-left (high
+  bit set), kept in `@damage_keys` (by identity, written where the cell is created, deleted in `detach_cell`). A
+  scroll step repaints only the cells that entered or left, plus the strips a recenter uncovered. A widget with no key
+  falls back to its index. A new adapter instance is whole damage.
+- **The scroll-only gate.** A wheel step inside the buffer that creates no cell and moves no ink runs NO pass: the
+  composite resamples the buffer. `apply_scroll` does not mark the matrix (it paints nothing;
+  the frame wakes by the layer's `scroll_rev`); entering cells mark themselves. A viewport that leaves the buffer
+  recentres it by a move (`copy_within`) and repaints the uncovered strips.
+- **Held ink.** `update_ink_regions` marks a cell whose ink a region change actually moves (`ink_moves_under?`; nil
+  = can't tell = mark). The answer is derived from the cell's last draw: every draw starts from no remembered ink
+  (`Widget#begin_draw`), so a widget that placed none - the containers, a solid fill - answers false and is
+  not repainted on every scroll, with nothing declared.
+- **Resize moves.** See "Resize" below: a drag frame moves the buffer past the line and repaints the line and strip.
 
 **`@last_visible_key` is no longer the scroll optimization.** It tracks
 `{visible_rows, visible_cols}` and now serves only as a **cell create/destroy
 gate** in `update_visible_cells`: when the visible index *set* is unchanged
 (common during smooth scroll), `update_visible_cells` skips the create/destroy
-work and only repositions sticky cells / computes blit plans. Whether content
-cells re-render is decided entirely by the per-slot check at render time, not by
-this key.
+work and only repositions sticky cells. Whether content
+cells repaint is decided by the damage record at render time, not by this key.
+A change that must make the cells again whatever shows - the lines resized, a zoom, a reload, a rebuild, a cell
+invalidated, an ancestor's collapse - DROPS the key (nil, which differs from every key): `invalidate_dimension_caches`
+drops it with the caches, `zero_bounds!` and the cell invalidation flush drop it alone. There is no separate
+"force" flag.
 
 > **Soundness guard — the early-exit's premise can be externally falsified.** The gate assumes the
 > active cells are validly laid out when the index set is unchanged. An **ancestor collapse** breaks
@@ -362,60 +355,50 @@ this key.
 > natural full size; the collapse clips at the ancestor). On a *plain* re-expand (no intervening
 > resize) the visible key is unchanged, so a naive early-exit leaves the cells at `0×0`, the zero-size
 > collect guard drops the whole body, and only the sticky Rank column survives — a blank matrix. So
-> the gate ALSO re-runs the create/destroy loop (which re-lays-out any zeroed cell) when a probe of one
-> active cell finds it zeroed. Guarded by `spec/rendering/matrix_viewport_stale_after_reexpand_spec.cr`
+> the collapse itself (`VirtualMatrix#zero_bounds!`) drops the key: the next update re-runs the create/destroy
+> loop, which re-lays-out every zeroed cell. (A cell of zero size is otherwise legal - a 0-height row - so the
+> cells' sizes cannot tell.) Guarded by `spec/rendering/matrix_viewport_stale_after_reexpand_spec.cr`
 > (both the resize-grow scenario and the plain collapse→expand one).
 
 ## Scroll and Viewport Integration
 
-### Bi-directional ScrollView Sync
+### One scroll: the chrome view's
 
-VirtualMatrix owns `@scroll_offset` but delegates scrollbar UI to a child ScrollView:
-
-```
-VirtualMatrix <-------> ScrollView
-  @scroll_offset         scroll_offset
-
-  Push (VM -> SV):
-    on_mouse_wheel, snap_to_cursor, perform_layout
-    -> sv.set_scroll_offset_for_sync(@scroll_offset)
-
-  Pull (SV -> VM):
-    ScrollView scrollbar drag -> on_scroll_changed callback
-    -> sync_from_scroll_view(new_offset)
-
-  Sync detection:
-    @last_synced_scroll_offset tracks which side changed
-    If VM.offset != last_synced -> push to SV
-    If SV.offset != last_synced -> pull from SV
-```
+The matrix's scroll IS its chrome ScrollView's `scroll_offset` (one Source; a rebuild carries it with the view).
+`VirtualMatrix#scroll_offset` reads it, and every writer of the matrix writes it through `write_scroll` ->
+`ScrollView#scroll_offset=` (a write like the view's own gestures': its composite and its bar follow, no layout; the
+view clamps nothing - it has no content of its own - so the grid's range holds). The scroll is a
+COMPOSITING input: no layout reads it. The viewport serves it - `apply_scroll` shows it (the content layer's offset,
+the rulers' axis Sources) and makes the cells at it - and records what it shows in `@shown_scroll`, served state
+that nothing else writes. `perform_layout` lays the cells out at `@shown_scroll` (clamped to its new range on a
+shrink, written back to the view), so a scroll lays nothing out and registers no layout reader.
 
 ### Scroll Updates (coalesced to once-per-frame)
 
-Scrollbar thumb drag fires `on_scroll_changed` → `sync_from_scroll_view` on **every** mouse
-event (~125Hz). Running `update_visible_cells` (cell create/destroy) on each one backs the event
-loop up into a multi-second freeze at large grids. So the thumb path is **deferred**:
-`sync_from_scroll_view` applies only the cheap compositing offset and flags
-`@pending_scroll_update`; `pre_render_flush` runs the expensive cell management **once per
-frame**, for the only scroll position the user actually sees. (`on_mouse_wheel` is discrete and
-stays synchronous via `apply_scroll`.)
+The matrix's own writers (the wheel, a cursor or caret reveal, a size change in `pre_render_flush`) serve at once
+(`apply_scroll`). The view's own gestures (thumb drag, arrows, track) write its offset on **every** mouse event
+(~125Hz); running `update_visible_cells` on each backs the event loop up into a multi-second freeze at large grids,
+so they are served once a frame: `pre_render_flush` finds the view's offset differing from `@shown_scroll`
+(`scroll_pending?`) and serves it, for the only scroll position the user actually sees. A press serves a pending one
+first (its hit test reads the shown scroll), and `App#finish_frame` serves it for a grid whose layers were not in the
+frame (`input_flush_pending?`).
 
-> This deferral was once removed as "unnecessary complexity" and the freeze came straight back —
-> coalescing is the architecture, not an optimization. Each coalesced update is itself O(visible)
-> (see StickyMath above), so the result is cheap *and* once-per-frame.
+> Coalescing is the architecture, not an optimization: it was once removed as "unnecessary complexity" and the
+> freeze came straight back. Each coalesced update is itself O(visible) (see StickyMath above).
 
 ```
-sync_from_scroll_view(new_offset):   <- scrollbar thumb/track, potentially every mouse event
-  1. @scroll_offset.set(new_offset)              (Source.set — notify)
-  2. layer.scroll_offset = new_offset            (compositor shifts cached content immediately)
-  3. @pending_scroll_update = true               (DEFER cell create/destroy to the frame)
-  4. mark_needs_render + mark_cursor_overlay_dirty
-       (rulers self-enqueue via auto-captured scroll_offset)
-
-pre_render_flush():                  <- called by layer_renderer once per frame, before render
-  1. if @pending_scroll_update -> update_visible_cells ONCE   (the coalesced update)
+pre_render_flush():                  <- once per frame, at its first layer's turn, BEFORE that layer's gate
+                                        (LayerRenderer#render_all_layers); false at once with no work pending
+  0. poll_overlay_inputs (the caret, the highlight digest) - a changed poll returns true even with no work
+  1. if scroll_pending? -> apply_scroll ONCE   (the coalesced update: a view gesture's scroll, a detach pass's cells)
   2. process pending adapter invalidations + change-animation
 ```
+
+**Work pending** (checked by `VirtualMatrix#pre_render_flush` itself): a deferred scroll, resize, invalidation, fit or auto-size; a
+scroll since its last flush, or cells placed since (held ink may move: the ink rule); a sticky band a cell marked
+in place since its last flush (a mark a covered band keeps is not new work). An idle grid beside activity
+elsewhere, or a covered one, runs no flush - no adapter `start_frame`, no cell scan. A covered grid with work
+pending flushes at its turn too, so the layers its new cells own are collected that frame.
 
 **Why the deferral lives in VirtualMatrix, not the event loop.** Render-coalescing is already
 general: the SFML loop drains the queued events and renders once per batch (`sfml_renderer.cr`
@@ -423,9 +406,9 @@ general: the SFML loop drains the queued events and renders once per batch (`sfm
 leaves a rebuild pending, see `EventBatch`). But it still *dispatches* every mouse
 event to widgets — deliberately, since dropping events would break anything that needs each one
 (drag precision, gestures). `pre_render_flush` is likewise a general hook (`widget.cr`, invoked
-on every layer owner). So the only VirtualMatrix-specific part is the *decision* to defer its
+on every layer owner, which returns at once when it has nothing to do). So the only VirtualMatrix-specific part is the *decision* to defer its
 scroll work into that hook — and it's the only widget that needs to, because it's the only one
-whose per-mouse-move work (cell create/destroy, sticky math, blit plans) is heavy enough to back
+whose per-mouse-move work (cell create/destroy, sticky math) is heavy enough to back
 the event loop up. Cheap per-event widgets (hover, labels) ride the existing render-coalescing.
 
 ### effective_content_size Two-Pass Algorithm
@@ -440,7 +423,7 @@ Pass 2: Check if horizontal scrollbar now needed -> reduce height
 
 ## StickyMath Algorithm
 
-The `StickyMath.sticky()` function is the core visibility algorithm, ported from an ImGui implementation.
+The sticky visibility algorithm (`StickyMath.sticky_fast`; its linear reference `sticky` lives in sticky_math_spec as the ground truth) was ported from an ImGui implementation.
 
 ### Inputs and Outputs
 
@@ -494,7 +477,7 @@ An adapter that knows its header count wants exactly:
 
 ### Incremental Caching Strategy
 
-Full `sticky()` recomputation is O(n). To avoid this per-scroll:
+A full linear `sticky()` recomputation would be O(n). To avoid this per-scroll:
 
 ```
 Per-resize (O(n) once):
@@ -506,7 +489,7 @@ Per-scroll (O(log n)):
   bsearch on cumulative array -> {num_shifted, index_beyond}
   This is the "sticky cache key"
 
-Full sticky() only when cache key changes:
+Full sticky_fast() only when cache key changes:
   @last_col_sticky_key -> @last_col_sticky_result
   A boundary crossing (column shifts in/out) invalidates the cache
 ```
@@ -529,7 +512,7 @@ Merged:     { {0, 0}, {0, 2} }             (3-column header spanning cols 0-2)
 
 **Static handle (top-left)**: Used for sticky compound cells. The widget key is always `{min_row, min_col}`. Sticky cells don't need handle shifting because they are always visible (not subject to viewport_cache buffer limits).
 
-**Dynamic handle (first visible cell)**: Used for content compound cells. When the top-left scrolls out, the first visible cell of the merged region takes over as the widget key. This uses `calc_visibles()` output to find the first visible row/col within the bounding box. Prevents destroy+create cycles as the merged region scrolls.
+**Dynamic handle (first visible cell)**: Used for content compound cells. When the top-left scrolls out, the first visible cell of the merged region takes over as the widget key. This uses `StickyMath.first_visible_at_or_after` over the shifted set (O(1) membership) to find the first visible row/col within the bounding box. Prevents destroy+create cycles as the merged region scrolls.
 
 ```
 Example: Merged region (rows 3-5, cols 2-4)
@@ -576,11 +559,11 @@ Auto-scrolls to keep the cursor cell visible. Follows the render-only pattern (n
 4. Compare cell screen position against viewport boundaries
 5. Adjust scroll_offset if cell is behind sticky header or off-screen
 6. Clamp scroll values
-7. If scroll changed: update layer.scroll_offset, sync to ScrollView,
-   update_visible_cells, mark_needs_render
+7. If scroll changed: apply_scroll (update layer.scroll_offset, sync to ScrollView,
+   update_visible_cells; the overlays follow the scroll Sources, unmarked)
 ```
 
-Key detail: `viewport_width/height` comes from `@content_layer.bounds.width/height`, which already accounts for scrollbar space via `effective_content_size()`.
+Key detail: `viewport_width/height` is the cells' area (`@cells_area`, which the content layer's bounds pull), which already accounts for scrollbar space: its layout derived it by `effective_content_size()`.
 
 ### Proxy Focus Model
 
@@ -588,7 +571,7 @@ VirtualMatrix is a `focus_scope` -- it retains real FocusManager focus while del
 
 ```
 VirtualMatrix (real focus, is_focus_scope?)
-  └── @proxy_focused_widget -> TextInput cell
+  └── @proxy_edit (ProxyEdit: widget, rc, commit baseline) -> TextInput cell
         @proxy_focused = true
         effectively_focused? = true -> renders cursor, handles text
 
@@ -605,7 +588,11 @@ Event dispatch (on_key_down):
 
 Text input (on_text_input):
   1. snap_to_cursor(for_edit: true)
-  2. Forward to proxy if exists
+  2. on_cell_activate (an app-level drill-down) if it takes the character - the cell's act: not at a disabled cell
+  3. Forward to proxy if exists
+  4. A cell at the cursor that takes no keyboard (read-only, or disabled - one disabled while it holds the proxy too)
+     takes no text: ignored
+  5. Anything else with cells instantiated is a broken precondition (asserted)
 ```
 
 ### QuickEntry vs FullEdit Modes (TextInput)
@@ -619,10 +606,13 @@ QuickEntry (cell-nav, default):
   Arrow keys -> grid navigation (move between cells; commits the current edit)
   Typing     -> replaces the cell's value (pending_replace on a fresh cell); the caret
                 appears, but the mode STAYS QuickEntry so arrows still accept-and-move
-  Enter      -> ENTER full-edit
-  Escape     -> cancel any typed-but-uncommitted edit; back to the fresh type-to-replace
-                state (value restored, NO caret)
-  A fresh cell (not yet typed) shows the cursor cell-flash and NO caret.
+  Backspace  -> takes the parked value's LAST character (a parked caret is its end)
+  Enter      -> ENTER full-edit, the caret at the end
+  Escape     -> cancel any typed-but-uncommitted edit (value restored, and a Change saying
+                so before the Cancel); back to the fresh type-to-replace state (NO caret).
+                A parked cell has nothing to abort: its value stays, whoever wrote it.
+  A fresh cell (not yet typed) shows the cursor cell-flash and NO caret. A parked cell's
+  caret is its END, whatever an earlier edit left (TextInput#unpark).
 
 FullEdit (character editing):
   wants_arrow_keys? = true
@@ -630,8 +620,14 @@ FullEdit (character editing):
                 single-line value is start/end, i.e. unchanged)
   Home/End   -> start/end of the LINE; Ctrl+Home / Ctrl+End the whole value
   Typing     -> inserts at the caret
-  Enter      -> commit + LEAVE full-edit (back to QuickEntry, SAME cell)
-  Escape     -> cancel (restore value) + back to QuickEntry (clean, no caret)
+  Enter      -> commit + LEAVE full-edit (back to QuickEntry, SAME cell): the editor
+                accepts and declines the key, the grid commits and re-arms the cell
+  Escape     -> cancel (restore the value from before the edit, with its Change) + back
+                to QuickEntry (clean, no caret)
+
+The grid commits a cell whose value moved from what it showed when it took the keyboard
+(ProxyEdit's commit baseline, the grid's own); the editor's undo point is a separate
+fact, moved by its Enter and Escape.
 ```
 
 Two further keys, in either state:
@@ -642,8 +638,10 @@ Two further keys, in either state:
       Enter alone (so Ctrl+Space on a checkbox cell still activates), on the proxy being a
       TextInput (a ComboBox returns true for Enter and would expand its dropdown instead),
       and on that editor being multi-line (so a numeric or drill-down cell is untouched).
-      From the parked state the chord opens full edit and parks the caret at the end first —
+      From the parked state the chord opens full edit first (the caret at the end) —
       inserting without that destroys the cell, because the next typed character replaces.
+      Over a selection (Ctrl+A) the break replaces it. The grid sizes the cell's lines;
+      the editor does not lay itself out for them.
   Home/End while PARKED -> DECLINED, so the grid's own Home (column 0) and Ctrl+Home (cell
       {0,0}) reach the matrix. They were previously consumed by the editor with no visible
       effect, which left both dead on every text cell.
@@ -655,16 +653,18 @@ Overlay below).
 
 ## Cursor Overlay
 
-The CursorOverlayWidget renders on a separate layer with additive or subtractive blending:
+The CursorOverlayWidget renders on a separate layer with additive or subtractive blending, pulled from the grid
+(`compute_blend_for_layer`) and following the LIVE delta (the explicit `cursor_highlight_delta`, nil = the theme's):
 
 ```
-cursor_highlight_delta > 0:  Additive blend (brighten, for dark themes)
+cursor_highlight_delta >= 0: Additive blend (brighten, for dark themes)
 cursor_highlight_delta < 0:  Subtractive blend (darken, for light themes)
 
-Primitives (when flash_on):
+Primitives:
   1. Horizontal band  (row highlight, full row PITCH thick — a contiguous strip)
   2. Vertical band    (col highlight, full col PITCH thick — a contiguous strip)
-  3. Cell flash rect  (the cursor CELL, brighter/darker intensity)
+  3. Cell flash rect  (the cursor CELL, brighter/darker intensity; only in the flash's on phase)
+  4. Change highlights (a white wash on each highlighted cell box, while the adapter has active highlights)
 
 Bands extend into sticky areas to highlight headers, but NOT when
 the cursor itself is on a sticky row/col (avoids header-highlighting-header).
@@ -677,29 +677,34 @@ the flash blinks (400ms) that asymmetric overhang reads as the cell's text jitte
 sizing it to the cell keeps the blink aligned. Guarded by
 `spec/widgets/virtual_matrix/cursor_flash_cell_align_spec.cr`.
 
-Cursor flash uses a repeating timer (`CURSOR_FLASH_MS = 400ms`) toggling `flash_on`. Moving the cursor restarts the flash cycle with `flash_on = true` for immediate visual feedback. The whole-cell flash (primitive 3) is suppressed for the cursor cell while it draws its own caret (an actively-edited TextInput — see `cursor_cell_draws_edit_caret?`), so the flash and the caret never compete; a fresh (not-yet-typed) cursor cell shows the flash.
+Cursor flash uses a repeating timer (`CURSOR_FLASH_MS = 400ms`) toggling the grid's `cursor_flash_on` (a Source, the one copy of the phase). Moving the cursor restarts the flash cycle with `cursor_flash_on = true` for immediate visual feedback (every placement ends in `cursor_placed`: the flash restarted, the proxy - the keystroke target - moved with it; no layout reads the cursor: `cursor_rc` is clamped where it is read to the grid's line counts, so a host may name a cell the grid gets only with its next rebuild - it shows on the last line until then). The whole-cell flash (primitive 3) is suppressed for the cursor cell while it draws its own caret (an actively-edited TextInput — see `cursor_cell_draws_edit_caret?`), so the flash and the caret never compete; a fresh (not-yet-typed) cursor cell shows the flash.
 
-### Bounds-grow pixel-clear invariant
+### The overlay is derived
 
-The cursor overlay layer is configured with `skip_rebuild_clear = true` because
-the widget has `CachePolicy::Never` and regenerates primitives every frame —
-so in normal operation a per-frame clear is wasteful. But `CachePolicy::Never`
-only promises "fresh primitives", not "fresh pixels over the entire layer": the
-widget only draws its current highlight region.
+The CursorOverlayWidget (like the DragOverlayWidget) is `CachePolicy::Dynamic`: its primitives node captures every
+input as a Source - the line Sources `row_dims_rev` / `col_dims_rev` (read FIRST, before any early return, so a compute
+that returns while the size caches are empty still captured what refills them), the scroll, `cursor_rc`,
+`cursor_flash_on`, `cursor_highlight_delta`, `Theme.current`, two POLLED inputs and the host's signal counter. Its
+back-reference `matrix` is a `reactive_property`, so `copy_state_from`'s re-bind is a tracked write and the node
+re-reads the new grid's Sources. Nothing marks it: a change re-derives the node, the node's enqueue wakes the frame
+(`Layer#mark_needs_render` bumps `render_rev`), and the layer, which repaints damage like every other, repaints the
+band the overlay left and the one it drew. A flash toggle is such a change.
 
-When the overlay layer's bounds *grow* (e.g. a sibling panel collapses and the
-matrix gains height) while its pre-allocated backend still fits the new
-bounds, `size_changed?` returns false and no automatic re-clear happens.
-The newly-exposed area then retains whatever was there before (old highlight
-pixels, or uninitialized memory for a fresh texture) — producing a cursor
-band that stops one row short, or a ghost row below the data.
+The two inputs no writer of the grid's sets are polled once per frame at the head of `pre_render_flush`
+(`poll_overlay_inputs`, behind the Sources' equality gates; a changed poll makes the flush return true): whether the
+cursor cell draws its own editor caret (focus leaving for another panel changes it with no input here), and a digest
+of the change highlights as drawn (alpha // 2 per visible cell, computed only while `adapter.has_active_highlights?`),
+so a solid hold repaints nothing.
 
-`setup_cursor_overlay_layer` defends against this declaratively: it sets
-`@cursor_overlay_layer.not_nil!.clear_on_grow = true`. The renderer's
-size-change handler checks `Layer#grew?` (compares `@last_rendered_bounds`
-against current bounds) and clears the whole layer on a grow before the
-partial painter runs. This is a generic Layer property, not a per-widget
-guard — any partial-painter layer can opt in the same way.
+The public `mark_cursor_overlay_dirty` / `mark_drag_overlay_dirty` remain only as the HOST's signal that adapter state
+an overlay draws changed (the highlights; the decal): each bumps its counter Source (`cursor_signal_rev` /
+`decal_signal_rev`). The grid itself never calls them. The contract for a time-based highlight
+(`MatrixAdapter#cell_highlight_alpha`): the host signals whenever the DRAWN highlight changes - every fade frame, the
+tick a fade-in reaches full, once at the end; the grid wakes no frame of its own for it. The drag overlay reads the
+drag state (`drag_source_cell`, `drag_source_provisional?`, `drag_target_cell` - tracked Sources) the same way.
+
+A grown overlay layer (a sibling section above collapsed, the matrix gained height) needs no clear: its widget's
+tight re-layout to the new size touches its node, and the band reaches the new area.
 
 ## Interactive Resize
 
@@ -711,102 +716,111 @@ detect_resize_edge(point):
   - Row borders: in left ruler strip (sx < ruler_w), within RESIZE_TOLERANCE
 
 On mouse_down:
-  Store: resize_axis, resize_index, resize_start_mouse, resize_start_size
+  Store: resize_axis, resize_index, resize_start_mouse, resize_start_size (plain gesture state: no layout)
+
+The pointer (resize_pointer) is in the RESIZED LINE's space: the coordinate less the line's basis (resize_basis: the
+grid's origin past the ruler, less the painted scroll on that axis when the line scrolls, index >= sticky count) -
+decided by the line, never by where the pointer is (a sticky line's drag changes the band it would be compared with).
+So a wheel step while the resize is held, or another widget re-laying the grid out mid-drag, moves the line under
+the pointer, and the next move puts the edge under it again. Only the drag's own layout is taken out: a move of a
+grid sized by its lines is laid out inside the move (grow_with_lines) - first whatever else is due (another widget's
+re-layout, which moves the line under the pointer), then the pointer read, the sizes committed, and the grid with
+what its size moves laid out (Widget.flush_pending_layouts) - so that last layout is the drag's alone, and
+resize_start_mouse moves by what it moved the line's space for the pointer where it rests on the window (to_window
+before, to_content after): the origin under the grid's own growth (right-aligned, centred, a centred column holding
+it), a scroll its shrink clamped (its own, capped and scrolled to its end; an ancestor view's). Counted as travel, the
+column ran away from a pointer at rest and the row collapsed at twice its pace. A wheel step's scroll is shown by the
+frame's flush, after the move. A fill grid's moves are laid out by nothing; any layout of it mid-drag is someone
+else's.
 
 On mouse_move (during drag):
-  delta_pixels = current_mouse - resize_start_mouse
-  new_size = resize_start_size + delta_pixels / @frame_height
-  set_col_width_for_drag(index, new_size.clamp(MIN, MAX))
+  delta_pixels = resize_pointer(point) - resize_start_mouse
+  new_size = resize_start_size + delta_pixels / frame_height
+  set_col_width_for_drag(index, max(new_size, MIN))
+  sized_by_lines? -> grow_with_lines     <- commit_line_sizes, laid out at once: the grid grows live (below)
+  else            -> @pending_resize_update, served by pre_render_flush (in flight)
 
 On mouse_up:
-  Update ScrollView content_size
+  commit_line_sizes  <- the layout's placement input (@committed_line_sizes): the matrix re-lays itself out once
+                        (the extents, the scrollbars, the cells at the final sizes)
   Clear resize_axis -> ResizeAxis::None
+
+A host's row_height / col_width commits too (no mark_needs_layout walk); a fill grid's moves are in flight - served by
+pre_render_flush - until the release commits them.
 ```
+
+### A content-sized grid grows live
+
+A grid whose size stands on its lines - its measure read them: a `shrink_to_content` grid, whose measure, min
+intrinsic sizes and natural width sum them - follows the pointer: every move commits the sizes, as the release does, and is laid out
+at once (grow_with_lines: Widget.flush_pending_layouts, as lay_out_moved_lines does for a line writer outside the
+frame's layout) - its size asked again, what its size moves laid out (the row beside it, the column under it), and
+its own perform_layout does the reflow, the sticky chrome and the extents at the sizes of that move. The frame's
+layout then has nothing of the drag's left to do. Nothing moves at the release: the grid already stands at its sizes. A grid capped by
+`max_height` or by the width it is given stands at the cap, its extents live (the scrollbar follows the moves; scrolled
+to its end, a shrink clamps the scroll, and the lines above the dragged one slide down by it). The
+fact is derived from the read, never from the mode (`sized_by_lines?`: the grid is a layout reader of
+`@committed_line_sizes` - registered by the measure's read through the `col_widths` / `row_heights` getters); a grid
+whose measure fills its place never reads them, so its moves stay in flight exactly as before. Told by a commit, the
+grid registers again at its next query - the move's own layout - so every move commits; a grid not laid out yet (a
+rebuild's new instance before its first layout) has not read them, and its move stays in flight until that layout. A FocusLost mid-drag ends the gesture as its release (App#end_gesture):
+the sizes stay. Spec: `spec/widgets/virtual_matrix/live_grow_resize_spec.cr`; scorecard: shrink_drag_moves,
+shrink_drag_release.
 
 ### O(1) Resize Drag
 
-The `set_col_width_for_drag` / `set_row_height_for_drag` methods update the size hash and invalidate dimension caches but **do not call mark_needs_layout**. Instead:
+The `set_col_width_for_drag` / `set_row_height_for_drag` methods update the size hash and invalidate dimension caches but **do not call mark_needs_layout**. For a grid whose size does not stand on its lines (a fill grid) a move is then:
 
 ```
 set_col_width_for_drag:
   @col_widths[col] = width
-  invalidate_dimension_caches
-  @force_cell_update = true
+  invalidate_dimension_caches(rows: false)   <- bumps col_dims_rev: the column and corner rulers re-derive; drops
+                                                the visible-index key, so the next update makes the cells again
   (No mark_needs_layout!)
 
-on_mouse_move (resize):
+on_mouse_move (resize), served once a frame by pre_render_flush (flush_resize_update):
   set_col_width_for_drag(...)
-  mark_ruler_widgets_dirty     <- RESIZE-only; rulers don't depend on the resized geometry reactively
-  Update corner widget bounds
-  Sync sticky layer bounds
-  update_visible_cells(...)    <- Re-layouts affected cells
-  mark_needs_render            <- Render only, no full layout
+  refresh_sticky_geometry      <- the corner ruler and strip laid out, the chrome view's sticky extents set (its
+                                  bands pull their rects: ScrollView#sticky_regions)
+  update_visible_cells         <- Re-layouts affected cells
+  mark_needs_render            <- Render only, no full layout (a content-sized grid: its layout, above)
 ```
 
-During resize drag, `update_visible_cells` re-layouts only cells whose position or size is affected by the resized column/row. Cells to the left/above the resized dimension are skipped. Size-changed cells get `invalidate_primitive_cache + needs_fresh_background = true`; moved-only cells keep their cached `widget_backend` for fast-path blit.
+A live content cell stands at its box's top-left placement (`content_cell_rect`), whatever moved the lines: `update_visible_cells` remembers what it last placed the cells by (`@cells_placed_on`: the dims revisions, the rulers' room, the gap - read at the update's start), and when that moved - a host's `col_width` / `row_height`, a drag's move, a fit (at the frame's flush, not in the edited cell's change handler), a `show_rulers` toggle - puts every live content cell not made in that update at its rect: an unchanged one is left alone, a size-changed one is laid out and gets `invalidate_primitive_cache`. During a drag, a cell wholly past the dragged line that only moved by the drag's whole-pixel delta is translated (`shift_bounds`, no mark; `note_cells_placed`), and the content layer is asked for a resize MOVE (`Layer#mark_needs_resize_shift`, a `ResizeShift` of the line's leading edge, the first shifted line's new edge and the whole-pixel delta). The next damage pass (`LayerRenderer#damage_buffer`) consumes it on every exit: on a trusted record with neither a reset nor a recenter it moves the buffer past the line's old trailing edge (`copy_within`) with the record's entries there, and repaints the line (one rect across the buffer) and the strip the move uncovered; otherwise it drops the shift and the record's diff repaints the moved cells.
 
-**Rulers on scroll vs. resize.** The four ruler widgets are `CachePolicy::Dynamic`,
-so their primitives nodes **auto-capture `scroll_offset`** (a Source). On a scroll,
-the `scroll_offset` setter notifies and the ruler nodes self-enqueue for re-render
-— `apply_scroll` does **not** call `mark_ruler_widgets_dirty`. `mark_ruler_widgets_dirty`
-is **RESIZE-only**: a column/row size change alters geometry the rulers depend on
-but which is not a reactive Source, so it must be marked explicitly (the cursor
-overlay is `CachePolicy::Never` with no node, so it is still marked explicitly on
-scroll via `mark_cursor_overlay_dirty`).
+**Rulers follow their own axis.** The four ruler widgets are `CachePolicy::Dynamic`, so their primitives
+nodes auto-capture what they read - each its OWN axis: the painted scroll per axis (`ruler_scroll_x` / `ruler_scroll_y`,
+two Sources written by the one scroll setter `write_scroll` and re-derived in `copy_state_from`; a node derived from
+`scroll_offset` would not do, a dirty mark spreads without a value compare) and the line sizes and counts per axis
+(`row_dims_rev` / `col_dims_rev`, bumped by `invalidate_dimension_caches(rows:, cols:)` - every path that changes an
+axis's lines reaches it: the API setters, the drag setters, a re-install of the adapter's sizes, auto-size and fit,
+the handover, zoom). The column ruler reads x and the column lines, the row ruler y and the row lines, the corner
+ruler the column lines, the corner row strip the row lines: a step or a resize re-derives exactly the rulers it
+moves, nothing marks them by hand. The viewport's extent (draw_labels' far edge) is no Source: `perform_layout`
+marks the rulers when it changes (`mark_rulers_dirty`). The overlays are `CachePolicy::Dynamic` too and capture the
+scroll and line Sources they read (see Cursor Overlay): nothing marks them on a scroll.
 
-## Sticky Cell Rendering: Two Paths
+## Sticky Cell Placement: One Rule
 
-### Full Path: reposition_sticky_cells
-
-Computes screen-space positions for each sticky cell and calls `widget.layout()`:
-
-```
-For each sticky cell:
-  1. Compute true content-space position (ruler_offset + cumulative[index])
-  2. For non-sticky dimension:
-     - Non-compound: Use StickyMath positions with pinning for shifting index
-     - Compound: Compute screen-space bounding box from visible constituent cols/rows
-       Pin at sticky boundary, collapse if fully behind header
-  3. If position/size changed:
-     widget.layout(constraints, new_position)
-     widget.invalidate_primitive_cache
-     widget.needs_fresh_background = true
-```
-
-### Fast Path: compute_sticky_blit_plans
-
-The blit plan fast path skips layout+render for cells whose cached texture is still valid, but must NOT silently skip cells whose cache is absent:
+`sticky_cell_rect` places every sticky cell in the matrix's own space; `update_visible_cells` lays a created cell out
+there and `reposition_sticky_cells` moves the existing ones (`widget.layout`, tight, at the rect) when it changed:
 
 ```
-Eligibility (sticky_cells_can_use_blit_plan?):
-  - At least one sticky cell with widget_backend (so we have SOMETHING to blit)
-  - No cached widget_backend is stale (has widget_backend AND needs_render)
-  - No compound cells in non-sticky dimension (they resize on scroll)
-
-  NOTE: cells WITHOUT widget_backend do NOT disqualify the fast path.
-  They are freshly-created cells (e.g. a sibling section collapsed and new
-  sticky rows became visible) and fall through to the render_list below.
-
-Fast path:
-  1. Compute new position (same logic as reposition — compound cells literally so,
-     both delegate to StickyMath.compound_axis)
-  2. Update widget.bounds (what painted_rect, popup anchors and the next layout read)
-  3a. If widget_backend present: create BlitEntry(widget, widget.backend_generation, dest_x, dest_y)
-      (nothing may replace that texture before the plan runs - a recenter spares sticky cells, a detach voids
-      the plan; the blit asserts the generation still matches)
-  3b. If widget_backend absent: append widget to blit_plan_render_widgets
-  4. Set layer.blit_plan = entries, layer.blit_plan_render_widgets = render_list
-  5. mark_needs_full_render (triggers layer_renderer blit plan path)
+For each sticky cell (key = its merged region's top-left):
+  1. A plain cell: its line on each axis (painted_col / painted_row), less the grid gap
+  2. A merged span:
+     - on its PINNED axis: its span from the placed sizes (calculate_merged_width / _height)
+     - on a SCROLLING axis: StickyMath.compound_axis - pinned at the band edge, shrinking as its
+       constituents scroll under it, zero when wholly out
+  3. If the rect changed: widget.layout(tight(rect.size), rect.position) - a position-only move marks
+     the band (primitives are local), a size change re-derives the primitives
+  4. The pass marks no band itself: each change marks its own band (step 3, creation, detach_cell)
+  Under -Dcache_validation the pass first checks the sticky-bounds invariant: where the painted scroll, the lines and
+  the rulers are what the cells were placed for, a sticky cell off its line was moved behind the pass - a LayoutCache
+  failure (validate_sticky_bounds).
 ```
 
-Cost: O(sticky_cells) position math + O(sticky_cells) GPU blits + normal render for
-any uncached cells (usually 0; a handful when bounds grow).
-
-**Cache-validity invariant**: a cell participates in a blit plan only if its
-`widget_backend` accurately reflects its current visual state. The builder MUST
-check both "do I have a cached texture?" AND "is that cache stale?". Silently
-skipping a cell that lacks a cache (instead of rendering it) leaves its layer
-region untouched — blank pixels for the user.
+Cost: O(sticky_cells) position math; the bands' passes repaint what their records say changed, after a slide.
 
 ## Push-Based Adapter Invalidation
 
@@ -839,9 +853,9 @@ Adapter -> VirtualMatrix:
 pre_render_flush() (called before rendering):
   If invalidate_all:
     Re-read dimensions, detach all cells, clear EVERY VM layer's pixels,
-    trigger_update_visible_cells
+    refresh_cells (update_visible_cells over the cells' area, when it has a size)
   If cell invalidations:
-    Detach specific cells, trigger_update_visible_cells
+    Detach specific cells, refresh_cells
 ```
 
 An `invalidate_all!` also raises the app's input barrier (`App#request_frame_before_input`): until
@@ -852,13 +866,11 @@ that frame instead of reading them (`EventBatch`; guarded by
 Cell-level invalidation detaches only the affected cell from `@active_cells`. The next `update_visible_cells` call will recreate it via `adapter.cell_paint()`, picking up the new data.
 
 **Full-invalidate pixel-clear invariant**: `flush_invalidate_all` MUST call
-`mark_needs_clear_and_render` on every VM-owned layer — content, sticky_row,
-sticky_col, AND cursor_overlay. The cursor overlay is easy to overlook because
-its widget has `CachePolicy::Never` ("it always paints fresh"), but the widget
-only paints its CURRENT highlight region; pixels outside that region are not
-touched. If the previous highlight covered a wider area than the post-invalidate
-one, those old pixels remain visible — the cursor band appears to extend past
-the last data row.
+`mark_needs_clear_and_render` on every VM-owned layer that holds cells — content, sticky_row,
+sticky_col (`clear_all_vm_layers_for_invalidate`). The overlays are not on the list: each is derived
+from what it reads, a structural change moves the dimension Sources it captured, and its layer
+repaints the band it painted before as damage - a band wider than the post-invalidate one leaves
+no ghost past the last data row.
 
 ## Reconciliation
 
@@ -873,9 +885,10 @@ reactive_property cursor_rc : Tuple(Int32, Int32) = {0, 0}, reconcile: true
 reactive_property resize_axis : ResizeAxis = ResizeAxis::None, reconcile: true
 # ... and other resize/drag state
 
-# Object refs are carried over via reconcile_property (non-reactive: no
-# Source backing, no read-sweep — just the @[Reconcile] carry-over):
-reconcile_property content_layer : Layer?
+# Its own layers are carried by their type (the own-layer rule) - plain properties:
+property content_layer : Layer?
+# Other object refs (the overlay widgets) are carried via reconcile_property (no Source, no read-sweep):
+reconcile_property cursor_overlay_widget : CursorOverlayWidget?
 
 # Active cells are NOT reconciled:
 # Cells are recreated fresh on rebuild to avoid bounds corruption
@@ -905,35 +918,35 @@ The `copy_state_from` override handles:
    re-derive them — and a matrix holding sizes it cannot explain is grow-only for life
    (see *Content sizing* above).
 4. Applies the CLEAR rule: a swapped-in adapter instance (identity compare) clears
-   every VM layer via the same helper `flush_invalidate_all` uses — deliberate
-   heuristic default, since a fresh instance has no announce history; a same-instance
-   unannounced dims drift is a contract violation (see Push-Based Adapter
+   every VM cell layer via the same helper `flush_invalidate_all` uses (the overlays
+   re-derive instead) — deliberate heuristic default, since a fresh instance has no
+   announce history; a same-instance unannounced dims drift is a contract violation (see Push-Based Adapter
    Invalidation above). Fresh-adapter-per-build apps (dialog-local
    adapters) are legal: they pay a full clear per rebuild — felt cost
    ~nil, the body repaints on a rebuild anyway — and keep their resize state via
-   rule 3. NOTE: sticky layers are additionally cleared unconditionally on every
-   `perform_layout`; do not "optimize" that away without re-checking adapter-swap
-   ghosts on sticky headers.
-5. Invalidates dimension caches and forces cell update
-6. Clamps cursor and scroll offset to the new matrix dimensions
+   rule 3. (The sticky bands are new layers after every rebuild anyway - below.)
+5. Invalidates dimension caches (drops the visible-index key: the next update makes the cells again)
+6. (The cursor needs no clamp: it is read clamped to the new matrix dimensions; the scroll is clamped by the first layout, `clamp_shown_scroll`)
 7. Rebinds adapter invalidation callbacks to the new widget instance
 
-`@last_synced_scroll_offset` is deliberately NOT reconciled: after rebuild, the ScrollView is fresh (offset=0), so the push branch must fire to seed it with the reconciled scroll_offset.
+The scroll carries with the chrome ScrollView (its own reconcile), and `@shown_scroll` with the matrix: the new instance's first layout makes the cells at the scroll the old one showed.
 
 ### Which layers a rebuild carries, and what clears each
 
-A rebuild constructs a new VirtualMatrix; `copy_state_from` carries some layers over (with their retained
-buffers) and the rest are created anew with the matrix's internal ScrollView.
+A rebuild constructs a new VirtualMatrix; every layer goes over to it with its retained buffer and record - the
+own-layer rule (a Layer ivar the old widget owns carries to its successor), the internal ScrollView paired with its
+predecessor by the child reconcile (the new matrix lists it in `copy_state_from`).
 
 | Layer | Across a rebuild | Cleared by |
 |---|---|---|
-| content | CARRIED (`reconcile_property content_layer`) | an announce (it marks the matrix for layout, so the carried layer takes a full-render clear; its flush runs `clear_all_vm_layers_for_invalidate`); an adapter swap (rule 4); a full render whenever something actually re-lays the layer out - a plain rebuild does NOT (contract spec (d)) |
-| cursor overlay + widget | CARRIED | an announce's flush and an adapter swap (`clear_all_vm_layers_for_invalidate`); every cursor move and flash tick (`mark_cursor_overlay_dirty` clears and re-renders); at rebuild time itself only `clear_on_grow` - it is `skip_rebuild_clear` and exempt from `assess_rebuild_staleness` |
-| drag overlay + widget | CARRIED | only `clear_on_grow` - NOT by an announce or an adapter swap (`clear_all_vm_layers_for_invalidate` leaves it out, so rule 4's "every VM layer" overstates); it matters only mid-drag |
-| sticky row / column / corner | NEW (they belong to the internal ScrollView) | first render; `perform_layout` clears all three on every layout (rule 4's note) |
-| the ScrollView's own layer, scrollbar layer | NEW | first render |
+| content | CARRIED (the own-layer rule) | an announce (it marks the matrix for render; its flush runs `clear_all_vm_layers_for_invalidate`, a full-render clear of the carried layer); an adapter swap (rule 4); a full render whenever something actually re-lays the layer out - a plain rebuild does NOT (contract spec (d)) |
+| cursor overlay + widget | CARRIED | never cleared: it repaints damage, and its widget is derived - an announce, an adapter swap (the dimension Sources), a cursor move, a flash tick or a re-bound `matrix` re-derives it and the diff repaints the band it left; a rebuild requests a pass like every damage layer's (`mark_active_layers`), the diff its assessment |
+| drag overlay + widget | CARRIED | the same as the cursor overlay: never cleared, re-derived from the drag Sources, the dimension Sources and `decal_signal_rev` |
+| sticky row / column / corner | CARRIED (the internal ScrollView's, which pairs with its predecessor) | an announce and an adapter swap (`clear_all_vm_layers_for_invalidate`; on a swap the OLD view's bands, the ones that carry); no layout marks them: their records repaint what their widgets changed, a resize damages what it exposed; a band whose stickiness and rulers go off is released |
+| the ScrollView's own layer, scrollbar layer | CARRIED (the same) | their records repaint what changed (a rebuild with nothing changed: nothing) |
 
-A zoom change also clears the content and sticky layers (`handle_zoom_change`, its own near-copy of the list).
+On a zoom the matrix clears none of them: the zoom runs `LayerRenderer#invalidate_all_rendering` before the next
+layout, which drops every in-tree layer's buffer and record (overlays and sticky bands too), so each repaints whole.
 
 So the retained content buffer is protected by the announce: a same-instance structural change that keeps
 the row and column count and is NOT announced (merged spans splitting, say) keeps the old cells' pixels in
@@ -957,7 +970,6 @@ Per-resize (invalidated by invalidate_dimension_caches):
 Per-scroll (keyed on bsearch boundary):
   @last_col_sticky_key -> @last_col_sticky_result    sticky_fast() output (5th element: ShiftedSet, not Set(Int32))
   @last_row_sticky_key -> @last_row_sticky_result
-  @cached_first_visible_cols/rows                    calc_visibles output
 
 Per-scroll (creation/destruction regions):
   @last_creation_col_key -> @last_creation_col_result
@@ -976,42 +988,55 @@ Per-scroll (creation/destruction regions):
 ### A size change is not a Source
 
 `@col_widths` / `@row_heights` are mutated in place, so nothing marks the things derived from them.
-Every consumer must be told, and the list of consumers is exactly this, in this ORDER, in
-`refresh_after_size_change`:
+Every writer calls `refresh_after_size_change`, which is two steps:
 
-1. `invalidate_dimension_caches` — **first**: the totals memoise, so extents computed before the
-   clear are one change stale;
-2. the sticky chrome's BOUNDS (`refresh_sticky_geometry`) — invalidating the widgets' primitive
-   caches is not enough, they keep drawing inside a box measured for the old sizes;
-3. `ScrollView#refresh_extents` — `content_size` is a `reconcile_property` with a bare-assignment
-   setter, so writing it alone flips `needs_horizontal_scrollbar?` while the bar stays unpainted.
-   Its chrome geometry is established in a LAYOUT, so the scrollbar LAYER must be marked
-   (measured: `content_size` + `invalidate_primitive_cache` + `mark_needs_render` over two frames
-   still left a full 16px strip differing from the same state after a layout);
-4. clamp `@scroll_offset`, **then** `apply_scroll` — `apply_scroll` writes the layer offset and
-   recomputes the visible cells but does not clamp, so clamping after it would be undone on any
-   shrink.
+1. `invalidate_dimension_caches` — **first**: the totals memoise, so anything computed before the
+   clear is one change stale (and the axis revisions move: the rulers and overlays re-derive);
+2. `lay_out_moved_lines` — what the LAYOUT derives from the lines (a content-sized matrix's size, the
+   extents and the bars, the scroll range, the cells' area the rulers span, the sticky lines and their
+   bands) is the layout's, and only the layout's: ONE derivation (`line_geometry`), which perform_layout
+   lays the matrix out by. When it moved from what the last layout derived, the lines are
+   committed (`commit_line_sizes`: the layout's placement input, a shrink_to_content measure's layout
+   input) and the told layout is served at once, through the layout flush (`Widget.flush_pending_layouts`
+   - the writers run outside the frame's layout: a render-time flush, an input handler's keystroke).
+   A write that moves nothing lays nothing out; a size that moved reaches who laid the matrix out in
+   that same flush, which lays each level out once.
 
-The content layer needs nothing: `Layer#content_rect` (and so `bounds` and `size`) pulls through `compute_bounds_for_layer`, which
-re-runs `effective_content_size` on every read.
+Every reload ends there, whatever its row count: content sizing measures no line of an empty grid,
+and its flush still ends in `refresh_after_size_change`. The reload's announce marks a render, not a
+layout - a layout before the flush would run on the lines the reload replaces.
+
+Not while a re-measure is queued (`remeasure_pending?`): between a reload's reinstall and
+`flush_auto_size` the grid is its default size, and a layout there would clamp the scroll to zero;
+`flush_auto_size` refreshes with the final lines. A rebuild with a reload pending carries no line
+sizes the flush would replace (unless content sizing re-fits them), so the new matrix's one layout
+runs on the reload's lines and the flush lays nothing out again.
+
+The content layer and the overlays stand on the cells' area of the last layout
+(`compute_bounds_for_layer` returns `@cells_area`, derived once per layout by
+`effective_content_size`, never per pull).
 
 Three paths are deliberately NOT full callers, and `spec/rendering/size_writer_lint_spec.cr` holds
 the reviewed list so a new writer cannot join them silently:
-- the two **drag** setters do step 1 only — live extents mid-gesture would make a scrollbar appear
-  under the single-boundary blit-shift, and per-move sticky geometry is the 99%-CPU resize bug the
-  gesture's deferral exists to prevent. Mouse-up's `perform_layout` is where the extents land;
-- `fit_cell_to_content` passes `sticky: false` — `flush_fit_cells` does the sticky work once at the
-  end of the same frame;
+- a host's **row_height / col_width** setters commit the sizes (`commit_line_sizes`) and lay nothing
+  out themselves: the commit tells the layout, the frame's layout serves it;
+- the two **drag** setters do step 1 only. For a fill grid the move stays in flight - live extents
+  mid-gesture would make a scrollbar appear under the single-line resize move, and per-move sticky
+  geometry is the 99%-CPU resize bug the gesture's deferral exists to prevent - and mouse-up commits
+  the sizes: its layout is where the extents land. A grid whose size stands on its lines (a
+  content-sized one: its measure reads the committed sizes) has every move commit them, so it grows
+  and shrinks under the moves, laid out at each move ("A content-sized grid grows live");
 - the **constructors** and the `copy_state_from` carry do nothing: there is no ScrollView or layer
   yet, and a reconciled instance starts `NeedsLayout`, so a layout follows anyway.
 
 ## Key Invariants
 
-1. **Layout is expensive, render is cheap**: After initial layout, scrolling and cursor movement NEVER call `mark_needs_layout`. `scroll_offset` is a Source-backed `reactive_property`; scroll-changing paths write it via `@scroll_offset.set` (or the `scroll_offset=` setter) and route through `apply_scroll`, which composites (updates `layer.scroll_offset`), optionally syncs the ScrollView, recenters (`update_visible_cells`), and marks render. The setter does NOT call `mark_needs_layout` — scroll never re-layouts.
+1. **Layout is expensive, render is cheap**: After initial layout, scrolling and cursor movement NEVER call `mark_needs_layout`. `scroll_offset` is a Source-backed `reactive_property`; scroll-changing paths write it via `@scroll_offset.set` (or the `scroll_offset=` setter) and route through `apply_scroll`, which composites (updates `layer.scroll_offset`), optionally syncs the ScrollView, and recenters (`update_visible_cells`); it marks nothing (the matrix paints nothing, the overlays capture the scroll). The setter does NOT call `mark_needs_layout` — scroll never re-layouts.
 
 2. **Cells have fixed content-space positions**: Content cells are positioned at `ruler_offset + physical_cumulative[index]` and never move. The viewport_cache compositor handles viewport shifting. Only sticky cells need repositioning per frame.
 
-3. **Scroll cell-management is coalesced to once-per-frame**: The scrollbar thumb path (`sync_from_scroll_view`) is deferred — it applies the compositing offset immediately but only sets `@pending_scroll_update`; `pre_render_flush` drains it once per frame, calling `update_visible_cells` exactly once for the scroll position the user actually sees. The wheel/snap path (`apply_scroll`) calls `update_visible_cells` synchronously because wheel events are discrete. Within `update_visible_cells` the `@last_visible_key` cell-set gate skips create/destroy work entirely when the visible index set is unchanged. Per-cell content re-render is decided separately at render time by the Pull/SlotBuffer per-slot check.
+3. **Scroll cell-management is coalesced to once-per-frame**: The view's own gestures (the thumb) only write the view's offset; `pre_render_flush` serves it once per frame (`scroll_pending?` -> `apply_scroll`), for the scroll position the user actually sees. The wheel/snap path (`apply_scroll`) calls `update_visible_cells` synchronously because wheel events are discrete. Within `update_visible_cells` the `@last_visible_key` cell-set gate skips create/destroy work entirely when the visible index set is unchanged. Per-cell content repaint is decided separately at render time by the content layer's damage diff (a cell whose
+output and span are unchanged is not repainted; `damage_key` pairs it across passes).
 
 4. **Sticky cells use screen-space coordinates**: Sticky layers are non-viewport_cache. Cells on these layers must be manually positioned using true content positions minus scroll_offset (for the non-fixed dimension).
 
@@ -1024,25 +1049,28 @@ the reviewed list so a new writer cannot join them silently:
 | Operation | Cost | Notes |
 |-----------|------|-------|
 | Initial layout | O(n) | Builds all caches, creates initial cells |
-| Smooth scroll (same indices) | O(log n) + O(sticky) + O(edge strip) | bsearch + cell-set gate + sticky reposition; only the newly-exposed edge re-renders (Pull/SlotBuffer) |
+| Smooth scroll (same indices) | O(log n) + O(sticky) | bsearch + cell-set gate + sticky reposition; inside the buffer the content layer runs no pass (the composite resamples it), a recenter moves it and repaints the uncovered strips |
 | Scroll across boundary | O(log n) + O(visible) | bsearch + StickyMath + cell create/destroy |
 | Scrollbar thumb drag | O(visible) per **frame** | N queued mouse events coalesce to one `update_visible_cells` at `pre_render_flush` — not per event (else multi-second freeze) |
-| Cursor move | O(1) render-only | mark_cursor_overlay_dirty, no layout |
+| Cursor move | O(1) render-only | `cursor_rc` re-derives the cursor overlay, no layout |
 | snap_to_cursor | O(visible) | May trigger update_visible_cells if scroll changed |
 | Resize drag (per move) | O(affected_cells) | Re-layout cells at/after resized dimension |
-| Resize end | O(n) | `on_mouse_up` runs a full `perform_layout` — this is where a drag's ScrollView extents land (see "A size change is not a Source") |
+| Resize drag, content-sized grid (per move) | O(n) | the move's layout: measure (the line sums), extents, reflow, what its size moves |
+| Resize end | O(n) | `on_mouse_up` runs a full `perform_layout` — this is where a fill grid's drag's ScrollView extents land (see "A size change is not a Source") |
 | Adapter cell invalidation | O(1) per cell | Deferred to pre_render_flush |
 | Adapter full invalidation | O(n) | Destroy all, rebuild dimension caches |
 | Size cache lookup | O(1) | Via cumulative arrays after O(n) build |
-| StickyMath.sticky_fast() | O(visible) | Per-boundary-key recompute; O(1) shifted-membership via cached inverse permutation (`scroll_rank`). `sticky()` (O(n)) is the reference impl / spec ground truth |
+| StickyMath.sticky_fast() | O(visible) | Per-boundary-key recompute; O(1) shifted-membership via cached inverse permutation (`scroll_rank`). `sticky()` (O(n)) is the reference impl, in sticky_math_spec (the ground truth) |
 
 ### Memory Model
 
 ```
-Per visible cell:   1 Widget instance + 2 RenderTextures (widget_backend + background_backend)
-Per sticky cell:    Same, plus screen-space reposition per frame
-Per ruler widget:   1 Widget + CachePolicy::Never (regenerated each frame)
-Cursor overlay:     1 Widget + CachePolicy::Never, separate layer
+Per content cell:   1 Widget instance (no texture: the content layer repaints damage into its one buffer)
+Per sticky cell:    1 Widget instance (no texture: its band repaints damage into its one buffer),
+                    plus screen-space reposition per frame
+Per ruler widget:   1 Widget, CachePolicy::Dynamic (re-derived when its axis's scroll or lines change)
+Cursor overlay:     1 Widget, CachePolicy::Dynamic (derived from the grid's Sources), separate layer
+Drag overlay:       1 Widget, CachePolicy::Dynamic, separate layer
 
 Dimension caches:   O(rows + cols) arrays (sizes, cumulative, scroll_order)
 Sticky caches:      O(visible) per cache key (positions hash, indices array)

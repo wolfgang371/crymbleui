@@ -20,7 +20,7 @@ class NavTestWidget < CrymbleUI::Widget
     @bounds
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100.0, 30.0)
   end
 
@@ -28,7 +28,7 @@ class NavTestWidget < CrymbleUI::Widget
     @bounds = CrymbleUI::Rect.new(position.x, position.y, 100.0, 30.0)
   end
 
-  def trigger_click
+  def on_click
     @clicked = true
   end
 end
@@ -44,7 +44,7 @@ class NavContainerWidget < CrymbleUI::Widget
     add_child(child)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(500.0, 500.0)
   end
 
@@ -213,11 +213,15 @@ describe CrymbleUI::FocusManager do
       btn.clicked.should be_true
     end
 
-    it "does nothing when no widget focused" do
+    it "does nothing when no widget focused: the widget whose focus was cleared is not clicked" do
       fm = CrymbleUI::FocusManager.new
+      btn = NavTestWidget.new("btn", 0.0, 0.0)
+      fm.focus(btn)
+      fm.clear_focus
 
-      # Should not raise
       fm.handle_activation_key(:enter)
+
+      btn.clicked.should be_false
     end
   end
 end

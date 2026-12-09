@@ -18,10 +18,8 @@ class ComboBoxZoomGapTestApp < CrymbleUI::App
     ]
     combo = CrymbleUI::ComboBox.new(items: countries, selected: 0, width: 300.0, id: "countries")
 
-    vstack.children << combo
-    combo.parent = vstack
-    window.children << vstack
-    vstack.parent = window
+    vstack.add_child(combo)
+    window.add_child(vstack)
 
     window
   end

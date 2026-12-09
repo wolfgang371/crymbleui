@@ -1,5 +1,6 @@
 require "../rendering/draw_primitive"
 require "../core/types"
+require "../core/fixed"
 require "../widgets/text_lines" # block geometry has ONE owner; this asks it rather than re-deriving
 
 module CrymbleUI
@@ -19,7 +20,11 @@ module CrymbleUI
   module PrimitiveBuilder
     @primitives : Array(DrawPrimitive)?
 
-    # DSL entry point - execute block and return collected primitives
+    # DSL entry point - execute block and return collected primitives.
+    #
+    # Emit or answer, by return type: every PUBLIC def below that returns Nil EMITS into the list this collects
+    # (`clipped` around what its block emits); every one that returns a value answers and emits nothing (where to
+    # place ink, the ink memory, the cut-marker bands). The private and protected Nil defs keep the ink memory.
     def primitives(&block) : Array(DrawPrimitive)
       @primitives = [] of DrawPrimitive
       yield
@@ -27,19 +32,19 @@ module CrymbleUI
     end
 
     # Fill a rectangle with a solid color
-    def fill_rect(bounds : Rect, color : Color)
+    def fill_rect(bounds : Rect, color : Color) : Nil
       @primitives.not_nil! << FillRect.new(bounds, color)
     end
 
     # Fill a widget's ENTIRE background. Use this — not fill_rect(Rect.new(0,0,bounds.width,
-    # bounds.height)) — for a full-area background. The widget_backend is pixel-snapped to
+    # bounds.height)) — for a full-area background. The widget's paint span is pixel-snapped to
     # floor(abs_right)-floor(abs_left), which is up to 1px WIDER than the logical bounds.width when
     # the widget sits on a fractional position (e.g. a half-pixel from an Expanded 50/50 split). A
     # fill of the logical width then leaves that last column transparent — a 1px white "strip" at the
     # widget's right/bottom edge that blinks in at the window widths where the split lands on x.5.
     # ceil covers the snapped backend in every case (ceil(bounds.width) >= widget_width); the fill is
     # clamped to the backend, so it never bleeds onto a sibling.
-    def fill_background(bounds : Rect, color : Color)
+    def fill_background(bounds : Rect, color : Color) : Nil
       @primitives.not_nil! << FillRect.new(Rect.new(0.0, 0.0, bounds.width.ceil, bounds.height.ceil), color, covers: true)
     end
 
@@ -58,7 +63,7 @@ module CrymbleUI
     # which adds offsets when centering: origin = (left + width/2, top + height/2)
     # We do the inverse: position = requested_pos - (left, top)
     # NOTE: Uses font_scale (Int32) to enforce zoom-aware font sizing
-    def draw_text(text : String, position : Vec2, color : Color, font_scale : Int32 = 0)
+    def draw_text(text : String, position : Vec2, color : Color, font_scale : Int32 = 0) : Nil
       size = FontSizing.calculate_size(font_scale)
       # Get the font to measure offsets
       if font = Widget.font
@@ -200,8 +205,29 @@ module CrymbleUI
       top_anchored && !region.compound ? Math.max(placed, start) : placed
     end
 
+    # THE REMEMBERED INK IS THE LAST DRAWN PLACEMENT. A caller that places without drawing - a host asking where the
+    # caret is (TextInput#caret_rect), the cache validator re-rendering a layer from scratch, the placement log - runs
+    # inside this, and its placement is not remembered. Each of those once overwrote the memory with a placement no
+    # frame drew, and the repaint predictor then compared the next region against ink that was never on screen.
+    @@not_drawing = false
+
+    def self.not_drawing(& : -> T) : T forall T
+      was = @@not_drawing
+      @@not_drawing = true
+      begin
+        yield
+      ensure
+        @@not_drawing = was
+      end
+    end
+
+    def self.drawing? : Bool
+      !@@not_drawing
+    end
+
     private def remember_ink(content : Float64, line : Float64, top_anchored : Bool,
                              band_top : Float64, placed : Float64) : Nil
+      return unless PrimitiveBuilder.drawing?
       @ink_content = content
       @ink_line = line
       @ink_top_anchored = top_anchored
@@ -209,20 +235,39 @@ module CrymbleUI
       @ink_placed = placed
     end
 
-    # nil until the widget has placed ink once, and whenever it has none to place.
+    # Instrument: every input of the remembered placement, and the placement itself.
+    def remembered_ink : Tuple(Float64?, Float64?, Bool, Float64, Float64?)
+      {@ink_content, @ink_line, @ink_top_anchored, @ink_band_top, @ink_placed}
+    end
+
+    # A draw starts from no remembered ink: what it places is remembered again (remember_ink), so the memory is
+    # always what the last draw placed - none, when it placed none (Widget#begin_draw)
+    protected def begin_draw : Nil
+      @ink_content = nil
+      @ink_line = nil
+      @ink_placed = nil
+    end
+
+    # Derived from the last draw: false when it placed no ink (nothing here can move - and a widget not drawn yet has
+    # no pixels on any layer); nil when there is no new region (the widget's own anchor places it then); else whether
+    # the new region moves it. PrimitiveBuilder is the only reader of Widget#ink_region in crymbleui and core: the region
+    # exists for this question.
     def ink_moves_under?(region) : Bool?
       content = @ink_content
       line = @ink_line
       placed = @ink_placed
-      return nil unless content && line && placed
+      return false unless content && line && placed
       return nil unless region # the widget's own anchor, which this cannot reproduce here
       # Byte-identical to the held branch of vcentered_text_y / vcentered_block_y, which is the
       # whole contract of this method: a prediction that merely resembles the placement reports a
       # cell as unmoved and leaves its cache showing the old position.
       would = place_ink(region, content, line, @ink_top_anchored, @ink_band_top)
-      # A PIXEL is the unit that matters: ink is snapped at draw, so a sub-pixel difference paints
-      # the same and a repaint would be waste.
-      would.round != placed.round
+      # EXACTLY: the placement is an INPUT of the draw, which adds the TextInput's offsets, the band terms and the
+      # line steps to it and snaps the sum where it paints (PixelSnap.snap, floor(v + 0.5)). A "same pixel" judged
+      # here re-derives that output rounding, and a copy drifts: `would.round != placed.round` took a tie to EVEN
+      # (18.5 -> 18) where the draw snaps it up, and a label sliding onto an x.5 kept its old glyph row for a frame.
+      # A sub-pixel move therefore repaints; a clamp that holds the ink compares identical and still skips.
+      would != placed
     end
 
     # Confine placed ink to the widget's CURRENT box.
@@ -390,22 +435,22 @@ module CrymbleUI
     end
 
     # Draw a line between two points
-    def draw_line(from : Vec2, to : Vec2, color : Color, width : Float64 = 1.0)
+    def draw_line(from : Vec2, to : Vec2, color : Color, width : Float64 = 1.0) : Nil
       @primitives.not_nil! << DrawLine.new(from, to, color, width)
     end
 
     # Draw a circle (filled or outline)
-    def draw_circle(center : Vec2, radius : Float64, color : Color, fill : Bool = true)
+    def draw_circle(center : Vec2, radius : Float64, color : Color, fill : Bool = true) : Nil
       @primitives.not_nil! << DrawCircle.new(center, radius, color, fill)
     end
 
     # Fill a triangle with 3 vertices
-    def fill_triangle(p1 : Vec2, p2 : Vec2, p3 : Vec2, color : Color)
+    def fill_triangle(p1 : Vec2, p2 : Vec2, p3 : Vec2, color : Color) : Nil
       @primitives.not_nil! << FillTriangle.new(p1, p2, p3, color)
     end
 
     # Draw a rectangle outline
-    def draw_rect(bounds : Rect, color : Color, width : Float64 = 1.0)
+    def draw_rect(bounds : Rect, color : Color, width : Float64 = 1.0) : Nil
       @primitives.not_nil! << DrawRect.new(bounds, color, width)
     end
 
@@ -416,7 +461,7 @@ module CrymbleUI
     # `rect.width` is taken as the box size. Box = 4 edge fill_rects (always);
     # Checked = 2 lines + a junction circle; Indeterminate = 1 dash; Unchecked = box only.
     def draw_check_glyph(state : CheckState, rect : Rect, box_color : Color, check_color : Color,
-                         line_thickness : Float64 = 2.0, junction_radius : Float64 = 1.0)
+                         line_thickness : Float64 = 2.0, junction_radius : Float64 = 1.0) : Nil
       box_x = rect.x
       box_y = rect.y
       box = rect.width
@@ -511,7 +556,10 @@ module CrymbleUI
           w / CLIPPED_MARKER_MAX_BOX_FRACTION))
 
       left = offset > 0.0 ? Rect.new(x, band_box.y, band_w, band_box.height) : nil
-      right = (text_width - offset > cut_w) ? Rect.new(x + w - band_w, band_box.y, band_w, band_box.height) : nil
+      # Compared ON THE LAYOUT GRID (R1). The box is laid out on the 1/256 px grid (half-up), so a box sized to
+      # exactly this text (a Text, a combo label) can come out up to 1/512 px narrower than the float width
+      # measure_text gave it - that is not a cut, and in float it painted a "clipped" band on about half of them.
+      right = (Fixed.snap_f(text_width - offset) > Fixed.snap_f(cut_w)) ? Rect.new(x + w - band_w, band_box.y, band_w, band_box.height) : nil
       {left, right}
     end
 
@@ -532,7 +580,7 @@ module CrymbleUI
     # so the derivation happens here, after we know there is something to draw.
     # Takes any number of bands — a Tuple of two satisfies `Enumerable(Rect?)`, so the
     # single-line callers are unchanged, while a block can hand over one rect per line.
-    def mark_clipped_text(bands : Enumerable(Rect?), on backdrop : Color)
+    def mark_clipped_text(bands : Enumerable(Rect?), on backdrop : Color) : Nil
       return unless bands.any? { |b| b }
       color = backdrop.contrasting_neutral(CLIPPED_MARKER_MIN_RATIO)
       bands.each { |b| fill_rect(b, color) if b }
@@ -540,12 +588,12 @@ module CrymbleUI
 
     # Push a clipping rectangle. PRIVATE: use `clipped`, whose ensure makes an unbalanced
     # emission unrepresentable — a guarantee only worth stating if the raw pair cannot be reached.
-    private def push_clip(rect : Rect)
+    private def push_clip(rect : Rect) : Nil
       @primitives.not_nil! << PushClip.new(rect)
     end
 
     # Pop the most recent clipping rectangle. PRIVATE — see push_clip.
-    private def pop_clip
+    private def pop_clip : Nil
       @primitives.not_nil! << PopClip.new
     end
 
@@ -555,11 +603,11 @@ module CrymbleUI
     # real guarantee rather than a convention because push_clip/pop_clip are private.
     #
     # `rect` is widget-local, and the backend INTERSECTS it with whatever is already on the
-    # clip stack (the cell clip on the tiled path, the widget clip on the texture path), so a
+    # clip stack (the part of the widget its ancestors show, LayerRenderer#draw_damage_primitives), so a
     # widget may narrow its own drawing without knowing what encloses it.
     #
     # `within` is the widget's own local bounds. When `rect` covers them the clip is a no-op
-    # GIVEN the renderer's own widget-bounds clip (layer_renderer pushes one on all three paths)
+    # GIVEN the renderer's own clip (the damage pass draws each widget within its shown span)
     # — not by geometry, since a widget may well draw outside its bounds, which is the very case
     # this marker exists for. So it is not emitted at all: two primitives per render for nothing is a
     # real cost on the commonest widget in a tree (a Text at its default zero padding, where the
@@ -571,7 +619,7 @@ module CrymbleUI
     # `ensure` of its own and runs against a backend retained across frames, so a raise there
     # would leak a clip for the life of that texture. That is a separate fix; this guarantees
     # only that the list we hand it is balanced.
-    def clipped(rect : Rect, within : Rect, &block)
+    def clipped(rect : Rect, within : Rect, &block) : Nil
       return yield if rect.x <= within.x && rect.y <= within.y &&
                       rect.x + rect.width >= within.x + within.width &&
                       rect.y + rect.height >= within.y + within.height

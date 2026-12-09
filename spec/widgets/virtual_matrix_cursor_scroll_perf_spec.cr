@@ -12,12 +12,9 @@ require "../../src/dsl/builder"
 # cursor movement only change WHICH cells are visible — they must NEVER trigger
 # mark_needs_layout. Only mark_needs_render.
 #
-# See on_mouse_wheel in virtual_matrix.cr for the correct pattern:
-#   1. Update @scroll_offset (direct ivar write)
-#   2. Sync to ScrollView via set_scroll_offset_for_sync (no layout trigger)
-#   3. Update layer.scroll_offset for viewport_cache compositing
-#   4. Call update_visible_cells
-#   5. Call mark_needs_render
+# The pattern (VirtualMatrix#scroll_offset=, which on_mouse_wheel in virtual_matrix/event_handlers.cr goes through):
+# the matrix's scroll IS its chrome view's offset, one Source; a write is served at once - the composite and the
+# visible cells follow (apply_scroll) - and lays nothing out.
 #
 # Uses window() wrapper to match real demo. Without it, root IS VirtualMatrix
 # and prepare_layout forces root.state = Clean directly on VirtualMatrix,
@@ -146,7 +143,7 @@ describe "VirtualMatrix cursor-left scroll performance" do
     renderer.render_frame(app)
 
     # After rebuild+render, VirtualMatrix should NOT be stuck in NeedsLayout.
-    # Bug: scroll sync during perform_layout uses reactive_property (… layout: true) setter which
+    # Bug: scroll sync during perform_layout uses the reactive_property setter (scroll_offset, a placement setter marking layout) which
     # calls mark_needs_layout. Since clear_render_state is skipped when
     # did_layout=true, VirtualMatrix stays NeedsLayout.
     matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
@@ -175,7 +172,7 @@ describe "VirtualMatrix cursor-left scroll performance" do
     # mark_needs_layout back up to root.
     root.needs_layout?.should be_false,
       "Root re-dirtied during layout — scroll offset sync is calling " \
-      "mark_needs_layout during perform_layout (should use set_scroll_offset_for_sync)"
+      "mark_needs_layout during perform_layout (a scroll write lays nothing out)"
   end
 end
 
@@ -229,7 +226,7 @@ describe "VirtualMatrix cursor scroll rendering cost" do
       matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
       matrix.on_key_down(SF::Keyboard::Key::Down, false, false)
       renderer.render_frame(app)
-      total_widgets_rendered += CrymbleUI::LayerRenderer.frame_widget_count
+      total_widgets_rendered += CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
     end
 
     # Rendering cost must NOT scale with grid size (1000×1000).
@@ -237,6 +234,7 @@ describe "VirtualMatrix cursor scroll rendering cost" do
     # After first frame warms caches, subsequent frames render fewer.
     # Allow generous headroom for architecture-inherent rendering
     # (creation_buffer > cache_extent creates cells outside GPU buffer).
+    total_widgets_rendered.should be > 0 # positive control: the steps painted the cells they brought in
     total_widgets_rendered.should be <= 2000,
       "Rendered #{total_widgets_rendered} widgets over 10 scroll steps — " \
       "expected <=2000 (bounded by viewport, not 1000×1000 grid)"
@@ -259,10 +257,17 @@ describe "VirtualMatrix cursor scroll rendering cost" do
     matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
     matrix.move_cursor(:down, false, false)
 
-    # Content layer should NOT be in NeedsLayout state
-    content_layer = matrix.content_layer
-    content_layer.should_not be_nil
-    content_layer.not_nil!.state.should_not eq(CrymbleUI::WidgetState::NeedsLayout)
+    # The move marks the overlay layer only: the content layer stays unmarked and runs no pass in the next frame
+    content = matrix.content_layer.not_nil!
+    overlay = matrix.cursor_overlay_layer.not_nil!
+    content.marked?.should be_false
+    overlay.needs_render?.should be_true # positive control: the move did mark a layer
+    renderer.reset_counters
+    CrymbleUI::LayerRenderer.reset_frame_counters
+    renderer.render_frame(app)
+    CrymbleUI::LayerRenderer.rendered_layer_ids.should contain(overlay.id) # positive control: a pass ran
+    CrymbleUI::LayerRenderer.rendered_layer_ids.should_not contain(content.id)
+    renderer.layout_count.should eq(0)
   end
 
   it "cursor overlay uses NeedsRender not NeedsLayout" do
@@ -271,19 +276,22 @@ describe "VirtualMatrix cursor scroll rendering cost" do
     matrix = setup_scrolled_matrix(renderer, app, 5000.0, 1000.0)
     renderer.settle_rendering(app)
 
-    # Move cursor (triggers mark_cursor_overlay_dirty)
+    # Move cursor (the overlay follows it: today an explicit mark, on a derived overlay the cursor it reads)
     matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
     matrix.move_cursor(:down, false, false)
 
-    # Cursor overlay layer should be marked NeedsRender, NOT NeedsLayout.
-    # mark_needs_layout forces full_render=true with buffer clear + sibling
-    # validation overhead on every cursor move. mark_needs_render suffices
-    # for a 1-widget overlay layer (with buffer clear for ghost band prevention).
+    # Cursor overlay layer is marked for a pass, with no layout: its pass repaints the 1-widget layer (whole-layer
+    # damage - the one widget spans it).
     overlay_layer = matrix.cursor_overlay_layer
     overlay_layer.should_not be_nil
     overlay = overlay_layer.not_nil!
     overlay.needs_render?.should be_true, "Overlay layer should need render after cursor move"
-    overlay.state.should_not eq(CrymbleUI::WidgetState::NeedsLayout)
+    # ...and the frame that follows repaints the overlay with no layout pass
+    renderer.reset_counters
+    CrymbleUI::LayerRenderer.reset_frame_counters
+    renderer.render_frame(app)
+    CrymbleUI::LayerRenderer.rendered_layer_ids.should contain(overlay.id) # positive control: the overlay repainted
+    renderer.layout_count.should eq(0)
   end
 end
 
@@ -350,7 +358,7 @@ SCROLLVIEW_PRIMITIVES     = 8
 CURSOR_OVERLAY_PRIMITIVES = 3
 
 def scroll_frame_budget(matrix, scrolled_px : Float64) : Int32
-  row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20
+  row_h = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20
   cols_in_play = matrix.active_cells.keys.map { |k| k[1] }.uniq.size
   rows_touched = (scrolled_px.abs / row_h).ceil.to_i + 2
   rows_touched * cols_in_play + CHROME_WIDGETS
@@ -379,6 +387,23 @@ def repainted_rows(names : Array(String)) : Array(Int32)
   names.compact_map { |n| n =~ /\/(\d+),(\d+)$/ ? $1.to_i : nil }.uniq.sort
 end
 
+# The primitives a frame DREW into the layers, whatever path drew them (TestRenderer#primitive_count, since its
+# reset_counters): a layer that repaints damage draws its cells' primitives straight into the layer, and its backend
+# counts them.
+def drawn_primitives(renderer : CrymbleUI::Testing::TestRenderer) : Int64
+  renderer.primitive_count.to_i64
+end
+
+# How many of the matrix's cells stand on a sticky band layer (its chrome ScrollView's sticky row / column / corner)
+private def band_cells(matrix : CrymbleUI::VirtualMatrix) : Int32
+  matrix.active_cells.values.count { |w| w.render_layer.try(&.id.starts_with?("sticky_")) || false }
+end
+
+# Which cells a step brought into the matrix (active_cells keys absent before it)
+def entered_cells(matrix : CrymbleUI::VirtualMatrix, before : Set({Int32, Int32})) : Int32
+  (matrix.active_cells.keys.to_set - before).size
+end
+
 describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
   it "Y-step (cursor-down-scroll): bounded rendering cost" do
     renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
@@ -392,9 +417,11 @@ describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
     renderer.settle_rendering(app)
 
     old_scroll_y = matrix.scroll_offset.y
+    before = matrix.active_cells.keys.to_set
 
     renderer.reset_counters
     CrymbleUI::LayerRenderer.reset_frame_counters
+    CrymbleUI::GpuWork.reset
     CrymbleUI::VirtualMatrix.reset_update_visible_cells_counter
 
     # Press Down — cursor moves to bottom_row+1 which is off-screen → snap_to_cursor scrolls
@@ -406,62 +433,69 @@ describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
     matrix.scroll_offset.y.should_not eq(old_scroll_y),
       "No Y-scroll occurred! Cursor at row #{bottom_row} was not at bottom edge. " \
       "vp_h=#{matrix.content_layer.not_nil!.bounds.height}, scroll_y=#{old_scroll_y}"
+    # ...and brought cells in (measured 7): a frame with work on every path - a step that creates no cell may run no
+    # content pass at all, and every ceiling below would then hold on nothing
+    entered_cells(matrix, before).should be > 0
 
-    lr = CrymbleUI::LayerRenderer
 
     # Critical invariants (exact)
     renderer.layout_count.should eq(0),
       "Y-step triggered layout (got #{renderer.layout_count})"
-    lr.frame_blit_plan_count.should eq(0),
-      "Y-step used blit plan (got #{lr.frame_blit_plan_count}) — no sticky cells expected"
+    # No sticky cells here (the grid's default scroll order pins nothing): no cell stands on a sticky band, so the
+    # bands repaint at most the rulers - whatever paints a band
+    band_cells(matrix).should eq(0), "Y-step: #{band_cells(matrix)} cells stand on a sticky band — none expected"
 
-    # Pull/SlotBuffer model: a viewport_cache layer VISITS every visible cell each frame and
-    # slot-skips the unchanged ones by a {rev, buffer_pos} key (correct-by-construction — a changed cell
-    # can't be missed). So the real perf metric is RE-RENDERED cells, not VISITED cells; the overlap
-    # cells are visited (a cheap O(1) slot-check → return nil) but never reach to_primitives or a blit.
+    # A pass VISITS every cell the layer holds (a damage layer's record
+    # diff - one visit each) and repaints only the changed ones. So the real perf metric is RE-RENDERED cells, not
+    # VISITED cells; the overlap cells are visited but never reach to_primitives or a draw.
     #
     # The ceiling — the re-renders are at most the EDGE BANDS, and the budget is derived from the step
     # rather than pinned to a number (see scroll_frame_budget). Measured here: the four chrome widgets
     # and no cell (the shape check below).
     scrolled = matrix.scroll_offset.y - old_scroll_y
     budget = scroll_frame_budget(matrix, scrolled)
-    lr.frame_widget_count.should be <= budget,
-      "Y-step RE-RENDERED #{lr.frame_widget_count} widgets after a #{scrolled.round(1)}px step " \
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should be <= budget,
+      "Y-step RE-RENDERED #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count} widgets after a #{scrolled.round(1)}px step " \
       "(budget #{budget} = edge bands x columns in play + chrome)"
     # ...and the SHAPE: no row at all. Every row here is one line, which gives the band nothing and
     # carries no ink region, and the step stays inside the cache margin - so the cells' cached pixels
     # are their answer and nothing repaints but the chrome. A cell repainted here is ink that moved
     # where the rule moves none, or a region handed to a cell that cannot use it.
-    rows = repainted_rows(lr.rendered_widgets)
+    rows = repainted_rows(CrymbleUI::LayerRenderer.rendered_widgets)
     rows.should be_empty,
       "Y-step repainted rows #{rows} — a one-line row's cells have nothing to move "
     # LOOSE sanity guard — iteration is O(visible buffer cells) (~137 here), bounded by the viewport,
     # NOT the 1M-cell grid. This only catches a regression to O(total content); the line above is the
     # real cost bound.
-    lr.frame_widgets_iterated.should be <= 300,
-      "Y-step VISITED #{lr.frame_widgets_iterated} cells (expected O(visible) ~137, must stay << O(total)=1M)"
+    # Visits: the record diff's walk of a damage layer's tree (frame_damage_diff_visits)
+    visited = CrymbleUI::LayerRenderer::FrameCounters.frame_damage_diff_visits
+    visited.should be <= 300,
+      "Y-step VISITED #{visited} cells (expected O(visible) ~137, must stay << O(total)=1M)"
     # Primitives follow what was repainted - the rulers' lines and the cells - so the bound is derived
     # from those (frame_primitive_budget): the invariant worth protecting is that nothing explodes
     # into per-row or per-cell primitives, not that a frame happens to draw 47 of them. A per-widget
     # ratio broke when a one-line row stopped repainting at the edge (the frame then repaints only
     # the chrome, whose rulers draw per line); a total pinned to a count breaks when cells repaint.
-    allowed = frame_primitive_budget(matrix, lr.frame_widget_count)
-    lr.frame_primitive_count.should be <= allowed,
-      "Y-step drew #{lr.frame_primitive_count} primitives for #{lr.frame_widget_count} widgets " \
+    allowed = frame_primitive_budget(matrix, CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count)
+    drawn_primitives(renderer).should be <= allowed, # what the frame drew on all surfaces (measured 47 of 51)
+      "Y-step drew #{drawn_primitives(renderer)} primitives on all surfaces for #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count} widgets " \
       "(budget #{allowed}: the rulers' visible lines, the chrome, and #{MAX_PRIMITIVES_PER_WIDGET} per cell)"
-    lr.frame_layer_count.should be <= 10,
-      "Y-step rendered #{lr.frame_layer_count} layers (expected <=10, observed 4)"
-    lr.frame_layers_needing_render.should be <= 10,
-      "Y-step had #{lr.frame_layers_needing_render} layers needing render (expected <=10, observed 4)"
-    lr.frame_layers_total.should be <= 10,
-      "Y-step had #{lr.frame_layers_total} total layers (expected <=10, observed 5)"
+    # The layer, composite, blit and clear ceilings below hold for the cursor overlay and the
+    # scrollbar: each is one widget spanning its layer, so a step repaints each whole - whole-layer damage
+    # (clear_region, no blit, no whole clear; on the texture path, since removed, a whole clear plus a widget blit);
+    # neither adds a layer, a composite or a cell (re-judged for arc 2d, the overlays and the
+    # scrollbar layers on damage).
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layer_count.should be <= 10,
+      "Y-step rendered #{CrymbleUI::LayerRenderer::FrameCounters.frame_layer_count} layers (expected <=10, observed 4)"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layers_needing_render.should be <= 10,
+      "Y-step had #{CrymbleUI::LayerRenderer::FrameCounters.frame_layers_needing_render} layers needing render (expected <=10, observed 4)"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layers_total.should be <= 10,
+      "Y-step had #{CrymbleUI::LayerRenderer::FrameCounters.frame_layers_total} total layers (expected <=10, observed 5)"
     # One frame composites each collected layer at most once (headless counts it as SFML does).
-    lr.frame_composite_count.should be <= lr.frame_layers_total,
-      "Y-step composited #{lr.frame_composite_count} times for #{lr.frame_layers_total} layers in one frame"
-    lr.frame_viewport_cache_count.should be <= lr.frame_composite_count,
-      "Y-step: #{lr.frame_viewport_cache_count} viewport-cache composites, more than all #{lr.frame_composite_count}"
-    lr.frame_pure_container_skips.should be <= 5,
-      "Y-step skipped #{lr.frame_pure_container_skips} containers (expected <=5, observed 0)"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_composite_count.should be <= CrymbleUI::LayerRenderer::FrameCounters.frame_layers_total,
+      "Y-step composited #{CrymbleUI::LayerRenderer::FrameCounters.frame_composite_count} times for #{CrymbleUI::LayerRenderer::FrameCounters.frame_layers_total} layers in one frame"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_viewport_cache_count.should be <= CrymbleUI::LayerRenderer::FrameCounters.frame_composite_count,
+      "Y-step: #{CrymbleUI::LayerRenderer::FrameCounters.frame_viewport_cache_count} viewport-cache composites, more than all #{CrymbleUI::LayerRenderer::FrameCounters.frame_composite_count}"
     renderer.compositor_call_count.should be <= 5,
       "Y-step had #{renderer.compositor_call_count} compositor calls (expected <=5, observed 1)"
     renderer.backend_blit_count.should be <= 15,
@@ -491,6 +525,7 @@ describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
 
     renderer.reset_counters
     CrymbleUI::LayerRenderer.reset_frame_counters
+    CrymbleUI::GpuWork.reset
     CrymbleUI::VirtualMatrix.reset_update_visible_cells_counter
 
     # Press Right — cursor moves to right_col+1 which is off-screen → snap_to_cursor scrolls
@@ -503,37 +538,38 @@ describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
       "No X-scroll occurred! Cursor at col #{right_col} was not at right edge. " \
       "vp_w=#{matrix.content_layer.not_nil!.bounds.width}, scroll_x=#{old_scroll_x}"
 
-    lr = CrymbleUI::LayerRenderer
 
     # Critical invariants (exact)
     renderer.layout_count.should eq(0),
       "X-step triggered layout (got #{renderer.layout_count})"
-    lr.frame_blit_plan_count.should eq(0),
-      "X-step used blit plan (got #{lr.frame_blit_plan_count}) — no sticky cells expected"
+    # No sticky cells here (the grid's default scroll order pins nothing): no cell stands on a sticky band, so the
+    # bands repaint at most the rulers - whatever paints a band
+    band_cells(matrix).should eq(0), "X-step: #{band_cells(matrix)} cells stand on a sticky band — none expected"
 
-    # See Y-step for the Pull/SlotBuffer rationale: RE-RENDERED cells (the edge strip) is the real cost;
-    # VISITED cells is O(visible) by design and slot-skipped.
+    # See Y-step for the rationale: RE-RENDERED cells (the edge strip) is the real cost; VISITED cells is
+    # O(visible) by design. This step stays inside the creation margin (measured: no cell enters), so it may run no
+    # content pass at all - the positive control is that the cursor's cell still shows its ink afterwards.
+    painted_ink?(matrix.active_cells[matrix.cursor_rc]).should be_true
     # TIGHT guarantee — actual re-renders are the edge strip only:
-    lr.frame_widget_count.should be <= 10,
-      "X-step RE-RENDERED #{lr.frame_widget_count} cells (expected <=10 edge cells, observed ~2)"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should be <= 10,
+      "X-step RE-RENDERED #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count} cells (expected <=10 edge cells, observed ~2)"
     # LOOSE sanity guard — iteration is O(visible buffer cells), must stay << O(total)=1M:
-    lr.frame_widgets_iterated.should be <= 300,
-      "X-step VISITED #{lr.frame_widgets_iterated} cells (expected O(visible) ~130, must stay << O(total)=1M)"
-    lr.frame_primitive_count.should be <= 55,
-      "X-step drew #{lr.frame_primitive_count} primitives (expected <=50, observed 11)"
-    lr.frame_layer_count.should be <= 10,
-      "X-step rendered #{lr.frame_layer_count} layers (expected <=10, observed 4)"
-    lr.frame_layers_needing_render.should be <= 10,
-      "X-step had #{lr.frame_layers_needing_render} layers needing render (expected <=10, observed 4)"
-    lr.frame_layers_total.should be <= 10,
-      "X-step had #{lr.frame_layers_total} total layers (expected <=10, observed 5)"
+    visited = CrymbleUI::LayerRenderer::FrameCounters.frame_damage_diff_visits # the record diff's visits (see Y-step)
+    visited.should be <= 300,
+      "X-step VISITED #{visited} cells (expected O(visible) ~130, must stay << O(total)=1M)"
+    drawn_primitives(renderer).should be <= 55, # what ANY path drew (measured 49)
+      "X-step drew #{drawn_primitives(renderer)} primitives on all surfaces (expected <=55)"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layer_count.should be <= 10,
+      "X-step rendered #{CrymbleUI::LayerRenderer::FrameCounters.frame_layer_count} layers (expected <=10, observed 4)"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layers_needing_render.should be <= 10,
+      "X-step had #{CrymbleUI::LayerRenderer::FrameCounters.frame_layers_needing_render} layers needing render (expected <=10, observed 4)"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layers_total.should be <= 10,
+      "X-step had #{CrymbleUI::LayerRenderer::FrameCounters.frame_layers_total} total layers (expected <=10, observed 5)"
     # One frame composites each collected layer at most once (headless counts it as SFML does).
-    lr.frame_composite_count.should be <= lr.frame_layers_total,
-      "X-step composited #{lr.frame_composite_count} times for #{lr.frame_layers_total} layers in one frame"
-    lr.frame_viewport_cache_count.should be <= lr.frame_composite_count,
-      "X-step: #{lr.frame_viewport_cache_count} viewport-cache composites, more than all #{lr.frame_composite_count}"
-    lr.frame_pure_container_skips.should be <= 5,
-      "X-step skipped #{lr.frame_pure_container_skips} containers (expected <=5, observed 0)"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_composite_count.should be <= CrymbleUI::LayerRenderer::FrameCounters.frame_layers_total,
+      "X-step composited #{CrymbleUI::LayerRenderer::FrameCounters.frame_composite_count} times for #{CrymbleUI::LayerRenderer::FrameCounters.frame_layers_total} layers in one frame"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_viewport_cache_count.should be <= CrymbleUI::LayerRenderer::FrameCounters.frame_composite_count,
+      "X-step: #{CrymbleUI::LayerRenderer::FrameCounters.frame_viewport_cache_count} viewport-cache composites, more than all #{CrymbleUI::LayerRenderer::FrameCounters.frame_composite_count}"
     renderer.compositor_call_count.should be <= 5,
       "X-step had #{renderer.compositor_call_count} compositor calls (expected <=5, observed 1)"
     renderer.backend_blit_count.should be <= 15,
@@ -561,6 +597,7 @@ describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
 
     old_scroll_y = matrix.scroll_offset.y
     CrymbleUI::LayerRenderer.reset_frame_counters
+    CrymbleUI::GpuWork.reset
     renderer.reset_counters
 
     matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
@@ -569,8 +606,9 @@ describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
 
     matrix.scroll_offset.y.should_not eq(old_scroll_y), "Y-step did not scroll"
 
-    y_widgets = CrymbleUI::LayerRenderer.frame_widget_count
-    y_primitives = CrymbleUI::LayerRenderer.frame_primitive_count
+    y_widgets = CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
+    # what the frame drew on all surfaces (drawn_primitives)
+    y_primitives = drawn_primitives(renderer)
 
     # === X-step (fresh setup to avoid interaction) ===
     renderer2 = CrymbleUI::Testing::TestRenderer.new(400, 300)
@@ -584,6 +622,7 @@ describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
 
     old_scroll_x = matrix2.scroll_offset.x
     CrymbleUI::LayerRenderer.reset_frame_counters
+    CrymbleUI::GpuWork.reset
     renderer2.reset_counters
 
     matrix2 = app2.find("perf_grid").as(CrymbleUI::VirtualMatrix)
@@ -592,8 +631,9 @@ describe "VirtualMatrix single-step cursor scroll cost", tags: "slow" do
 
     matrix2.scroll_offset.x.should_not eq(old_scroll_x), "X-step did not scroll"
 
-    x_widgets = CrymbleUI::LayerRenderer.frame_widget_count
-    x_primitives = CrymbleUI::LayerRenderer.frame_primitive_count
+    x_widgets = CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
+    x_primitives = drawn_primitives(renderer2)
+    y_primitives.should be > 0 # instrument: the ledger saw the frames' draws (the chrome draws on every path)
 
     # X scrolls ~4.5x further (103px vs 23px) but cost should be bounded
     # within ~5x of Y-step (not proportional to total grid size)
@@ -611,7 +651,7 @@ end
 # boundaries that trigger expensive recenter operations. The single-step tests
 # above only measure a 1-cell scroll (~23px Y, ~103px X) which may stay within
 # the cache_extent (100px) buffer. Sustained hold crosses those boundaries
-# repeatedly, triggering clear_all_widget_backends + full re-render.
+# repeatedly, each a recenter of the content buffer (its overlap kept, the uncovered strips repainted).
 #
 # Key thresholds:
 #   cache_extent = 100px → buffer extends 100px beyond viewport on each side
@@ -653,7 +693,6 @@ describe "VirtualMatrix sustained cursor-hold cost", tags: "slow" do
     CrymbleUI::VirtualMatrix.reset_update_visible_cells_counter
 
     total_widgets_rendered = 0
-    total_primitives = 0
     steps = 20
 
     steps.times do |i|
@@ -661,8 +700,7 @@ describe "VirtualMatrix sustained cursor-hold cost", tags: "slow" do
       matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
       matrix.on_key_down(SF::Keyboard::Key::Down, false, false)
       renderer.render_frame(app)
-      total_widgets_rendered += CrymbleUI::LayerRenderer.frame_widget_count
-      total_primitives += CrymbleUI::LayerRenderer.frame_primitive_count
+      total_widgets_rendered += CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
     end
 
     # Verify scrolling actually happened: 20 Y-steps = 20 × 23px = 460px
@@ -677,6 +715,7 @@ describe "VirtualMatrix sustained cursor-hold cost", tags: "slow" do
     # Total widgets rendered should be bounded by viewport size, not grid size.
     # ~4-5 recenters × ~44 visible cells ≈ 176-220 widgets, plus a few from
     # non-recenter frames. Allow generous headroom.
+    total_widgets_rendered.should be > 0 # positive control: the hold painted the cells it brought in
     total_widgets_rendered.should be <= 2000,
       "Sustained Y-hold rendered #{total_widgets_rendered} widgets over #{steps} steps — " \
       "expected <=2000 (bounded by viewport, not 1000×1000 grid)"
@@ -704,7 +743,6 @@ describe "VirtualMatrix sustained cursor-hold cost", tags: "slow" do
     CrymbleUI::VirtualMatrix.reset_update_visible_cells_counter
 
     total_widgets_rendered = 0
-    total_primitives = 0
     steps = 5
 
     steps.times do |i|
@@ -712,8 +750,7 @@ describe "VirtualMatrix sustained cursor-hold cost", tags: "slow" do
       matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
       matrix.on_key_down(SF::Keyboard::Key::Right, false, false)
       renderer.render_frame(app)
-      total_widgets_rendered += CrymbleUI::LayerRenderer.frame_widget_count
-      total_primitives += CrymbleUI::LayerRenderer.frame_primitive_count
+      total_widgets_rendered += CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
     end
 
     # Verify scrolling actually happened: 5 X-steps = 5 × 103px = 515px
@@ -727,6 +764,7 @@ describe "VirtualMatrix sustained cursor-hold cost", tags: "slow" do
 
     # Total widgets rendered: X-step exceeds cache_extent (100px) every time,
     # so expect ~5 recenters × ~44 visible cells ≈ 220 widgets.
+    total_widgets_rendered.should be > 0 # positive control: the hold painted the cells it brought in
     total_widgets_rendered.should be <= 2000,
       "Sustained X-hold rendered #{total_widgets_rendered} widgets over #{steps} steps — " \
       "expected <=2000 (bounded by viewport, not 1000×1000 grid)"
@@ -757,7 +795,7 @@ describe "VirtualMatrix sustained cursor-hold cost", tags: "slow" do
       matrix1 = app1.find("perf_grid").as(CrymbleUI::VirtualMatrix)
       matrix1.on_key_down(SF::Keyboard::Key::Down, false, false)
       renderer1.render_frame(app1)
-      widgets_1k += CrymbleUI::LayerRenderer.frame_widget_count
+      widgets_1k += CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
     end
 
     # --- Run on 10000×10000 grid ---
@@ -782,12 +820,13 @@ describe "VirtualMatrix sustained cursor-hold cost", tags: "slow" do
       matrix2 = app2.find("perf_grid").as(CrymbleUI::VirtualMatrix)
       matrix2.on_key_down(SF::Keyboard::Key::Down, false, false)
       renderer2.render_frame(app2)
-      widgets_10k += CrymbleUI::LayerRenderer.frame_widget_count
+      widgets_10k += CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
     end
 
     # Both grids have the same viewport (400×300) so rendering cost should be
     # similar. If 10k×10k costs significantly more, something is O(grid_size).
     # Allow 2x tolerance for minor overhead differences.
+    widgets_1k.should be > 0 # positive control: the steps painted the cells they brought in (a ratio of 0 to 0 says nothing)
     widgets_10k.should be <= widgets_1k * 2 + 50,
       "10000×10000 grid rendered #{widgets_10k} widgets vs #{widgets_1k} for 1000×1000 — " \
       "cost scales with grid size! Ratio: #{widgets_10k.to_f / {widgets_1k, 1}.max}"
@@ -842,10 +881,11 @@ describe "VirtualMatrix scrollbar thumb drag cost" do
       CrymbleUI::LayerRenderer.reset_frame_counters
       sv.on_mouse_move(CrymbleUI::Vec2.new(scrollbar_x, thumb_y + (i + 1) * 5.0))
       renderer.render_frame(app)
-      total_widgets_rendered += CrymbleUI::LayerRenderer.frame_widget_count
+      total_widgets_rendered += CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
     end
 
     sv.on_mouse_up(CrymbleUI::Vec2.new(scrollbar_x, thumb_y + 50.0))
+    total_widgets_rendered.should be > 0 # positive control: the drag painted the cells it brought in
 
     # No layout passes during drag
     renderer.layout_count.should eq(0),
@@ -895,7 +935,7 @@ describe "VirtualMatrix scrollbar thumb drag cost" do
       CrymbleUI::LayerRenderer.reset_frame_counters
       sv.on_mouse_move(CrymbleUI::Vec2.new(scrollbar_x, thumb_y + (i + 1) * 1.0))
       renderer.render_frame(app)
-      w = CrymbleUI::LayerRenderer.frame_widget_count
+      w = CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
       per_step_widgets << w
       per_step_names << CrymbleUI::LayerRenderer.rendered_widgets.dup
       matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
@@ -967,7 +1007,7 @@ describe "VirtualMatrix scrollbar thumb drag cost" do
         matrix = app.find("perf_grid").as(CrymbleUI::VirtualMatrix)
         matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -2.0), center)
         renderer.render_frame(app)
-        total_widgets += CrymbleUI::LayerRenderer.frame_widget_count
+        total_widgets += CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
       end
 
       {total_widgets, renderer.layout_count}
@@ -977,6 +1017,7 @@ describe "VirtualMatrix scrollbar thumb drag cost" do
     widgets_10k, layout_10k = run_test.call(10000, 10000)
 
     # Both should render similar widget counts (same viewport size)
+    widgets_1k.should be > 0 # positive control: the steps painted the cells they brought in (a ratio of 0 to 0 says nothing)
     widgets_10k.should be <= widgets_1k * 2 + 100,
       "10000×10000 grid rendered #{widgets_10k} widgets vs #{widgets_1k} for 1000×1000 — " \
       "scroll cost scales with grid size! Ratio: #{widgets_10k.to_f / {widgets_1k, 1}.max}"
@@ -985,7 +1026,7 @@ describe "VirtualMatrix scrollbar thumb drag cost" do
     layout_10k.should eq(0), "10000×10000 triggered layout"
   end
 
-  it "vthumb recenter renders only edge cells, not all visible cells (blit-shift)", tags: "slow" do
+  it "vthumb recenter renders only edge cells, not all visible cells (the overlap kept)", tags: "slow" do
     renderer = CrymbleUI::Testing::TestRenderer.new(1200, 800)
     app = VirtualMatrixSizedApp.new(1000, 1000)
     app.build_tree
@@ -1008,28 +1049,31 @@ describe "VirtualMatrix scrollbar thumb drag cost" do
     # 1px drag steps — slow enough that each recenter has mostly overlapping content
     drag_steps = 10
     per_step_widgets = [] of Int32
+    origin0 = matrix.content_layer.not_nil!.buffer_origin
 
     drag_steps.times do |i|
       CrymbleUI::LayerRenderer.reset_frame_counters
       sv.on_mouse_move(CrymbleUI::Vec2.new(scrollbar_x, thumb_y + (i + 1) * 1.0))
       renderer.render_frame(app)
-      per_step_widgets << CrymbleUI::LayerRenderer.frame_widget_count
+      per_step_widgets << CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
     end
 
     sv.on_mouse_up(CrymbleUI::Vec2.new(scrollbar_x, thumb_y + drag_steps.to_f))
 
-    # Pull/SlotBuffer: the real guarantee is that blit-shift bounds the AMORTIZED total of
-    # re-rendered cells over the drag — it must never repaint the full viewport every frame. The new
-    # model recenters RARELY with larger batches (vs the old model's frequent small recenters), so a
-    # single recenter frame may repaint a wider band; but over a 2070px scroll the slot model
-    # re-renders ~1600 cells vs the old model's ~10400 — 6.5x FEWER. So assert the amortized TOTAL
-    # (the true cost), not a single-frame peak (which would penalize the superior batching).
+    # The real guarantee is that a recenter KEEPS the overlap (a move
+    # of the buffer on a damage layer) and repaints only what it uncovered, so the AMORTIZED total of re-rendered
+    # cells over the drag stays far below repainting the full viewport every frame. A recenter is rare and
+    # batched, so a single recenter frame may repaint a wider band; assert the amortized TOTAL (the true cost),
+    # not a single-frame peak (which would penalize the batching).
     total_rendered = per_step_widgets.sum
+    content = matrix.content_layer.not_nil!
+    content.buffer_origin.should_not eq(origin0) # instrument: the drag recentred the content buffer
+    total_rendered.should be > 0                 # positive control: the recenters painted what they uncovered
     naive = drag_steps * 374 # repaint every visible cell every frame
-    # Measured ~486 (slot model) — ~13% of naive. Bound at ~3x observed, still far below naive, so a
-    # broken blit-shift (repaint-everything) trips it.
+    # Measured ~486 on the texture path (since removed) — ~13% of naive. Bound at ~3x observed, still far below naive, so a
+    # recenter that drops its overlap (repaint-everything) trips it.
     total_rendered.should be <= 1500,
       "Drag re-rendered #{total_rendered} cells total over #{drag_steps} steps " \
-      "(naive repaint-all ≈ #{naive}; blit-shift must keep the total far below that)."
+      "(naive repaint-all ≈ #{naive}; keeping the overlap must keep the total far below that)."
   end
 end

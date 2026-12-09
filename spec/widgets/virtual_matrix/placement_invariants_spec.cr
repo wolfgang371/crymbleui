@@ -415,8 +415,8 @@ describe "placement invariants, swept one pixel at a time" do
     # A cell's cached pixels are its own rendering. If its ink sits somewhere new this frame, the
     # cache drawn last frame shows the old place, and only `mark_needs_render` rebuilds it -- so
     # ink that moved unmarked is a stale cache, wherever the box happens to be. Visibility is
-    # deliberately NOT a condition: `handle_viewport_cache_scroll` blit-shifts the content layer's
-    # buffer, carrying pixels of cells outside the band back into view without re-rendering them.
+    # deliberately NOT a condition: a recenter of the content layer's buffer keeps (moves) its
+    # pixels, carrying pixels of cells outside the band back into view without re-rendering them.
     #
     # THE STEP SIZE IS PART OF THE FIXTURE. Swept 3px at a time this guard is green against the
     # very defect it exists for, because a cell reaches its clamp while still in the band and its

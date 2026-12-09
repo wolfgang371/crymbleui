@@ -5,6 +5,7 @@ require "../../src/widgets/combo_box_item"
 require "../../src/widgets/text"
 require "../../src/layout/vstack"
 require "../../src/testing/test_renderer"
+require "../../src/testing/gui_test_helpers"
 
 # Where content is cut, a non-interactive marker says so.
 #
@@ -43,14 +44,10 @@ class MarkerApp < CrymbleUI::App
   end
 end
 
+# How many pixels of `color` the widget shows on its layer (shown_count raises when that layer has no buffer, so
+# "no band" cannot pass on a missing read).
 private def pixels_of(widget, color) : Int32
-  n = 0
-  wb = widget.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-  return n unless wb
-  (0...wb.width).each do |x|
-    (0...wb.height).each { |y| n += 1 if wb.get_pixel(x, y) == color }
-  end
-  n
+  shown_count(widget, color)
 end
 
 private def marker_app : CrymbleUI::App
@@ -72,6 +69,7 @@ describe "a cut-content marker" do
   it "stays away when the value fits" do
     app = marker_app
     input = app.find("fits").not_nil!.as(CrymbleUI::TextInput)
+    pixels_of(input, input.background_color).should be > 0 # instrument: the input painted (read is live)
     band = input.background_color.contrasting_neutral(MARKER_MIN_RATIO)
     pixels_of(input, band).should eq(0)
   end

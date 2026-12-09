@@ -5,9 +5,12 @@ require "../../src/rendering/sfml_renderer"
 # Test app for cache integration tests
 class TextureCacheTestApp < CrymbleUI::App
     def build : CrymbleUI::Widget
-        vstack(id: "root") do
-            text("Test")
-            button("Button") { }
+        # A real app's root is a window: it owns the root layer the frame renders into.
+        window("Test", 800, 600) do
+            vstack(id: "root") do
+                text("Test", id: "label")
+                button("Button", id: "btn") { }
+            end
         end
     end
 end
@@ -78,17 +81,11 @@ describe "Texture caching behavior" do
             btn.needs_render?.should be_true
             btn.state = CrymbleUI::WidgetState::Clean
 
-            # NOTE: `text` is now a reactive_property (Source-backed) — a change is detected by
-            # AUTO-CAPTURE via the primitives node, not the @state push this test asserts, so for an
-            # un-rendered button needs_render? is node-derived. Its render behaviour (change → re-render,
-            # same value → idle) is covered user-visibly in spec/rendering/phase2_render_source_spec.cr.
-
-            btn.font_scale = 3
-            btn.needs_render?.should be_true
-            btn.state = CrymbleUI::WidgetState::Clean
-
-            btn.padding = 15.0
-            btn.needs_render?.should be_true
+            # NOTE: `text`, `font_scale` and `padding` are reactive_properties (Source-backed) — a change is detected
+            # by AUTO-CAPTURE (the primitives node, the layout readers its measure registered), not the @state push
+            # this test asserts, so an un-rendered, never-measured button is told nothing. Their render behaviour
+            # (change → re-render, same value → idle) is covered user-visibly in
+            # spec/rendering/phase2_render_source_spec.cr, their layout channel in spec/layout/relayout_boundary_spec.cr.
         end
 
         it "needs_repaint propagates to layer" do
@@ -119,21 +116,23 @@ describe "Texture caching behavior" do
     end
 
     describe "SFMLRenderer cache integration" do
-        it "renders frame without crashing after layout" do
-            # Create test app
+        it "renders its widgets on screen once the first layout has settled" do
+            renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
             app = TextureCacheTestApp.new
             app.build_tree
+            renderer.settle_rendering(app)
 
-            if root = app.root
-                # Layout
-                constraints = CrymbleUI::BoxConstraints.loose(CrymbleUI::Size.new(800.0, 600.0))
-                root.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0))
+            button = app.find("btn").not_nil!
+            label = app.find("label").not_nil!
+            fill = CrymbleUI::Theme.current.button_background
+            ink = CrymbleUI::Theme.current.text_default
+            # What shows where nothing was painted: the expected colours must differ from it.
+            fill.should_not eq(renderer.background_color)
+            ink.should_not eq(renderer.background_color)
 
-                # First layout changes size from 0→actual, so widget needs render
-                root.state.should eq(CrymbleUI::WidgetState::NeedsRender)
-                root.bounds.width.should be > 0
-                root.bounds.height.should be > 0
-            end
+            # The button's fill and the label's ink are on screen, each inside its own laid-out rect.
+            pixels_of_color_in(renderer, button, fill).should be > 20
+            pixels_of_color_in(renderer, label, ink).should be > 0
         end
 
         it "selective update only affects changed widgets" do

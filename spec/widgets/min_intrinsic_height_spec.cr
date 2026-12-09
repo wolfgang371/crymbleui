@@ -34,6 +34,14 @@ describe "min_intrinsic_height through the matrix nesting" do
     # That floor reaches the top: the DropZoneBox/Expanded pass-throughs don't revert to greedy.
     floor.should be_close(vm_floor, 60.0)
   end
+  # A draggable wraps its content as a drop zone does: its floor is its child's, not the greedy fill.
+  it "floors a draggable around a fill VirtualMatrix to the matrix's floor" do
+    vm = CrymbleUI::VirtualMatrix.new(rows: 60, cols: 3, id: "vm_drag")
+    box = CrymbleUI::DraggableBox.new(nil)
+    box.add_child(vm)
+    box.min_intrinsic_height(400.0).should eq(vm.min_intrinsic_height(400.0))
+  end
+
   # The floor is "one DEFAULT line", not "whatever line 0 currently measures".
   #
   # It exists so a grid cannot collapse to nothing. Reading row 0's ACTUAL height made it follow

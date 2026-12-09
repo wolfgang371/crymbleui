@@ -50,12 +50,16 @@ module CrymbleUI
     end
 
     # Filled EDGES, as the GPU fills a float shape: pixel i is painted when its centre i + 0.5 lies inside, and a
-    # centre exactly ON an edge by the rasterizer's top-left rule - a centre on a left or top edge is in, on a
-    # right or bottom edge out: fill_edge, ceil(v - 0.5). An SFML RenderTexture is y-flipped, which turns the rule
-    # upside down on its y axis - on the top edge out, on the bottom edge in: fill_edge_y_flipped, floor(v + 0.5)
-    # (which is snap). The window is not flipped. Off the ties all of them agree. Measured by tools/wasm/conformance
-    # ("fill_rect fractional" on a backend, "window-direct fill_rect fractional" on the window). What a backend
-    # that rasterizes itself (the web flavour's canvas) uses to paint the pixels the desktop paints.
+    # centre exactly ON an edge by a tie rule - left-and-top, a centre on a left or top edge in, on a right or bottom
+    # edge out: fill_edge, ceil(v - 0.5). An SFML RenderTexture is y-flipped, which turns that rule upside down on its
+    # y axis - on the top edge out, on the bottom edge in: fill_edge_y_flipped, floor(v + 0.5) (which is snap);
+    # measured by tools/wasm/conformance ("fill_rect fractional"). Off the ties all of them agree. What a backend that
+    # rasterizes itself (the web flavour's canvas) uses to paint the pixels the desktop paints.
+    # ON THE WINDOW the tie is the GL implementation's (OpenGL leaves it open; drivers disagree), so crymbleui draws
+    # no edge exactly through a pixel centre there: its own window draws are whole pixels by construction (a
+    # composite: LayerRenderer#composite_region; a chrome border: LayerRenderer#chrome_border_of; the clear), and an
+    # app's overlay primitives (App#overlay_primitives) are drawn as handed - the app places their edges. The web
+    # canvas takes fill_edge on the window (off the ties any rule is right); the window conformance cases draw off ties.
     def self.fill_edge(v : Float64) : Int32
       (v - 0.5).ceil.to_i32
     end

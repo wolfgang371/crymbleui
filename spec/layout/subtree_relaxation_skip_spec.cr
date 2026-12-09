@@ -262,10 +262,10 @@ describe "relaxation-skip perf budget" do
         right = panel.x + panel.width
         panel.on_mouse_down(CrymbleUI::Vec2.new(right - 3.0, panel.y + 300.0))
         renderer.render_frame(app)
-        CrymbleUI::Widget.reset_measure_count
+        CrymbleUI::Widget::Counters.measure_count = 0
         panel.on_mouse_move(CrymbleUI::Vec2.new(right + 40.0, panel.y + 300.0))
         renderer.render_frame(app)
-        CrymbleUI::Widget.measure_count.should eq(0)
+        CrymbleUI::Widget::Counters.measure_count.should eq(0)
     end
 
     # FlowLayout must remain the ONLY widget opting out. A common widget (TextInput, ScrollView,

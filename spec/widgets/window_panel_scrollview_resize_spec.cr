@@ -38,14 +38,14 @@ describe "WindowPanel with ScrollView resize" do
       # Simulate resize start (mouse down on resize corner)
       resize_point = CrymbleUI::Vec2.new(panel.x + panel.width - 4.0, panel.y + panel.height - 4.0)
       panel.on_mouse_down(resize_point)
-      panel.resizing?.should be_true
+      panel.interaction_mode.resizing?.should be_true
 
       # Simulate resize: shrink by 50 pixels in each direction
       delta_width = -50.0
       delta_height = -50.0
       new_point = CrymbleUI::Vec2.new(resize_point.x + delta_width, resize_point.y + delta_height)
       panel.on_mouse_move(new_point)
-      panel.pre_render_flush # resize layout is deferred to the once-per-frame pre_render_flush
+      window.layout(constraints, CrymbleUI::Vec2.zero) # the frame's layout: the panel lays itself out at the resized size
 
       # Get updated layer bounds during resize
       resized_layer_bounds = scroll.layer.not_nil!.bounds
@@ -105,7 +105,7 @@ describe "WindowPanel with ScrollView resize" do
       # Resize by growing
       new_point = CrymbleUI::Vec2.new(resize_point.x + 100.0, resize_point.y + 100.0)
       panel.on_mouse_move(new_point)
-      panel.pre_render_flush # resize layout is deferred to the once-per-frame pre_render_flush
+      window.layout(constraints, CrymbleUI::Vec2.zero) # the frame's layout: the panel lays itself out at the resized size
 
       # Layer position should NOT change during resize
       resized_layer_x = scroll.layer.not_nil!.bounds.x
@@ -144,7 +144,7 @@ describe "WindowPanel with ScrollView resize" do
       # Shrink panel significantly
       new_point = CrymbleUI::Vec2.new(resize_point.x - 150.0, resize_point.y - 100.0)
       panel.on_mouse_move(new_point)
-      panel.pre_render_flush # resize layout is deferred to the once-per-frame pre_render_flush
+      window.layout(constraints, CrymbleUI::Vec2.zero) # the frame's layout: the panel lays itself out at the resized size
 
       # Get layer bounds
       layer_bounds = scroll.layer.not_nil!.bounds

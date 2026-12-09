@@ -37,7 +37,7 @@ class FlashingButton < CrymbleUI::Button
 end
 
 describe "Drag Performance - Instrumented Reproduction" do
-  it "reproduces the 100% CPU issue during drag with 400 buttons", tags: "slow" do
+  it "reproduces the 100% CPU issue during drag with 400 buttons" do
       app = TestApp.new
     renderer = CrymbleUI::Testing::TestRenderer.new(1200, 900)
       app = TestApp.new

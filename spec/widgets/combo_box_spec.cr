@@ -126,6 +126,17 @@ class ComboBoxDemoHeadless < CrymbleUI::App
   end
 end
 
+# Whether a dropdown item shows its label's ink (the test font's barcode stripes are black) in its text area,
+# widget-local x 5..40, y 5..25 - read off what it shows on its layer (shown_pixels), whatever that layer's model:
+# its texture blitted in, or a damage repaint. shown_pixels raises on a layer with no buffer: never a vacuous false.
+private def cbs_dark_ink?(item : CrymbleUI::Widget) : Bool
+  shown = shown_pixels(item)
+  (5..25).any? do |y|
+    next false unless row = shown[y]?
+    (5..40).any? { |x| (p = row[x]?) && p.r < 50 && p.g < 50 && p.b < 50 }
+  end
+end
+
 describe CrymbleUI::ComboBox do
   # ============================================================================
   # NEW COLLAPSED STATE TESTS (TEST MODE)
@@ -231,15 +242,13 @@ describe CrymbleUI::ComboBox do
       type_open_has_text = false
       if p1 = popup1
         p1.item_widgets.each do |item|
-          if wb = item.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-            if wb.draw_text_count > 0
-              type_open_has_text = true
-              break
-            end
+          if cbs_dark_ink?(item) # its label's ink, on the layer that paints it
+            type_open_has_text = true
+            break
           end
         end
       end
-      type_open_has_text.should be_true, "TYPE-open: items should have draw_text called"
+      type_open_has_text.should be_true, "TYPE-open: items should show their text"
 
       # Test CLICK-OPEN (the failing path)
       renderer2 = CrymbleUI::Testing::TestRenderer.new(400, 300)
@@ -265,15 +274,13 @@ describe CrymbleUI::ComboBox do
       click_open_has_text = false
       if p2 = popup2
         p2.item_widgets.each do |item|
-          if wb = item.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-            if wb.draw_text_count > 0
-              click_open_has_text = true
-              break
-            end
+          if cbs_dark_ink?(item) # its label's ink, on the layer that paints it
+            click_open_has_text = true
+            break
           end
         end
       end
-      click_open_has_text.should be_true, "CLICK-open: items should have draw_text called"
+      click_open_has_text.should be_true, "CLICK-open: items should show their text"
     end
 
     # TEST MODE: This test catches the bug where click-to-open shows empty dropdown
@@ -315,25 +322,8 @@ describe CrymbleUI::ComboBox do
 
       # CRITICAL: Verify items have dark pixels (text barcode was drawn)
       popup.item_widgets.each do |item|
-        backend = item.widget_backend
-        backend.should_not be_nil, "item '#{item.label}' has no widget_backend"
-
-        has_dark_pixel = false
-        if wb = backend.as?(CrymbleUI::Testing::TestRenderBackend)
-          # Scan text area for dark pixels (barcode stripes are black)
-          (5..40).each do |x|
-            (5..25).each do |y|
-              if pixel = wb.get_pixel(x, y)
-                # Text is drawn in black (#000000), backgrounds are light
-                if pixel.r < 50 && pixel.g < 50 && pixel.b < 50
-                  has_dark_pixel = true
-                  break
-                end
-              end
-            end
-            break if has_dark_pixel
-          end
-        end
+        # Its text area shows dark pixels on the layer that paints it (shown_pixels raises on no buffer)
+        has_dark_pixel = cbs_dark_ink?(item)
 
         has_dark_pixel.should be_true,
           "item '#{item.label}' has no dark pixels - text not rendered!"
@@ -470,11 +460,11 @@ describe CrymbleUI::ComboBox do
       CrymbleUI::Widget.focus_manager.handle_text_input('A')
       renderer.render_frame(app)
 
-      # GUI CHECK: Items should be RENDERED (have widget_backend), not just in array
+      # GUI CHECK: Items should be RENDERED (ink on their layer), not just in array
       items = popup.item_widgets
       items.size.should eq 2  # Apple, Apricot
 
-      # Each item must have been rendered (has widget_backend)
+      # Each item must have been rendered (assert_rendered: ink on the layer that paints it)
       items.each do |item|
         assert_rendered(item, "filtered item '#{item.label}'")
       end
@@ -731,25 +721,8 @@ describe CrymbleUI::ComboBox do
 
       # CRITICAL: Verify items have dark pixels (text barcode was drawn)
       popup.item_widgets.each do |item|
-        backend = item.widget_backend
-        backend.should_not be_nil, "item '#{item.label}' has no widget_backend"
-
-        has_dark_pixel = false
-        if wb = backend.as?(CrymbleUI::Testing::TestRenderBackend)
-          # Scan text area for dark pixels (barcode stripes are black)
-          (5..40).each do |x|
-            (5..25).each do |y|
-              if pixel = wb.get_pixel(x, y)
-                # Text is drawn in black (#000000), backgrounds are light
-                if pixel.r < 50 && pixel.g < 50 && pixel.b < 50
-                  has_dark_pixel = true
-                  break
-                end
-              end
-            end
-            break if has_dark_pixel
-          end
-        end
+        # Its text area shows dark pixels on the layer that paints it (shown_pixels raises on no buffer)
+        has_dark_pixel = cbs_dark_ink?(item)
 
         has_dark_pixel.should be_true,
           "item '#{item.label}' has no dark pixels - text not rendered!"
@@ -757,8 +730,8 @@ describe CrymbleUI::ComboBox do
     end
 
     it "COMPOSITE: dropdown items visible in final window output (TEST MODE)" do
-      # This test checks the FINAL COMPOSITED output, not individual widget backends
-      # The widget_backend contamination bug only manifests after layer compositing
+      # This test checks the FINAL COMPOSITED output, not a layer buffer
+      # The surface contamination bug it guards only manifested after layer compositing
       renderer = CrymbleUI::Testing::TestRenderer.new(600, 400)
       app = ComboBoxDemoHeadless.new
       app.build_tree
@@ -818,7 +791,7 @@ describe CrymbleUI::ComboBox do
       end
 
       has_dark_pixel.should be_true,
-        "No dark pixels in final composite at item location (#{scan_x_start},#{scan_y_start}) - widget_backend contamination!"
+        "No dark pixels in final composite at item location (#{scan_x_start},#{scan_y_start}) - surface contamination!"
     end
 
     it "type to open shows rendered items vs click to open (TEST MODE)" do
@@ -838,13 +811,7 @@ describe CrymbleUI::ComboBox do
 
       type_combo = type_app.find("fruits").as(CrymbleUI::ComboBox)
       type_popup = type_combo.current_popup.not_nil!
-      type_items_with_text = type_popup.item_widgets.count do |item|
-        if wb = item.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-          wb.draw_text_count > 0
-        else
-          false
-        end
-      end
+      type_items_with_text = type_popup.item_widgets.count { |item| cbs_dark_ink?(item) }
 
       # TEST CLICK PATH (potentially broken)
       click_renderer = CrymbleUI::Testing::TestRenderer.new(600, 400)
@@ -864,27 +831,19 @@ describe CrymbleUI::ComboBox do
 
       click_combo = click_app.find("fruits").as(CrymbleUI::ComboBox)
       click_popup = click_combo.current_popup.not_nil!
-      click_items_with_text = click_popup.item_widgets.count do |item|
-        if wb = item.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-          wb.draw_text_count > 0
-        else
-          false
-        end
-      end
+      click_items_with_text = click_popup.item_widgets.count { |item| cbs_dark_ink?(item) }
 
       # Both paths should have rendered text
-      type_items_with_text.should be > 0, "TYPE path: no items with draw_text"
-      click_items_with_text.should be > 0, "CLICK path: no items with draw_text"
+      type_items_with_text.should be > 0, "TYPE path: no item shows its text"
+      click_items_with_text.should be > 0, "CLICK path: no item shows its text"
 
       # Verify first item actually has black pixels from text barcode
-      if first_item = click_popup.item_widgets.first?
-        if wb = first_item.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-          # 'A' from "Apple" should create barcode stripe at x=8, y=8
-          pixel = wb.get_pixel(8, 8)
-          pixel.should_not be_nil, "expected pixel at (8,8)"
-          pixel.not_nil!.r.should eq 0_u8  # Black text pixel
-        end
-      end
+      # (what the item shows on its layer, item-local; shown_pixels raises on no buffer, never skips)
+      first_item = click_popup.item_widgets.first
+      # 'A' from "Apple" should create barcode stripe at x=8, y=8
+      pixel = shown_pixels(first_item)[8]?.try(&.[8]?)
+      pixel.should_not be_nil, "expected pixel at (8,8)"
+      pixel.not_nil!.r.should eq 0_u8  # Black text pixel
     end
   end
 
@@ -1133,13 +1092,22 @@ describe CrymbleUI::ComboBox do
 
       popup = combo.current_popup.not_nil!
       popup.flash_timer_running?.should be_true
+      item = popup.item_widgets[popup.highlighted_index]
+      interval = CrymbleUI::ComboBoxPopup::FLASH_INTERVAL_MS.milliseconds
+      lit = item.focus_highlighted?
+      CrymbleUI::Clock.advance(interval)
+      CrymbleUI::Widget.scheduler.run_expired_timers
+      item.focus_highlighted?.should_not eq(lit) # instrument: the flash timer is live here and toggles the item
 
       # Press Escape to close
       CrymbleUI::Widget.focus_manager.handle_key_down(:escape, false, false)
       renderer.render_frame(app)
-
-      # Timer should be cancelled (popup closed)
       combo.popup_open?.should be_false
+
+      # The closed popup's timer is cancelled: three intervals later it is not running
+      CrymbleUI::Clock.advance(interval * 3)
+      CrymbleUI::Widget.scheduler.run_expired_timers
+      popup.flash_timer_running?.should be_false
     end
 
     it "flash follows keyboard navigation to new highlighted item" do

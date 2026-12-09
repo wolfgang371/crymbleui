@@ -9,8 +9,8 @@ require "../../../src/testing/test_renderer"
 # The measurements this rests on (embrace's design notes, spikes v4/v6/v7):
 #   · a programmatic `col_width` does NOT reflow a live cell — the creation loop skips
 #     already-laid-out cells, so the model says one thing and the pixels another;
-#   · the drag branch DOES reflow, but it raises without a gesture
-#     (`mark_ruler_widgets_dirty`) and cannot express a bulk change: it skips content columns
+#   · the drag branch DOES reflow, but it needs a gesture (`resize_axis`) and cannot
+#     express a bulk change: it skips content columns
 #     left of `resize_index`, measured leaving one at 100px/x=143 while its model said 240px;
 #   · faking `resize_axis` is unsafe — a later mouse-up then persists auto widths into
 #     `custom_col_widths`, overwriting what the user had dragged.
@@ -187,6 +187,24 @@ describe "VirtualMatrix auto-size" do
 
     matrix.active_cells[{0, 0}].should be(cell)          # the very same widget object
     matrix.active_cells[{0, 0}].bounds.width.should be > before_width
+  end
+
+  # The fit runs from the edited cell's own change handler: its cells move at the frame's flush, as a drag's moves do,
+  # never inside that handler - also when the fit's lines move what the layout derives (the extents), which lays the
+  # matrix out there (a host's line writer's one path)
+  it "moves the live cells at the frame, not inside the fit that a keystroke runs" do
+    adapter = AutoSizeAdapter.new(6, 3)
+    matrix, app, renderer = rendered_matrix(adapter)
+    matrix.auto_size = true
+    renderer.settle_rendering(app)
+    cell = matrix.active_cells[{0, 0}]
+    before = cell.bounds
+    serial = matrix.@layout_serial
+    matrix.fit_cell_to_content(0, 0, before.width + 120.0, 20.0, 1)
+    matrix.@layout_serial.should_not eq(serial) # instrument: the fit laid the matrix out (its extent moved)
+    cell.bounds.should eq(before)
+    renderer.settle_rendering(app)
+    cell.bounds.width.should be > before.width
   end
 
   it "never narrows a line below what its OTHER cells still hold" do

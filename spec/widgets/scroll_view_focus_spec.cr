@@ -21,6 +21,42 @@ private def build_text_field_scroll_view
   {fm, sv, fields}
 end
 
+# A box of a fixed height that fills the width it is given
+private class FocusFixedBox < CrymbleUI::Widget
+  def initialize(@h : Float64)
+    super()
+  end
+
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    CrymbleUI::Size.new(constraints.max_width.finite? ? constraints.max_width : 100.0, @h)
+  end
+
+  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+    @bounds = CrymbleUI::Rect.new(position, measure(constraints))
+  end
+end
+
+# A focusable box of a fixed height (Tab reaches it)
+private class FocusTallTarget < FocusFixedBox
+  def focusable? : Bool
+    true
+  end
+end
+
+# A window whose ScrollView holds a button, then a focusable box taller than the viewport
+private class FocusTallApp < CrymbleUI::App
+  def build : CrymbleUI::Widget
+    w = CrymbleUI::Window.new("Tall", 400, 300, id: "window")
+    sv = CrymbleUI::ScrollView.new(id: "sv")
+    column = CrymbleUI::VStack.new(spacing: 0.0)
+    column.add_child(CrymbleUI::Button.new("first", id: "first") { })
+    column.add_child(FocusTallTarget.new(600.0).tap { |t| t.id = "tall" })
+    sv.set_content(column)
+    w.add_child(sv)
+    w
+  end
+end
+
 # Test that ScrollView scrolls to keep focused widget visible
 # User bug report: When moving focus outside visible area, scroller doesn't follow
 describe "ScrollView focus scrolling" do
@@ -83,7 +119,7 @@ describe "ScrollView focus scrolling" do
       scroll_view.layout(constraints, CrymbleUI::Vec2.zero)
 
       # Scroll down first (button 0 is now above viewport)
-      scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 300.0))
+      scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, 300.0)
 
       # Button 0 is at top, now above viewport
       target_button = buttons[0]
@@ -123,9 +159,44 @@ describe "ScrollView focus scrolling" do
       # Offset should not change
       scroll_view.scroll_offset.y.should eq(initial_offset)
     end
+
+    # A target taller than the viewport shows its top edge - on the first call (it lies below) and on every call after,
+    # so a reveal repeated by each layout settles instead of flipping between the target's two ends
+    it "keeps a taller-than-viewport target top-aligned, first call and second" do
+      scroll_view = CrymbleUI::ScrollView.new(id: "scroll")
+      vstack = CrymbleUI::VStack.new(spacing: 0.0)
+      vstack.add_child(FocusFixedBox.new(200.0))
+      tall = FocusFixedBox.new(400.0)
+      vstack.add_child(tall)
+      scroll_view.set_content(vstack)
+      scroll_view.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(200.0, 150.0)), CrymbleUI::Vec2.zero)
+      top = scroll_view.viewport_bounds.y
+      tall.viewport_bounds.y.should be > top + 150.0 # instrument: it lies below the viewport
+
+      scroll_view.scroll_to_visible(tall)
+      tall.viewport_bounds.y.should eq top
+      scroll_view.scroll_to_visible(tall)
+      tall.viewport_bounds.y.should eq top
+    end
   end
 
   describe "focus navigation integration" do
+    it "Tab onto a focusable taller than the viewport shows its top" do
+      app = FocusTallApp.new
+      r = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      app.build_tree
+      r.settle_rendering(app)
+      CrymbleUI::Widget.focus_manager.focus(app.find("first").not_nil!)
+      sv = app.find("sv").not_nil!
+      tall = app.find("tall").not_nil!
+      tall.viewport_bounds.y.should be < sv.viewport_bounds.bottom # instrument: its top shows before
+      press_tab(app)
+      r.settle_rendering(app)
+      CrymbleUI::Widget.focus_manager.focused_widget.should be(tall) # instrument: Tab reached it
+      tall.viewport_bounds.y.should be >= sv.viewport_bounds.y
+      tall.viewport_bounds.y.should be < sv.viewport_bounds.bottom
+    end
+
     it "scrolls when arrow key focuses widget outside viewport" do
       fm = CrymbleUI::FocusManager.new
       CrymbleUI::Widget.focus_manager = fm
@@ -303,7 +374,7 @@ describe "ScrollView focus scrolling" do
 
     it "scrolls an above-fold TextInput back into view on focus (scroll up)" do
       fm, sv, fields = build_text_field_scroll_view
-      sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 300.0)) # scroll down; fields[0] now above the fold
+      sv.scroll_offset = CrymbleUI::Vec2.new(0.0, 300.0) # scroll down; fields[0] now above the fold
       target = fields[0]
       target.bounds.y.should be < 300.0 # precondition: above the current viewport top
 

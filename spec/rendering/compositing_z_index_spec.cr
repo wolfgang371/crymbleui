@@ -31,7 +31,7 @@ class ZProbe < CrymbleUI::Widget
     @bounds
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@pw, @ph)
   end
 
@@ -61,19 +61,31 @@ end
 
 describe "compositing z-order" do
   it "overlapping WindowPanels order by z_index (behaviour-preserving)" do
-    window = CrymbleUI::Window.new("Test", 400, 400)
-    low = CrymbleUI::WindowPanel.new("low", 20.0, 20.0, 200.0, 200.0)
-    low.background_color = CrymbleUI::Color.new(200, 0, 0, 255) # red
-    low.z_index = 0
-    high = CrymbleUI::WindowPanel.new("high", 120.0, 120.0, 200.0, 200.0)
-    high.background_color = CrymbleUI::Color.new(0, 0, 200, 255) # blue
-    high.z_index = 10
-    window.add_child(low); window.add_child(high)
-    r = render(window)
-    # Overlap interior (both panels' content areas cover (180,180), below both title bars);
-    # higher z = blue on top.
-    p = r.backend.get_pixel(180, 180).not_nil!
-    {p.r, p.g, p.b}.should eq({0, 0, 200})
+    red = CrymbleUI::Color.new(200, 0, 0, 255)
+    blue = CrymbleUI::Color.new(0, 0, 200, 255)
+    red.should_not eq blue
+    # Both tree orders: with the higher-z panel added FIRST, tree order alone would put the low one on top, so
+    # only its z_index can bring it in front.
+    [true, false].each do |high_first|
+      window = CrymbleUI::Window.new("Test", 400, 400)
+      low = CrymbleUI::WindowPanel.new("low", 20.0, 20.0, 200.0, 200.0)
+      low.background_color = red
+      low.z_index = 0
+      high = CrymbleUI::WindowPanel.new("high", 120.0, 120.0, 200.0, 200.0)
+      high.background_color = blue
+      high.z_index = 10
+      if high_first
+        window.add_child(high); window.add_child(low)
+      else
+        window.add_child(low); window.add_child(high)
+      end
+      r = render(window)
+      # Each panel shows alone where the other does not reach
+      r.backend.get_pixel(60, 100).should eq red
+      r.backend.get_pixel(280, 280).should eq blue
+      # Overlap interior (both panels' content areas cover (180,180), below both title bars): higher z on top
+      {high_first, r.backend.get_pixel(180, 180)}.should eq({high_first, blue})
+    end
   end
 
   it "a CUSTOM widget opting into compositing_z_index composites above a panel (inversion proof)" do

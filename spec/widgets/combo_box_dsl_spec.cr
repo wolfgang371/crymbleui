@@ -13,10 +13,8 @@ class DSLComboBoxApp < CrymbleUI::App
     vstack = CrymbleUI::VStack.new
     combo = CrymbleUI::ComboBox.new(items: ["Apple", "Banana", "Cherry"], selected: 0, width: 200.0, id: "combo")
 
-    vstack.children << combo
-    combo.parent = vstack
-    window.children << vstack
-    vstack.parent = window
+    vstack.add_child(combo)
+    window.add_child(vstack)
 
     window
   end

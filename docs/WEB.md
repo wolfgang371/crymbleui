@@ -131,9 +131,10 @@ which answers per flavour. An app under a copyleft licence decides its own sourc
 
 - **Pixels.** Filled geometry, outlines, lines, circles, clips, images (tint included) and layer compositing in
   every blend mode paint the desktop's pixels: `tools/wasm/conformance` holds them to within one level per channel
-  (two where blending rounds). The canvas reproduces SFML's rules - the pixel-centre rule with the top-left tie
-  rule (on the window as the GPU applies it, on every other canvas as a y-flipped RenderTexture does -
-  `PixelSnap.fill_edge` / `fill_edge_y_flipped`), SFML's 30-point circle, and SFML's
+  (two where blending rounds). The canvas reproduces SFML's rules - the pixel-centre rule with a left-and-top tie
+  rule (on every canvas but the window as a y-flipped RenderTexture applies it - `PixelSnap.fill_edge_y_flipped` on
+  y; on the window `PixelSnap.fill_edge`, where the GPU's tie is the GL implementation's and crymbleui draws no
+  edge exactly through a pixel centre, so the window is compared off ties), SFML's 30-point circle, and SFML's
   blend arithmetic on a layer texel that already carries its alpha (src/web docs, `composite` in crymble.js).
 - **Text.** Glyphs are the browser's antialiasing of the same font; layout metrics come from the browser's
   measurement, grid-fitted as FreeType's are, and agree with the desktop within 1 px at the sizes checked (8 to 30
@@ -153,6 +154,20 @@ which answers per flavour. An app under a copyleft licence decides its own sourc
 - **Speed.** An idle tick costs about 0.2 ms. Headless Chromium rasterizes in software: there a VirtualMatrix
   scroll step takes 100 to 250 ms and a small redraw that composites every layer (the showcase's CPU monitor)
   about 125 ms. A browser with GPU canvases is much faster; not measured here.
+- **Procs.** A proc ending in a value may be stored where a `Proc(..., Nil)` is declared - `-> { x = 1 }`, a proc
+  ending in `after` / `every` (a Timer) or a predicate, held by a callback property or an instance variable - and a
+  proc that never returns where one returning a value is, on the web as on the desktop: the toolchain's compiler
+  adapts it where it is stored (a small closure that calls it and drops the value; one small allocation each
+  time). WebAssembly checks the signature of every indirect call, so the proc stored as it is would trap when
+  called ("null function or function signature mismatch") - what stock Crystal does. What differs from the desktop:
+  - A proc handed to C (a `lib` fun's callback, a field of an `@[Extern]` struct) is never adapted - C takes no
+    closure - so it must return what C's type says: end it in `nil` for a `-> Void` callback, as the toolchain's
+    own GC finalizer does. Else it traps when C calls it. A proc that was adapted and is then handed to C raises
+    "passing a closure to C is not allowed".
+  - An adapted proc is a new closure each time it is stored: it is not `==` to the original (`Array#delete` of the
+    original does not find it), and `closure?` and `pointer` describe the adapter.
+  - On the desktop a proc returning a large struct (a tuple of five Int64) stored as a `Proc(Nil)` crashes:
+    Crystal stores it unadapted on every target (crystal-lang/crystal#10911). There, end it in `nil`.
 
 ## Checks
 
@@ -164,26 +179,36 @@ touches the web flavour (CREDO):
    release - and each module validated and optimized by wasm-opt as builds ship: exceptions (re-raise, ensure on
    return/break/next, raises in closures, `rescue A | B` and `else`, nested frames with union locals), struct
    returns, a closure called with a union argument directly and in a rescue body (the release build must stub at
-   least one call and one invoke - else the optimizer no longer makes the mismatch these test), layout numbers
-   typed before a generic module's struct exists (`dup`, `sizeof` of a struct, `alignof`, `offsetof` of a struct,
-   a class and a tuple, abstract-struct and tuple fields, type arguments and a constant - which must stay a static
-   literal in the IR), a layout number fixed inside a type argument too early that must stop the build with the
-   check's error, the file-system fixes, the toolchain's library versions, a planted failure and error the runner
-   must report, the event round trip (crymble.js's event and key tables against crymble-ui's
-   enums, every field of every event kind), the web `backend_notices`, and 2000 ticks with collections between
-   them (heap flat, finalizers run, data intact).
+   least one call and one invoke - else the optimizer no longer makes the mismatch these test), procs stored as
+   procs of another return type (every cast site, value and argument kinds, unions of procs, procs that never
+   return, raises through the adapter; procs handed to C stay unadapted; the build must still contain an adapter -
+   else the optimizer saw through), layout numbers typed before a generic module's struct exists (`dup`, `sizeof`
+   of a struct, `alignof`, `offsetof` of a struct, a class and a tuple, abstract-struct and tuple fields, type
+   arguments and a constant - which must stay a static literal in the IR), a layout number fixed inside a type
+   argument too early that must stop the build with the check's error, the file-system fixes, the toolchain's
+   library versions, a planted failure and error the runner must report, the event round trip (crymble.js's event
+   and key tables against crymble-ui's enums, every field of every event kind), the web `backend_notices`, an
+   app's Button and ComboBox callbacks that end in a value, and 2000 ticks with collections between them (heap
+   flat, finalizers run, data intact, a stored callback still holding what it captured). A node that dies of a
+   signal fails its step with core dumps on, naming the signal and where the core went (`core_pattern`, read):
+   `run_wasm.sh`'s `run_wasm`, which Embrace's `web/spec-wasm.sh` sources too. The runner (`spec/run.mjs`) hands the WASI functions to the module wrapped
+   in JS functions, a workaround for a node crash in fast API calls from wasm (nodejs/node#46777).
 2. builds tutorial-22, tutorial-07, tutorial-24 and showcase_demo, unchanged - steps 2 to 4 run at `-O0` and then
    with `--release`, what is published.
 3. `conformance.sh` - one program (`tools/wasm/conformance/conformance.cr`) in both flavours, each case read back
    and compared by `diff.mjs`; every RenderBackend drawing method has a case, enumerated by a macro. Its first
    file-system calls are a file dialog's (list a folder, stat each entry) - in the page those once made wasi-libc
    exit, because the shim answered ENOTSUP where WASI hosts answer EBADF (crymble-web.js translates it). Cases whose
-   desktop result contradicts RenderBackend's contract are held to the contract instead (the desktop's
-   `blit_region` samples a flipped band - tracked in the backlog; its one caller is the cache validator).
+   desktop result contradicts RenderBackend's contract are held to the contract instead (`copy_within`'s case among
+   them).
 4. `smoke.mjs` - the four builds in headless Chromium: clicks, the wheel, blit-shift scrolling, 20 scroll cycles
-   with collections (heap and live canvases flat, canvases made and freed), typing, AltGr, Ctrl+C to the system
-   clipboard, an external paste, keys claimed or left to the browser, the leave guard, a viewport resize, a late
-   image, the shortcut note, the source link, and the unsupported-browser messages.
+   with collections (heap and live canvases flat, no canvas made: the layers repaint in place), typing, AltGr,
+   Ctrl+C to the system clipboard, an external paste, keys claimed or left to the browser, the leave guard, a
+   viewport resize, a late image, the shortcut note, the source link, a ComboBox's list (opened, closed by a click
+   outside, picked from; 10 opens - its canvases freed as it closes, the live ones flat), and the
+   unsupported-browser messages. An app's checks wait on `__crymble.idle()`, which rejects once the app
+   has stopped (closed, or a frame failed - a trap too): a stopped app fails its example at once - with the trap's
+   message for a trap; an exception that ended a frame is reported on the app's stderr, which the smoke checks too.
 5. `readme_check.sh` - the README's commands in a scratch app made of the README's own stanza and Quick Start
    (the README builds without `--release`: `-O0`).
 

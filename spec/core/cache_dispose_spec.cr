@@ -28,6 +28,19 @@ describe "CacheNode#dispose" do
     inner.dependent_count.should eq(0)
   end
 
+  it "unregisters from a Source an EARLIER compute read, too (none it ever read still counts it)" do
+    flag = CrymbleUI::Source(Bool).new(true)
+    y = CrymbleUI::Source(Int32).new(0)
+    node = CrymbleUI::Cached(Int32).new { flag.get ? y.get : -1 }
+    node.get
+    y.dependent_count.should eq(1) # instrument: the first compute read y
+    flag.set(false)
+    node.get # reads flag only
+    node.dispose
+    flag.dependent_count.should eq(0)
+    y.dependent_count.should eq(0) # no write to y in between: only an unregister can have drained it
+  end
+
   it "is idempotent — a second dispose finds @deps already empty" do
     src = CrymbleUI::Source(Int32).new(0)
     node = CrymbleUI::Cached(Int32).new { src.get }
@@ -35,12 +48,6 @@ describe "CacheNode#dispose" do
     node.dispose
     node.dispose # must not raise
     src.dependent_count.should eq(0)
-  end
-
-  it "leaves a bare Rev unharmed (remove_dependent no-op default is total over VersionSource)" do
-    # A Rev is never auto-captured as a dep, but VersionSource must still answer remove_dependent so
-    # dispose's `@deps.each(&.remove_dependent(self))` type-checks; the default is a safe no-op.
-    CrymbleUI::Rev.new.remove_dependent(CrymbleUI::Cached(Int32).new { 0 })
   end
 
   it "stays off the dep-probe hot path (dispose uses Set#delete, never note_dep_probe)" do

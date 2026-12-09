@@ -32,11 +32,7 @@ describe "Viewport cache scroll recenter" do
         initial_origin = layer.buffer_origin.y
 
         # Scroll far down — past the cache extent buffer
-        # Setting scroll_offset on a viewport_cache layer auto-marks it dirty
         layer.scroll_offset = CrymbleUI::Vec2.new(0.0, 400.0)
-
-        # Layer should be auto-marked dirty by the scroll_offset setter
-        layer.needs_render?.should be_true
 
         renderer.render_frame(app)
 

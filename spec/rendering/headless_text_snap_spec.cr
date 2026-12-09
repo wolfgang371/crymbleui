@@ -10,20 +10,24 @@ require "../../src/rendering/pixel_snap"
 # specs (instrument-matches-production law).
 
 describe "headless draw_text position snapping" do
-  it "inks at PixelSnap.snap of a fractional draw position (not at its truncation)" do
-    backend = CrymbleUI::Testing::TestRenderBackend.new(40, 30)
+  it "inks at the half-up snap of a fractional draw position (not at its truncation)" do
+    backend = CrymbleUI::Testing::TestRenderBackend.fixture(40, 30)
     color = CrymbleUI::Color.new(255_u8, 0_u8, 0_u8, 255_u8)
     # 'A' (0x41): LSB0 set → left stripe at the text origin. Fraction .5/.7 → snap
     # lands one pixel below/right of truncation.
     backend.draw_text("A", CrymbleUI::Vec2.new(10.7, 5.5), color, 12.0)
 
-    sx = CrymbleUI::PixelSnap.snap(10.7).to_i # 11
-    sy = CrymbleUI::PixelSnap.snap(5.5).to_i  #  6
-    backend.get_pixel(sx, sy).should eq(color)      # ink at the snapped origin
-    backend.get_pixel(sx - 1, sy - 1).should_not eq(color) # not at the truncated one
+    # Oracle written here, NOT taken from PixelSnap (the code under test): half-up of
+    # 10.7 is floor(10.7 + 0.5) = 11, of 5.5 is floor(5.5 + 0.5) = 6. Truncation would
+    # give 10 and 5.
+    blank = backend.get_pixel(0, 0)
+    blank.should_not eq(color) # the ink colour differs from the untouched backend
+    backend.get_pixel(11, 6).should eq(color)     # ink at the half-up origin
+    backend.get_pixel(10, 6).should_not eq(color) # column 10 (truncated x) stays empty
+    backend.get_pixel(11, 5).should_not eq(color) # row 5 (truncated y) stays empty
 
     # sub-.5 fraction rounds DOWN — pins snap uniquely against a ceil regression
-    b2 = CrymbleUI::Testing::TestRenderBackend.new(40, 30)
+    b2 = CrymbleUI::Testing::TestRenderBackend.fixture(40, 30)
     b2.draw_text("A", CrymbleUI::Vec2.new(10.3, 5.3), color, 12.0)
     b2.get_pixel(10, 5).should eq(color)      # snap(10.3)=10; ceil would leave row 5/col 10 empty
     b2.get_pixel(12, 5).should_not eq(color)  # right of the 2px stripe (10..11); ceil would ink 11..12
@@ -37,7 +41,7 @@ describe "headless draw_text position snapping" do
     color = CrymbleUI::Color.new(255_u8, 0_u8, 0_u8, 255_u8)
 
     {12.0, 20.0}.each do |size|
-      backend = CrymbleUI::Testing::TestRenderBackend.new(60, 90)
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(60, 90)
       origin = CrymbleUI::Vec2.new(3.4, 2.6)
       backend.draw_text("A\nA", origin, color, size)
 

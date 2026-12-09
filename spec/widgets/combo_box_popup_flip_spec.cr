@@ -1,41 +1,64 @@
 require "../spec_helper"
-require "../../src/widgets/combo_box"
-require "../../src/widgets/combo_box_popup"
-require "../../src/widgets/window"
+require "../../src/crymble-ui"
 
-# Regression: the popup's flip-above placement (below the cell, or flipped up if it would
-# run past the window bottom) is decided at open in mount_popup, but perform_layout re-runs
-# on every rebuild and used to hardcode "below the cell". So a rebuild that keeps the popup
-# open near the window bottom (e.g. a MultiComboBox gutter toggle) snapped the popup back
-# below — it jumped. mount_popup and perform_layout now share PopupHost#popup_position.
-describe "ComboBox popup flip-above stability across re-layout" do
-  it "keeps the popup flipped above when re-laid-out (no jump on rebuild)" do
-    window = CrymbleUI::Window.new("Test", 400, 300)
-    combo = CrymbleUI::ComboBox.new(
-      items: ["Apple", "Banana", "Cherry", "Date", "Elderberry"],
-      selected: 0, width: 150.0, id: "c"
-    )
-    window.add_child(combo)
-    window.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0)), CrymbleUI::Vec2.zero)
+# Regression: a list that opened flipped ABOVE its box (it would run past the window's bottom below it) once snapped
+# back below on the next layout - a rebuild that keeps it open (a MultiComboBox gutter toggle) made it jump. The
+# placement is decided again on every layout, by the same rule as at the open, so a rebuild changes nothing. Driven
+# through the App and the renderer: the box's layout is the window's, never called by hand.
+# A strip of fixed height: it puts the boxes near the window's bottom
+private class FlipGap < CrymbleUI::Widget
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    CrymbleUI::Size.new(10.0, 252.0)
+  end
 
-    # Force the cell near the window bottom so the popup MUST flip above to fit.
-    near_bottom = CrymbleUI::Rect.new(10.0, 260.0, 150.0, 28.0)
-    combo.bounds = near_bottom
-    combo.expand
-    popup = combo.current_popup.not_nil!
+  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+    @bounds = CrymbleUI::Rect.new(position, measure(constraints))
+  end
 
-    cell_top = combo.absolute_bounds.y
-    popup.bounds.y.should be < cell_top # flipped ABOVE on open
-    flipped_y = popup.bounds.y
+  def to_primitives(bounds : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
+    [] of CrymbleUI::DrawPrimitive
+  end
+end
 
-    # Simulate the rebuild's re-layout (the gutter-toggle path): perform_layout must
-    # re-anchor with the SAME flip, NOT snap the popup back below the cell.
-    combo.perform_layout(
-      CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(150.0, 28.0)),
-      CrymbleUI::Vec2.new(10.0, 260.0)
-    )
+private class FlipApp < CrymbleUI::App
+  def build : CrymbleUI::Widget
+    window("Test", 400, 300) do
+      vstack do
+        widget(FlipGap.new)
+        hstack do
+          widget(CrymbleUI::ComboBox.new(items: ["Apple", "Banana", "Cherry", "Date", "Elderberry"],
+            selected: 0, width: 150.0, id: "c"))
+          widget(CrymbleUI::MultiComboBox.new(items: ["Apple", "Banana", "Cherry", "Date", "Elderberry"],
+            selected: Set(Int32).new, width: 150.0, id: "m") { |_s| })
+        end
+      end
+    end
+  end
+end
 
-    popup.bounds.y.should be < combo.absolute_bounds.y # STILL above
-    popup.bounds.y.should eq flipped_y                  # unchanged — no jump
+private def flip_overlays(app : CrymbleUI::App) : Array(CrymbleUI::Widget)
+  app.root.not_nil!.as(CrymbleUI::Window).overlays
+end
+
+describe "a combo's list flipped above its box" do
+  {"c", "m"}.each do |id|
+    it "stays flipped, unmoved, over rebuilds (#{id == "c" ? "ComboBox" : "MultiComboBox"})" do
+      app = FlipApp.new
+      app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      renderer.settle_rendering(app)
+      box = app.find(id).not_nil!.viewport_bounds
+      click_at(app, CrymbleUI::Vec2.new(box.x + 5.0, box.y + 5.0))
+      renderer.settle_rendering(app)
+      flipped = flip_overlays(app).first.viewport_bounds
+      (box.bottom + flipped.height).should be > 300.0 # the regime: below would run past the window's bottom
+      flipped.bottom.should eq(box.y)                 # flipped above on open
+      3.times do
+        app.request_rebuild
+        renderer.settle_rendering(app)
+        flip_overlays(app).size.should eq(1)
+        flip_overlays(app).first.viewport_bounds.should eq(flipped)
+      end
+    end
   end
 end

@@ -95,7 +95,7 @@ describe CrymbleUI::ComboBoxItem do
         clicked_value = val
       end
 
-      item.on_click
+      item.trigger_click
       clicked_value.should eq("apple_val")
     end
   end

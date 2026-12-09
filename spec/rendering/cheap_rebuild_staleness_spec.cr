@@ -21,7 +21,7 @@ class SolidCell < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(60.0, 20.0)
   end
 
@@ -44,7 +44,7 @@ class PartialCell < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(60.0, 20.0)
   end
 
@@ -96,7 +96,7 @@ class ParentFillApp < CrymbleUI::App
 end
 
 # A coloured container (its fill toggles) WITH a child — guard A: a changed container must full-clear,
-# not selectively blit over (and erase) its child.
+# not paint over (and erase) its child.
 class ContainerFillApp < CrymbleUI::App
   property alt : Bool = false
 
@@ -170,8 +170,8 @@ describe "cheap rebuild — per-layer content staleness" do
     lr.reset_frame_counters
     app.request_rebuild # identical tree — nothing changed
     renderer.render_frame(app)
-    puts "\n[cheap-rebuild spike] same-content rebuild → frame_widget_count = #{lr.frame_widget_count}"
-    lr.frame_widget_count.should eq 0
+    puts "\n[cheap-rebuild spike] same-content rebuild → frame_widget_count = #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count}"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 0
   end
 
   it "a rebuild that REMOVES a row leaves no ghost at the vacated position" do
@@ -218,10 +218,10 @@ describe "cheap rebuild — per-layer content staleness" do
     lr.reset_frame_counters
     app.request_rebuild
     renderer.render_frame(app)
-    puts "[cheap-rebuild moved] row-move rebuild → frame_widget_count = #{lr.frame_widget_count}"
+    puts "[cheap-rebuild moved] row-move rebuild → frame_widget_count = #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count}"
     # absolute_bounds changed ⇒ signature differs ⇒ the layer re-renders (a version/local-only key
     # would wrongly skip and freeze the rows at their old positions)
-    lr.frame_widget_count.should be > 0
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should be > 0
   end
 
   it "a rebuild changing panel A does not disturb panel B (cross-layer isolation)" do
@@ -259,8 +259,8 @@ describe "cheap rebuild — intra-layer selective render (milestone 2)" do
     app.request_rebuild
     renderer.render_frame(app)
 
-    puts "\n[cheap-rebuild selective] one content change → frame_widget_count = #{lr.frame_widget_count}"
-    lr.frame_widget_count.should eq 1                                       # ONLY cell_a (milestone-1 full-clear = 2)
+    puts "\n[cheap-rebuild selective] one content change → frame_widget_count = #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count}"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 1                                       # ONLY cell_a (milestone-1 full-clear = 2)
     center_pixel(renderer, app.find("cell_b").not_nil!).should eq(b_before) # sibling pixels intact
     renderer.exceptions_caught.should eq 0
   end
@@ -286,7 +286,7 @@ describe "cheap rebuild — intra-layer selective render (milestone 2)" do
     # NOT the flat layer bg, NOT stale; and no swallowed invariant-(h) self-capture assert.
     renderer.backend.get_pixel(ux, uy).should eq(PARENT_FILL)
     renderer.exceptions_caught.should eq 0
-    lr.frame_widget_count.should eq 1
+    assert_repainted_only(cell) # the cell, and (a damage repaint) the parent fill under it - nothing beside it
   end
 
   it "a changed CONTAINER fill full-clears so its child is not erased (guard A)" do
@@ -307,19 +307,18 @@ describe "cheap rebuild — intra-layer selective render (milestone 2)" do
   end
 end
 
-# ── The keyboard holder, and a layer's signature after a selective render ──────────────────────────────
+# ── The keyboard holder, and a layer's signature after a damage repaint ────────────────────────────────
 # A rebuild that changes nothing re-renders nothing whoever holds the keyboard, and a chrome layer's stored
-# signature describes what its buffer shows after any full or selective render (a flash step, a hover).
+# signature describes what its buffer shows after any full render or damage repaint (a flash step, a hover).
 
-# One clock for every timer of the app (as Driver#advance keeps it): each step fires every due timer once.
+# The spec clock moved for every timer of the app (as Driver#advance moves it): each step fires every due timer once.
 private class AppClock
   def initialize(@renderer : CrymbleUI::Testing::TestRenderer, @app : CrymbleUI::App)
-    @now = Time.instant
   end
 
   def step(span : Time::Span) : Nil
-    @now += span
-    @renderer.scheduler.run_expired_timers(@now)
+    CrymbleUI::Clock.advance(span)
+    @renderer.scheduler.run_expired_timers
     @renderer.render_frame(@app)
   end
 
@@ -419,10 +418,6 @@ class ManyButtonsApp < CrymbleUI::App
   end
 end
 
-private def subtree_size(widget : CrymbleUI::Widget) : Int32
-  widget.children.sum { |c| 1 + subtree_size(c) }
-end
-
 describe "cheap rebuild — the keyboard holder and selective renders" do
   it "a no-op rebuild re-renders nothing while a button holds the keyboard, flash ON; the flash goes on" do
     renderer = CrymbleUI::Testing::TestRenderer.new(400, 320)
@@ -437,12 +432,12 @@ describe "cheap rebuild — the keyboard holder and selective renders" do
     lr.reset_frame_counters
     app.request_rebuild
     renderer.render_frame(app)
-    lr.frame_widget_count.should eq 0 # before: 5 - the carried flash marked the fresh button, its panel re-laid out
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 0 # before: 5 - the carried flash marked the fresh button, its panel re-laid out
     edge_pixel(renderer, focused).should eq(on)
 
     lr.reset_frame_counters
     clock.flash_step
-    lr.frame_widget_count.should eq 1
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 1
     focused.focus_highlighted?.should be_false
     edge_pixel(renderer, focused).should_not eq(on) # the flash flips on screen after the skipped rebuild
     renderer.exceptions_caught.should eq 0
@@ -463,7 +458,7 @@ describe "cheap rebuild — the keyboard holder and selective renders" do
     lr.reset_frame_counters
     app.request_rebuild
     renderer.render_frame(app)
-    lr.frame_widget_count.should eq 0 # before: 1 - the stored signature still held the ON button
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 0 # before: 1 - the stored signature still held the ON button
     edge_pixel(renderer, focused).should eq(off)
 
     clock.flash_step
@@ -549,7 +544,7 @@ describe "cheap rebuild — the keyboard holder and selective renders" do
     lr.reset_frame_counters
     app.request_rebuild
     renderer.render_frame(app)
-    lr.frame_widget_count.should eq 0 # before: the flash's mark escalated, or the stale entry re-rendered the field
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 0 # before: the flash's mark escalated, or the stale entry re-rendered the field
     rebuilt = focused.as(CrymbleUI::TextInput)
     rebuilt.cursor_visible.should be_false
     rect_pixels(renderer, rebuilt).should eq(seen)
@@ -564,7 +559,7 @@ describe "cheap rebuild — the keyboard holder and selective renders" do
     app.build_tree
     renderer.settle_rendering(app)
     clock = AppClock.new(renderer, app)
-    clock.flash_step # a selective render of row_0
+    clock.flash_step # a damage repaint of row_0
     last = app.find("row_3").not_nil!
     filled = center_pixel(renderer, last)
     lb = last.absolute_bounds
@@ -642,12 +637,8 @@ describe "cheap rebuild — the keyboard holder and selective renders" do
     app.build_tree
     renderer.settle_rendering(app)
     clock = AppClock.new(renderer, app)
-    panel = app.find("panel").not_nil!
-
     lr.reset_frame_counters
-    lr.collect_widgets_visits = 0
     clock.flash_step
-    lr.frame_widget_count.should eq 1
-    lr.collect_widgets_visits.should be <= subtree_size(panel) # before: twice - the dirty filter and the foreground pass
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 1
   end
 end

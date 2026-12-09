@@ -155,7 +155,6 @@ describe CrymbleUI::Menu do
             menubar = CrymbleUI::MenuBar.new(border_color: CrymbleUI::Color.red)
             menu = CrymbleUI::Menu.new("File")
             menubar.add_child(menu)
-            menu.parent = menubar
             bounds = CrymbleUI::Rect.new(0, 0, 60, 28)
 
             primitives = menu.to_primitives(bounds)

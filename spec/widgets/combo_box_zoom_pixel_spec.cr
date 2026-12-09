@@ -2,13 +2,13 @@ require "../spec_helper"
 require "../../src/widgets/combo_box"
 require "../../src/layout/vstack"
 require "../../src/testing/test_renderer"
+require "../../src/testing/gui_test_helpers"
 
 # pixel coverage: zooming must visibly SCALE the combo's rendered text — not merely change
 # its measured size. The existing combo_box_zoom specs assert measured bounds/heights; this asserts
 # the actual drawn glyph extent grows in pixels. Reuses the zoom-invalidation pattern from
-# button_zoom_pixel_spec (a real zoom invalidates every backend + relayouts).
+# button_zoom_pixel_spec (a real zoom drops every layer's buffer + relayouts).
 private def zoom_invalidate(root : CrymbleUI::Widget)
-  invalidate_backends_rec(root)
   CrymbleUI::Layer.active_layers(root).each do |layer|
     layer.backend = nil
     layer.reset_first_render
@@ -17,24 +17,18 @@ private def zoom_invalidate(root : CrymbleUI::Widget)
   root.mark_needs_layout
 end
 
-private def invalidate_backends_rec(widget : CrymbleUI::Widget)
-  widget.widget_backend = nil
-  widget.background_backend = nil
-  widget.children.each { |c| invalidate_backends_rec(c) }
-end
-
-# Horizontal extent (max_x - min_x) of the dark/drawn pixels in a widget's own backend.
+# Horizontal extent (max_x - min_x) of the combo's TEXT ink (Theme combo_text, its own glyph colour) in the
+# pixels it shows on its layer. shown_pixels raises when that layer has no buffer, so this cannot read 0 off a
+# missing texture; the `before > 0` instrument below proves the glyphs were found at all.
 private def drawn_text_extent(widget) : Int32
-  wb = widget.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-  return 0 unless wb
+  ink = CrymbleUI::Theme.current.combo_text
   min_x = Int32::MAX
   max_x = -1
-  (0...wb.width).each do |x|
-    (0...wb.height).each do |y|
-      if (p = wb.get_pixel(x, y)) && p.r < 50 && p.g < 50 && p.b < 50
-        min_x = x if x < min_x
-        max_x = x if x > max_x
-      end
+  shown_pixels(widget).each do |row|
+    row.each_with_index do |p, x|
+      next unless p == ink
+      min_x = x if x < min_x
+      max_x = x if x > max_x
     end
   end
   max_x < 0 ? 0 : (max_x - min_x)
@@ -51,8 +45,8 @@ class ZoomComboApp < CrymbleUI::App
 end
 
 describe "zoom scales the combo's rendered text in pixels" do
-  Spec.before_each { CrymbleUI::FontSizing.reset_zoom }
-  Spec.after_each { CrymbleUI::FontSizing.reset_zoom }
+  before_each { CrymbleUI::FontSizing.reset_zoom }
+  after_each { CrymbleUI::FontSizing.reset_zoom }
 
   it "zoom_in widens the combo's drawn text glyphs" do
     renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)

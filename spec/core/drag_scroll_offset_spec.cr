@@ -16,7 +16,7 @@ class ScrolledDragRow < CrymbleUI::Widget
     CrymbleUI::TextDragData.new(@label)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width, ROW_HEIGHT)
   end
 
@@ -48,7 +48,7 @@ class ScrolledDropRow < CrymbleUI::Widget
     @dropped = data
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width, ROW_HEIGHT)
   end
 
@@ -85,7 +85,7 @@ private def scrolled_panel(scroll : Float64, drag_at : Int32 = 6, drop_at : Int3
   app.root_widget = window
   renderer.render_frame(app)
 
-  scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, scroll))
+  scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, scroll)
   renderer.render_frame(app)
 
   {window, scroll_view, drag_row, drop_row}

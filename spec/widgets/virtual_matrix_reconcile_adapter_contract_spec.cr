@@ -22,10 +22,13 @@ require "../../src/rendering/layer_renderer"
 # invisible at reconcile time. That protection is the announce itself plus the consumer's
 # cache-validation scenario.
 #
-# Oracles are logic-level: content-layer clear_rev + TestRenderBackend#clear_count +
-# backend identity (clear_rev alone is one-sided — render_layer's full_render path clears
-# without bumping it). Sticky layers are NOT used as oracles here: perform_layout clears
-# them unconditionally on every layout, so they are green noise for these cases.
+# Oracles: content-layer clear_rev (the clear was requested) + backend identity + the buffer's PIXELS: a poison
+# colour planted on a lattice over the whole retained buffer must be gone after a clear (every pixel repainted, the
+# gutters too, which no cell paints) and still there after a rebuild that keeps the buffer. Pixels, not
+# TestRenderBackend#clear_count: a layer that repaints damage clears its whole buffer as one damage rect
+# (clear_region), not by a whole-surface clear - the claim is that nothing the old adapter painted survives, however
+# the buffer is wiped. Sticky layers are NOT used as oracles here: perform_layout clears them unconditionally on
+# every layout, so they are green noise for these cases.
 
 private class ContractAdapter
   include CrymbleUI::Widgets::VirtualMatrix::HeaderlessMatrixAdapter
@@ -87,6 +90,36 @@ private def content_backend(matrix : CrymbleUI::VirtualMatrix) : CrymbleUI::Test
   matrix.content_layer.not_nil!.backend.as(CrymbleUI::Testing::TestRenderBackend)
 end
 
+# A colour no cell paints, planted in the retained content buffer: what survives a pass was not repainted by it
+private CONTRACT_POISON = CrymbleUI::Color.new(251, 3, 247, 255)
+
+# Plants CONTRACT_POISON every 24 px over the whole content buffer (cells, gutters and margin alike); the points
+private def plant_poison(matrix : CrymbleUI::VirtualMatrix) : Array({Int32, Int32})
+  backend = content_backend(matrix)
+  points = [] of {Int32, Int32}
+  (0...backend.height).step(24) { |y| (0...backend.width).step(24) { |x| points << {x, y} } }
+  points.each { |(x, y)| backend.set_pixel(x, y, CONTRACT_POISON) }
+  points.size.should be > 100 # instrument: the lattice covers the buffer
+  points
+end
+
+# How many planted points still show the poison
+private def poisoned(matrix : CrymbleUI::VirtualMatrix, points : Array({Int32, Int32})) : Int32
+  backend = content_backend(matrix)
+  points.count { |(x, y)| backend.get_pixel(x, y) == CONTRACT_POISON }
+end
+
+# The planted points no active cell covers (gutters, margin): only a clear repaints them - a cell repaints its own rect
+private def uncovered(matrix : CrymbleUI::VirtualMatrix, points : Array({Int32, Int32})) : Array({Int32, Int32})
+  layer = matrix.content_layer.not_nil!
+  rects = matrix.active_cells.values.map do |cell|
+    b = cell.absolute_bounds
+    CrymbleUI::Rect.new(b.x - layer.bounds.x - layer.buffer_origin.x, b.y - layer.bounds.y - layer.buffer_origin.y,
+      b.width, b.height)
+  end
+  points.reject { |(x, y)| rects.any? { |r| x + 0.5 >= r.x && x + 0.5 < r.right && y + 0.5 >= r.y && y + 0.5 < r.bottom } }
+end
+
 # The content-buffer pixels of the gutter band below `cell`, `from` px under its top and grid_spacing tall,
 # sampled every 4px across. A sample outside the buffer is dropped, so the caller's size check sees it.
 private def band_pixels(matrix : CrymbleUI::VirtualMatrix, cell : CrymbleUI::Widget, from : Float64) : Array(CrymbleUI::Color)
@@ -108,10 +141,10 @@ end
 
 # This file provokes the contract violation on purpose and asserts the SELF-HEAL, not the message.
 # Silenced here only, so a genuine violation in another spec still shows up.
-Spec.before_each { CrymbleUI::Widget.enable_warnings = false }
-Spec.after_each { CrymbleUI::Widget.enable_warnings = true }
+describe "VirtualMatrix reconcile adapter contract" do
+  before_each { CrymbleUI::Widget.enable_warnings = false }
+  after_each { CrymbleUI::Widget.enable_warnings = true }
 
-describe "VirtualMatrix reconcile adapter contract", tags: "slow" do
   # (a) A swapped-in adapter has no announce history: the buffer's pixels were painted
   # under an adapter this instance knows nothing about — they must be cleared even when
   # the grid DIMENSIONS happen to match (the old heuristic's blind spot).
@@ -120,8 +153,8 @@ describe "VirtualMatrix reconcile adapter contract", tags: "slow" do
     renderer, matrix = contract_setup(app)
     layer = matrix.content_layer.not_nil!
     backend = content_backend(matrix)
-    backend.reset_counters
     rev_before = layer.clear_rev
+    points = plant_poison(matrix)
 
     app.rebuild
     renderer.settle_rendering(app)
@@ -131,7 +164,7 @@ describe "VirtualMatrix reconcile adapter contract", tags: "slow" do
     # Same content size → the carried layer keeps its backend; the oracle counts on it.
     content_backend(new_matrix).should be backend
     new_layer.clear_rev.should be > rev_before
-    backend.clear_count.should be > 0
+    poisoned(new_matrix, points).should eq 0 # every pixel of the retained buffer repainted (control: (d) keeps all)
   end
 
   # (b) An announced same-instance structural change is the contract kept — it must never
@@ -175,14 +208,19 @@ describe "VirtualMatrix reconcile adapter contract", tags: "slow" do
     expect_raises(Exception, /invalidate_all!/) do
       app.rebuild
     end
+    # The raise left the half-built new tree holding the layers its reconcile carried over, a tree no app holds - and
+    # the app's tree (the old one) still names them: the census flags them (rightly; a rebuild is not transactional).
+    # The violation is the point here, so the spec starts the app afresh: the old tree leaves, its layers with it.
+    app.build_tree
+    renderer.settle_rendering(app)
   end
   {% else %}
   it "(c) unannounced same-instance dims change self-heals in release" do
     app = ContractHeldAdapterApp.new
     renderer, matrix = contract_setup(app)
     backend = content_backend(matrix)
-    backend.reset_counters
     rev_before = matrix.content_layer.not_nil!.clear_rev
+    points = plant_poison(matrix)
 
     app.held_adapter.col_count_val = 10 # no invalidate_all! — the violation
     app.rebuild
@@ -193,10 +231,10 @@ describe "VirtualMatrix reconcile adapter contract", tags: "slow" do
     new_matrix = app.find("contract_grid").as(CrymbleUI::VirtualMatrix)
     new_matrix.cols.should eq 10
     # Oracle self-validation: the carried layer must keep its backend (both configs
-    # overflow the viewport → same content-area size), else clear_count counts nothing.
+    # overflow the viewport → same content-area size), else the poison would be read off a new buffer.
     content_backend(new_matrix).should be backend
     new_matrix.content_layer.not_nil!.clear_rev.should be > rev_before
-    backend.clear_count.should be > 0 # degraded through the flush → buffer repaired
+    poisoned(new_matrix, points).should eq 0 # degraded through the flush → the whole buffer repaired
   end
   {% end %}
 
@@ -206,8 +244,10 @@ describe "VirtualMatrix reconcile adapter contract", tags: "slow" do
     renderer, matrix = contract_setup(app)
     layer = matrix.content_layer.not_nil!
     backend = content_backend(matrix)
-    backend.reset_counters
     rev_before = layer.clear_rev
+    # Not under -Dcache_validation: a poison that survives IS a buffer that differs from its cells, which the
+    # validator reports by design
+    {% unless flag?(:cache_validation) %} points = plant_poison(matrix) {% end %}
 
     app.rebuild
     renderer.settle_rendering(app)
@@ -215,7 +255,14 @@ describe "VirtualMatrix reconcile adapter contract", tags: "slow" do
     new_matrix = app.find("contract_grid").as(CrymbleUI::VirtualMatrix)
     content_backend(new_matrix).should be backend
     new_matrix.content_layer.not_nil!.clear_rev.should eq rev_before
-    backend.clear_count.should eq 0
+    {% unless flag?(:cache_validation) %}
+      # The positive control of the poison oracle: a rebuild that keeps the buffer repaints none of what no cell covers
+      # (cells may repaint their own rects - measured on the texture path, since removed: 680 of 1025 points, all in
+      # cells)
+      gaps = uncovered(new_matrix, points)
+      gaps.size.should be > 50 # instrument: the lattice reaches the gutters and margin
+      poisoned(new_matrix, gaps).should eq gaps.size
+    {% end %}
   end
 
   # (e) Fresh-adapter-per-build consumers: the clear fires on every rebuild (rule 1) AND
@@ -234,14 +281,15 @@ describe "VirtualMatrix reconcile adapter contract", tags: "slow" do
     matrix = app.find("contract_grid").as(CrymbleUI::VirtualMatrix)
     pos_after_resize = matrix.cell_screen_position(0, 1).x
     backend = content_backend(matrix)
-    backend.reset_counters
+    points = plant_poison(matrix)
 
     app.rebuild
     renderer.settle_rendering(app)
 
     new_matrix = app.find("contract_grid").as(CrymbleUI::VirtualMatrix)
     new_matrix.cell_screen_position(0, 1).x.should eq pos_after_resize
-    backend.clear_count.should be > 0
+    content_backend(new_matrix).should be backend # oracle self-validation: the SAME retained buffer
+    poisoned(new_matrix, points).should eq 0      # the clear: every pixel of it repainted
   end
 
   # (f) The mid-drag carry: a rebuild landing between mouse_down and mouse_up must keep

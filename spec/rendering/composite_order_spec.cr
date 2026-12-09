@@ -1,36 +1,22 @@
 require "../spec_helper"
 require "../../src/crymble-ui"
 require "../../src/testing/test_renderer"
+require "../../src/testing/perf_counters"
+require "../../src/testing/composite_order_scene"
 
 # THE COMPOSITE ORDER: a layer composites directly above the layer it is painted into and below that layer's
 # later siblings, at any depth - so what covers a widget covers the layers inside it too. Read from the
 # composited window pixels; every covered sample is paired with an uncovered one of the same layer (the
 # positive control: the layer did render).
 
-private HEAD  = CrymbleUI::Color.new(0, 0, 90, 255)
-private INNER = CrymbleUI::Color.new(0, 200, 0, 255)
+private HEAD  = CrymbleUI::Testing::CompositeOrderScene::HEAD
+private INNER = CrymbleUI::Testing::CompositeOrderScene::INNER
 
-class CoSwatch < CrymbleUI::Widget
-  def initialize(@height : Float64, @color : CrymbleUI::Color, @width : Float64? = nil, id : String? = nil)
-    super(id: id)
-  end
+# The parity sweep's swatch: a solid block that honours a tight constraint (a grid cell it fills).
+private alias CoSwatch = CrymbleUI::Testing::ParityScene::Swatch
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
-    CrymbleUI::Size.new(@width || (constraints.max_width.finite? ? constraints.max_width : 100.0), @height)
-  end
-
-  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
-    @bounds = CrymbleUI::Rect.new(position, measure(constraints))
-  end
-
-  def to_primitives(bounds : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
-    [CrymbleUI::FillRect.new(CrymbleUI::Rect.new(0.0, 0.0, bounds.width, bounds.height), @color).as(CrymbleUI::DrawPrimitive)]
-  end
-end
-
-# A small scroll view over tall content: a layer owner with a content layer and a scrollbar.
 private def co_scroller(id : String) : CrymbleUI::ScrollView
-  CrymbleUI::ScrollView.new(max_height: 10.0, id: id).tap(&.set_content(CoSwatch.new(40.0, INNER)))
+  CrymbleUI::Testing::CompositeOrderScene.scroller(id)
 end
 
 # Row 0 a sticky header (the scroll order's descending tail); every other cell a box holding a scroll view.
@@ -57,8 +43,8 @@ class CoApp < CrymbleUI::App
   end
 end
 
-private def co_run(&make : -> CrymbleUI::Widget) : {CoApp, CrymbleUI::Testing::TestRenderer}
-  renderer = CrymbleUI::Testing::TestRenderer.new(700, 500)
+private def co_run(width = 700, height = 500, &make : -> CrymbleUI::Widget) : {CoApp, CrymbleUI::Testing::TestRenderer}
+  renderer = CrymbleUI::Testing::TestRenderer.new(width, height)
   app = CoApp.new(&make)
   CrymbleUI::Widget.app = app
   app.build_tree
@@ -91,7 +77,7 @@ private def co_grid(adapter) : {CoApp, CrymbleUI::Testing::TestRenderer, Crymble
 end
 
 private INNER2 = CrymbleUI::Color.new(200, 0, 200, 255)
-private NAVY   = CrymbleUI::Color.new(0, 0, 120, 255)
+private NAVY   = CrymbleUI::Testing::CompositeOrderScene::NAVY
 private GREY   = CrymbleUI::Color.new(200, 200, 200, 255)
 
 # Depth 2: a cell holds scroll view A, A holds scroll view B. `cell_is_a`: the cell widget IS A.
@@ -188,6 +174,18 @@ describe "the composite order" do
     co_pixel(renderer, CrymbleUI::Vec2.new(scrollbar_x, under)).should eq(HEAD)
     # A click where the header is drawn lands on the header cell.
     vm.point_to_cell(CrymbleUI::Vec2.new(scrollbar_x, under)).should eq({0, 0})
+  end
+
+  # The real-GPU parity sweep's scene (CONFIG D, composite_order), at the sweep's geometry and pace: what the sweep
+  # reads in the SFML window, read here in the headless one - every premise holds, and every probe; and its act is
+  # not vacuous: skipped, its step fails.
+  it "holds the parity sweep's composite order scene at the sweep's geometry" do
+    scene = CrymbleUI::Testing::CompositeOrderScene.scene
+    CrymbleUI::Testing::ParityScene.failures(scene, *CrymbleUI::Testing::ParityScene.twin(scene)).flatten.should be_empty
+  end
+
+  it "fails the parity sweep's composite order scene whose act was skipped" do
+    CrymbleUI::Testing::ParityScene.vacuous_acts(CrymbleUI::Testing::CompositeOrderScene.scene).should be_empty
   end
 
   it "keeps plain window content under a panel, even the first panel (z 0)" do
@@ -541,22 +539,44 @@ describe "the composite order" do
     CrymbleUI::Layer.composite_order(root)
     CrymbleUI::Layer.composite_walk_visits.should eq(widgets)
     CrymbleUI::Layer.composite_emits.should eq(owned)
-    before = CrymbleUI::LayerRenderer.frame_layer_recollect_count
+    before = CrymbleUI::LayerRenderer::FrameCounters.frame_layer_recollect_count
     20.times { |i| vm.scroll_offset = CrymbleUI::Vec2.new(0.0, (i + 1) * 7.0); renderer.render_frame(app) }
-    CrymbleUI::LayerRenderer.frame_layer_recollect_count.should eq(before)
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layer_recollect_count.should eq(before)
   end
 
   # A hit test through containers that rank nothing and hold no boundary walks their children as they are - no
   # sort, no allocation, on every mouse move.
+  #
+  # The bytes are this thread's own (PerfCounters' gc_bytes: what it asked the GC for), not GC.stats' process-wide
+  # total, where the runtime's monitor thread allocates a few KB a second: so 2000 hit tests are held to zero.
   it "hit-tests plain containers without allocating" do
-    column = CrymbleUI::VStack.new(spacing: 0.0)
-    300.times { column.add_child(CoSwatch.new(2.0, GREY)) }
-    column.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(100.0, 600.0)), CrymbleUI::Vec2.zero)
-    point = CrymbleUI::Vec2.new(10.0, 3.0)
-    column.hit_test(point) # warm
-    before = GC.stats.total_bytes
-    100.times { column.hit_test(point) }
-    (GC.stats.total_bytes - before).should eq(0)
+    CrymbleUI.on_gui_thread do
+      column = CrymbleUI::VStack.new(spacing: 0.0)
+      300.times { column.add_child(CoSwatch.new(2.0, GREY)) }
+      column.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(100.0, 600.0)), CrymbleUI::Vec2.zero)
+      point = CrymbleUI::Vec2.new(10.0, 3.0)
+      column.hit_test(point) # warm
+      CrymbleUI::Widget::Counters.hit_order_sorts = 0
+      100.times { column.hit_test(point) }
+      CrymbleUI::Widget::Counters.hit_order_sorts.should eq(0)
+
+      counters = CrymbleUI::Testing::PerfCounters.open
+      bytes = counters.measure { 2000.times { column.hit_test(point) } }.gc_bytes
+      allocating = counters.measure { 2000.times { column.hit_test(point); Pointer(UInt8).malloc(16) } }.gc_bytes
+      counters.close
+      bytes.should eq(0)
+      allocating.should eq(32_000) # instrument: 16 bytes a call shows, exactly
+
+      # The control: a container holding a boundary (a LayerBox, added unlaid, so no layer is made) does sort.
+      swatch = CoSwatch.new(20.0, GREY)
+      mixed = CrymbleUI::VStack.new(spacing: 0.0)
+      mixed.add_child(swatch)
+      mixed.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(100.0, 600.0)), CrymbleUI::Vec2.zero)
+      mixed.add_child(CrymbleUI::LayerBox.new(0.0, 0.0, 10.0, 10.0))
+      CrymbleUI::Widget::Counters.hit_order_sorts = 0
+      mixed.hit_test(point).should be(swatch)
+      CrymbleUI::Widget::Counters.hit_order_sorts.should eq(1)
+    end
   end
 
   # Every hit test that walks children walks them in the one order: none iterates its children by itself.

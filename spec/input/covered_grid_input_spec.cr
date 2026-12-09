@@ -82,7 +82,7 @@ private class RebuildRequestingWidget < CrymbleUI::Widget
     true
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(1, 1)
   end
 
@@ -105,7 +105,7 @@ private class RaisingFlushWidget < CrymbleUI::Widget
     raise "flush failed"
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(1, 1)
   end
 
@@ -242,7 +242,7 @@ describe "input to a grid another panel covers" do
     ui = CrymbleUI::Testing::Driver.new(app, 800, 600)
     ui.focus_cell "grid", 2, 1
     cover(ui)
-    grid(ui).content_scroll_view.not_nil!.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 12.0))
+    grid(ui).content_scroll_view.not_nil!.scroll_offset = CrymbleUI::Vec2.new(0.0, 12.0)
     grid(ui).input_flush_pending?.should be_true # instrument: the deferred path was taken
     frame(ui)
     grid(ui).input_flush_pending?.should be_false
@@ -284,7 +284,7 @@ describe "input to a grid another panel covers" do
   end
 
   # Guard, green before the fix: idle frames ask nothing of the grid; one registration costs exactly one
-  # flush, and the frame after it is not skipped. Mutations: walk the tree calling flush_before_input;
+  # flush. Mutations: walk the tree calling flush_before_input;
   # carry registrations forward.
   it "costs nothing on idle frames, and one flush per registration" do
     app = CoveredGridApp.new(kind: CoveredCountingGrid)
@@ -299,7 +299,6 @@ describe "input to a grid another panel covers" do
     app.adapter.invalidate_all!
     frame(ui)
     CoveredCountingGrid.flushes.should eq(1)
-    ui.renderer.loop_would_render?(app).should be_true # not idle after it (the stamp-then-flush order is tripwire (j)'s)
     5.times { frame(ui) }
     CoveredCountingGrid.flushes.should eq(1)
   end

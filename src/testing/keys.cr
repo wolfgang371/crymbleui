@@ -8,10 +8,10 @@ module CrymbleUI
       alias Event = LibCSFML::Event
 
       def self.key(type : LibCSFML::EventType, code : SF::Keyboard::Key,
-                   control = false, alt = false, shift = false) : Event
+                   control = false, alt = false, shift = false, system = false) : Event
         event = Event.new
         event.key = LibCSFML::KeyEvent.new(type: type, code: code, scancode: 0,
-          alt: alt, control: control, shift: shift, system: false)
+          alt: alt, control: control, shift: shift, system: system)
         event
       end
 
@@ -26,8 +26,8 @@ module CrymbleUI
         text.chars.flat_map { |c| [pressed(SF::Keyboard::Key::Unknown), text(c)] }
       end
 
-      def self.pressed(code : SF::Keyboard::Key, control = false, alt = false, shift = false) : Event
-        key(LibCSFML::EventType::KeyPressed, code, control, alt, shift)
+      def self.pressed(code : SF::Keyboard::Key, control = false, alt = false, shift = false, system = false) : Event
+        key(LibCSFML::EventType::KeyPressed, code, control, alt, shift, system)
       end
 
       def self.released(code : SF::Keyboard::Key, control = false, alt = false, shift = false) : Event
@@ -52,6 +52,13 @@ module CrymbleUI
         event = Event.new
         event.mouse_move = LibCSFML::MouseMoveEvent.new(type: LibCSFML::EventType::MouseMoved,
           position: LibCSFML::Vector2i.new(x: x, y: y))
+        event
+      end
+
+      # The window losing the focus (another window took it): what was held is released where the app never hears it.
+      def self.focus_lost : Event
+        event = Event.new
+        event.type = LibCSFML::EventType::FocusLost
         event
       end
 

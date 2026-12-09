@@ -15,37 +15,35 @@ module CrymbleUI
     # crsfml_backend.cr — CrSFML is a hard build dependency (there is no compile flag
     # gating SFML in this codebase; `require "../csfml3/wrapper"` is unconditional), so
     # the CrSFMLBackend / SF references below compile fine in a headless build. The
-    # GPU-sampling functions (copy_to_image / get_pixel / save_to_file) merely need a
-    # live DISPLAY at RUNTIME — the same runtime convention CrSFMLBackend#apply_clip
-    # uses (headless has no GPU context). They no-op gracefully off a non-SFML backend.
+    # GPU-sampling functions merely need a live DISPLAY at RUNTIME on SFML. A region capture
+    # reads any backend through its counted readback; the PNG save (save_layer_image) needs
+    # an SFML texture and no-ops off a non-SFML backend - a diagnostic export, not counted
+    # (GpuWork's EXCLUDED).
     #
     # The backend-generic signatures (is_black_pixel?, count_black_pixels,
-    # pixels_different?, rgba_string) touch no SFML and are unit-tested directly in
-    # spec/testing/layer_capture_spec.cr. The SFML capture paths are exercised on real
-    # hardware by the SFML parity sweep (a headless spec cannot sample a real FBO).
+    # pixels_different?, rgba_string) and a headless region capture are unit-tested in
+    # spec/testing/layer_capture_spec.cr. The SFML paths are exercised on real hardware by
+    # the SFML parity sweep.
     #
     # RGBA packing convention (shared with every retired autotest): R in the high byte,
     #   rgba = (r << 24) | (g << 16) | (b << 8) | a.
     module LayerCapture
-      # Capture a rectangular region of a layer's backend as {x, y, RGBA} tuples.
+      # Capture a rectangular region of a layer's backend as {x, y, RGBA} tuples: the corners inclusive, sampled every
+      # `step` pixels from (x1, y1), the samples inside the buffer only. One read through the backend's readback
+      # (capture_region_pixels: any backend, counted by the GPU ledger as every readback is). On SFML that read makes
+      # one get_pixel call per pixel of the region, not per sample: slower at a large step, the same pixels.
       def self.capture_layer_region(layer : CrymbleUI::Layer?, x1 : Int32, y1 : Int32, x2 : Int32, y2 : Int32, step : Int32 = 2) : Array(Tuple(Int32, Int32, UInt32))
         result = [] of Tuple(Int32, Int32, UInt32)
-        return result unless layer
-        backend = layer.backend
-        return result unless backend.is_a?(CrymbleUI::CrSFMLBackend)
-        image = backend.texture.copy_to_image
-        y = y1
-        while y <= y2
-          x = x1
-          while x <= x2
-            if x >= 0 && y >= 0 && x < image.size.x.to_i && y < image.size.y.to_i
-              px = image.get_pixel(x, y)
-              rgba = (px.r.to_u32 << 24) | (px.g.to_u32 << 16) | (px.b.to_u32 << 8) | px.a.to_u32
-              result << {x, y, rgba}
-            end
-            x += step
+        return result unless backend = layer.try(&.backend)
+        rx0, ry0 = Math.max(x1, 0), Math.max(y1, 0)
+        rx1, ry1 = Math.min(x2, backend.width - 1), Math.min(y2, backend.height - 1)
+        return result if rx1 < rx0 || ry1 < ry0
+        w = rx1 - rx0 + 1
+        pixels = backend.capture_region_pixels(rx0, ry0, w, ry1 - ry0 + 1)
+        (y1..y2).step(step) do |y|
+          (x1..x2).step(step) do |x|
+            result << {x, y, pixels[(y - ry0) * w + (x - rx0)]} if rx0 <= x <= rx1 && ry0 <= y <= ry1
           end
-          y += step
         end
         result
       end

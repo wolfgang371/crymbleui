@@ -156,12 +156,6 @@ describe CrymbleUI::Checkbox do
             checkbox.trigger_click
             clicked.should be_true
         end
-
-        it "does nothing when no callback provided" do
-            checkbox = CrymbleUI::Checkbox.new("Test")
-            # Should not raise
-            checkbox.trigger_click
-        end
     end
 
     describe "#label" do

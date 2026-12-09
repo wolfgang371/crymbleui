@@ -7,8 +7,8 @@ require "../../src/widgets/popup"
 # BUG: When a Popup overlaps a WindowPanel's resize edge, the panel's resize
 # cursor "shows through" the popup even though the popup is visually on top.
 #
-# Root cause: App#get_cursor_for_point only checks panels, not popups.
-# Popups don't block cursor changes from widgets below them.
+# Root cause (fixed): App#get_cursor_for_point checked only panels, not popups. It is now one hit_test (the topmost
+# widget under the point, a popup's own contents included), so a popup blocks what lies below it by being hit first.
 
 describe "Popup Event Blocking" do
   it "popup blocks resize cursor from panel below" do
@@ -43,6 +43,7 @@ describe "Popup Event Blocking" do
     # Mouse move to x=300 (panel's right edge, but INSIDE the popup)
     # Without fix: cursor becomes SizeHorizontal (from panel below)
     # With fix: cursor should be Arrow (popup blocks the panel's resize cursor)
+    # NOTE: x=300 is OUTSIDE the panel (it covers 100..299.99), so this passes with or without a popup
     renderer.mouse_move(300.0, 150.0)
 
     # Popup should block the resize cursor from the panel below
@@ -110,6 +111,7 @@ describe "Popup Event Blocking" do
 
     renderer.render_frame(app)
 
+    # NOTE: x=300 is OUTSIDE the panel (it covers 100..299.99), so this passes with or without a popup
     renderer.mouse_move(300.0, 150.0)
     renderer.current_cursor.should eq(CrymbleUI::CursorType::Arrow)
   end

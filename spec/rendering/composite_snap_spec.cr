@@ -12,8 +12,9 @@ require "../../src/testing/test_renderer"
 #                 to negative x by design: min_x = window.x - width + margin)
 
 # Captures the INTERIOR of the panel (edges excluded): the interior rides the panel
-# LAYER's composite — the thing this spec pins — while the panel's edge fills are
-# root-layer vector fills that rasterize sub-pixel BY POLICY (outside snap's scope).
+# LAYER's composite — the thing this spec pins. The panel's edges are its chrome border,
+# drawn on the window around the same composite frame (whole pixels, border included:
+# spec/rendering/window_direct_edges_spec.cr).
 private def panel_interior_at(x : Float64, snapped_x : Int32) : Array(UInt32)
   renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
   app = TestApp.new

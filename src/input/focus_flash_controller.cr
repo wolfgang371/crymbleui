@@ -54,10 +54,6 @@ module CrymbleUI
       widget.focus_highlighted = @highlighted
     end
 
-    def timer_running? : Bool
-      !@timer_id.nil?
-    end
-
     # Transfer flash to new widget without restarting timer
     # Used during reconciliation when widget instances are replaced
     def transfer_widget(old_widget : Widget, new_widget : Widget)

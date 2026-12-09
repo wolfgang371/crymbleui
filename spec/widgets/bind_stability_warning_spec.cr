@@ -57,50 +57,50 @@ private class UnboundApp < CrymbleUI::App
   end
 end
 
-# The guard is asserted through Widget.bind_stability_warnings — a counter deliberately independent
+# The guard is asserted through Widget::Counters.bind_stability_warnings — a counter deliberately independent
 # of the printing — so the STDERR text adds nothing here but noise in every full-suite run. Silenced
 # for this file only, so an UNEXPECTED warning somewhere else still announces itself.
-Spec.before_each { CrymbleUI::Widget.enable_warnings = false }
-Spec.after_each { CrymbleUI::Widget.enable_warnings = true }
-
 describe "bind: stability guard (fresh-Source-per-build)" do
+  before_each { CrymbleUI::Widget.enable_warnings = false }
+  after_each { CrymbleUI::Widget.enable_warnings = true }
+
   it "WARNS after a bound Source changes identity on 2 consecutive rebuilds" do
-    CrymbleUI::Widget.reset_bind_stability_warnings
+    CrymbleUI::Widget::Counters.bind_stability_warnings = 0
     app = FreshSourceApp.new
     app.build_tree
-    CrymbleUI::Widget.bind_stability_warnings.should eq(0) # initial build: no reconcile yet
+    CrymbleUI::Widget::Counters.bind_stability_warnings.should eq(0) # initial build: no reconcile yet
     app.rebuild                                            # reconcile 1: fresh != old -> streak 1
-    CrymbleUI::Widget.bind_stability_warnings.should eq(0)
+    CrymbleUI::Widget::Counters.bind_stability_warnings.should eq(0)
     app.rebuild                                            # reconcile 2: streak 2 -> WARN once
-    CrymbleUI::Widget.bind_stability_warnings.should eq(1)
+    CrymbleUI::Widget::Counters.bind_stability_warnings.should eq(1)
     app.rebuild                                            # reconcile 3: streak 3 -> no repeat
-    CrymbleUI::Widget.bind_stability_warnings.should eq(1)
+    CrymbleUI::Widget::Counters.bind_stability_warnings.should eq(1)
   end
 
   it "does NOT warn for a STABLE app-owned Source across many rebuilds" do
-    CrymbleUI::Widget.reset_bind_stability_warnings
+    CrymbleUI::Widget::Counters.bind_stability_warnings = 0
     app = StableSourceApp.new(CrymbleUI::Source(String).new("x"))
     app.build_tree
     5.times { app.rebuild }
-    CrymbleUI::Widget.bind_stability_warnings.should eq(0)
+    CrymbleUI::Widget::Counters.bind_stability_warnings.should eq(0)
   end
 
   it "does NOT warn for a legitimate ONE-TIME rebind (identity changes once, then settles)" do
-    CrymbleUI::Widget.reset_bind_stability_warnings
+    CrymbleUI::Widget::Counters.bind_stability_warnings = 0
     app = OneTimeSwapApp.new(CrymbleUI::Source(String).new("a"), CrymbleUI::Source(String).new("b"))
     app.build_tree
     app.rebuild            # A -> A: stable, streak 0
     app.use_b = true
     app.rebuild            # A -> B: one-time swap, streak 1 (below the warn threshold)
     3.times { app.rebuild } # B -> B: stable, streak resets to 0
-    CrymbleUI::Widget.bind_stability_warnings.should eq(0)
+    CrymbleUI::Widget::Counters.bind_stability_warnings.should eq(0)
   end
 
   it "does NOT warn for an UNBOUND input that owns a fresh Source each build" do
-    CrymbleUI::Widget.reset_bind_stability_warnings
+    CrymbleUI::Widget::Counters.bind_stability_warnings = 0
     app = UnboundApp.new
     app.build_tree
     5.times { app.rebuild }
-    CrymbleUI::Widget.bind_stability_warnings.should eq(0)
+    CrymbleUI::Widget::Counters.bind_stability_warnings.should eq(0)
   end
 end

@@ -8,26 +8,29 @@ module CrymbleUI
   class HighlightWidget < Widget
     include PrimitiveBuilder
 
-    @width : Float64
-    @height : Float64
+    # Its size, what its measure reads
+    reactive_property width : Float64
+    reactive_property height : Float64
     getter color : Color
 
-    def initialize(@width, @height, @color)
+    def initialize(width : Float64, height : Float64, @color : Color)
+      @width = Source(Float64).new(width)
+      @height = Source(Float64).new(height)
       super(id: "highlight")
     end
 
     # Update dimensions and color for reuse (avoids recreating the widget)
-    def update(@width : Float64, @height : Float64, @color : Color)
+    def update(width : Float64, height : Float64, @color : Color)
+      self.width = width
+      self.height = height
       invalidate_primitive_cache
     end
 
-    def measure(constraints : BoxConstraints) : Size
-      Size.new(@width, @height)
+    def perform_measure(constraints : BoxConstraints) : Size
+      Size.new(width, height)
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      @bounds = Rect.new(position, Size.new(@width, @height))
-    end
+    include LeafLayout
 
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
       primitives do

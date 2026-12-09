@@ -15,7 +15,7 @@ require "../../src/testing/test_render_backend"
 #   None:        result = src (overwrite)
 
 private def solid_backend(w : Int32, h : Int32, color : CrymbleUI::Color) : CrymbleUI::Testing::TestRenderBackend
-  b = CrymbleUI::Testing::TestRenderBackend.new(w, h)
+  b = CrymbleUI::Testing::TestRenderBackend.fixture(w, h)
   b.clear(color)
   b
 end

@@ -50,7 +50,7 @@ describe "VirtualMatrix — Enter after typing in QuickEntry" do
     # Left edit mode: the cursor cell shows its flash, not an edit caret.
     matrix.cursor_cell_draws_edit_caret?.should be_false
     # And specifically did NOT enter FullEdit.
-    proxy = matrix.@proxy_focused_widget
+    proxy = matrix.proxy_focused_widget
     if proxy.is_a?(CrymbleUI::TextInput)
       proxy.edit_mode.should eq(CrymbleUI::TextInputMode::QuickEntry)
     end

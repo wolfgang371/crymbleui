@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../../src/widgets/virtual_matrix"
+require "../../../src/testing/test_renderer"
 
 describe CrymbleUI::VirtualMatrix do
   describe "Variable Cell Sizes" do
@@ -36,21 +37,19 @@ describe CrymbleUI::VirtualMatrix do
       app = TestApp.new
       app.root_widget = matrix
       app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      renderer.settle_rendering(app)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Cell (1, 0) should start after the taller row 0
-      # Use matrix.active_cells which contains the actual cell widgets
-      if cell_00 = matrix.active_cells[{0, 0}]?
-        if cell_10 = matrix.active_cells[{1, 0}]?
-          # Row 1 should start after row 0's larger height
-          cell_10.bounds.y.should be > cell_00.bounds.y
-          # The gap should be larger than default row height
-          gap = cell_10.bounds.y - cell_00.bounds.y
-          gap.should be > matrix.get_row_height(1) * 20.0  # frame_height ~20
-        end
-      end
+      # Layout arithmetic at frame height 20: the column ruler is 20px; row 0's pitch is
+      # 3 + 2.0*20 = 43px (its cell box 40px), an ordinary row's 3 + 1.0*20 = 23px.
+      cell_00 = matrix.active_cells[{0, 0}].viewport_bounds
+      cell_10 = matrix.active_cells[{1, 0}].viewport_bounds
+      cell_20 = matrix.active_cells[{2, 0}].viewport_bounds
+      cell_00.y.should be_close(20.0, 0.5)
+      cell_00.height.should be_close(40.0, 0.5)
+      # Row 1 starts after row 0's DOUBLE pitch, not a default one (20 + 23 = 43)
+      cell_10.y.should be_close(20.0 + 43.0, 0.5)
+      cell_20.y.should be_close(20.0 + 43.0 + 23.0, 0.5)
     end
 
     it "positions cells correctly with variable column widths" do
@@ -62,21 +61,19 @@ describe CrymbleUI::VirtualMatrix do
       app = TestApp.new
       app.root_widget = matrix
       app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(600, 300)
+      renderer.settle_rendering(app)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(600.0, 300.0))
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Cell (0, 1) should start after the wider column 0
-      # Use matrix.active_cells which contains the actual cell widgets
-      if cell_00 = matrix.active_cells[{0, 0}]?
-        if cell_01 = matrix.active_cells[{0, 1}]?
-          # Column 1 should start after column 0's larger width
-          cell_01.bounds.x.should be > cell_00.bounds.x
-          # The gap should be larger than default column width
-          gap = cell_01.bounds.x - cell_00.bounds.x
-          gap.should be > matrix.get_col_width(1) * 20.0  # frame_height ~20
-        end
-      end
+      # Layout arithmetic at frame height 20: the row ruler is 40px; column 0's pitch is
+      # 3 + 10.0*20 = 203px (its cell box 200px), an ordinary column's 3 + 5.0*20 = 103px.
+      cell_00 = matrix.active_cells[{0, 0}].viewport_bounds
+      cell_01 = matrix.active_cells[{0, 1}].viewport_bounds
+      cell_02 = matrix.active_cells[{0, 2}].viewport_bounds
+      cell_00.x.should be_close(40.0, 0.5)
+      cell_00.width.should be_close(200.0, 0.5)
+      # Column 1 starts after column 0's DOUBLE pitch, not a default one (40 + 103 = 143)
+      cell_01.x.should be_close(40.0 + 203.0, 0.5)
+      cell_02.x.should be_close(40.0 + 203.0 + 103.0, 0.5)
     end
 
     it "visibility calculation handles variable sizes" do
@@ -130,16 +127,27 @@ describe CrymbleUI::VirtualMatrix do
       app = TestApp.new
       app.root_widget = matrix
       app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      renderer.settle_rendering(app)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
+      # Wheel 200px down, as a user does.
+      wheel_by_px(app, renderer, CrymbleUI::Vec2.new(200.0, 150.0), dy: 200.0)
+      matrix.scroll_offset.y.should be_close(200.0, 0.5)
 
-      # Scroll should work correctly
-      matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, 200.0)
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
+      # Layout arithmetic at frame height 20: the column ruler is 20px; each of the first 10 rows has
+      # pitch 3 + 5.0*20 = 103px. Content y 200 lies in row 1 (103..206), so row 2 starts on screen at
+      # 20 + 206 - 200 = 26 and the 280px data area shows rows 1..4 (row 4 ends at 515 > 480).
+      # Default-height rows (23px) would instead put row 8 at the top and some 13 rows on screen.
+      cell_20 = matrix.active_cells[{2, 0}]?
+      cell_20.should_not be_nil, "row 2 must be on screen after a 200px scroll through 103px rows"
+      cell_20.not_nil!.viewport_bounds.y.should be_close(26.0, 0.5)
+      cell_20.not_nil!.viewport_bounds.height.should be_close(100.0, 0.5)
 
-      # After scrolling, should still have visible cells
-      matrix.visible_cell_indices[:rows].should_not be_empty
+      on_screen = matrix.active_cells.select do |_key, w|
+        vb = w.viewport_bounds
+        vb.y + vb.height > 20.0 && vb.y < 300.0
+      end.keys.map(&.[0]).uniq.sort
+      on_screen.should eq([1, 2, 3, 4])
     end
   end
 end

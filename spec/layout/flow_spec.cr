@@ -94,7 +94,7 @@ describe CrymbleUI::FlowLayout do
             a.bounds.x.should eq(0.0)     # padding(0) + 0
             a.bounds.y.should eq(0.0)
             b.bounds.x.should eq(45.0)    # 0 + 40 + 5 hspacing
-            b.bounds.y.should eq(0.0)     # same row
+            b.bounds.y.should eq(2.5)     # same row, centred in its tallest child: (20 - 15) / 2
         end
 
         it "wraps to a new row when the next child doesn't fit" do

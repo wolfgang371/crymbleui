@@ -60,3 +60,33 @@ describe "RenderTrigger (the pull trigger as a spec-testable seam)" do
     end
   end
 end
+
+# GUARD (the 0%-idle argument for version tokens): a token per recompute must not keep the trigger awake. Panels with a
+# focused text field, settled: no frame is requested again, the field's version stays put across reads, and a clean
+# read folds nothing.
+describe "the pull trigger with version tokens" do
+  it "stays quiet after settle: no frame, a stable version, no re-fold on a clean read" do
+    window = CrymbleUI::Window.new("Idle", 700, 400)
+    fields = [] of CrymbleUI::TextInput
+    2.times do |p|
+      panel = CrymbleUI::WindowPanel.new("P#{p}", 10.0 + p * 340, 10.0, 320.0, 200.0, id: "p#{p}")
+      f = CrymbleUI::TextInput.new(value: "field #{p}", id: "f#{p}")
+      fields << f
+      panel.add_child(CrymbleUI::VStack.new.tap(&.add_child(f)))
+      window.add_child(panel)
+    end
+    app = TestApp.new
+    app.root_widget = window
+    renderer = CrymbleUI::Testing::TestRenderer.new(700, 400)
+    renderer.settle_rendering(app)
+    click_on(app, fields[1])
+    renderer.settle_rendering(app)
+    fields[1].focused?.should be_true # instrument: the field holds the keyboard
+    3.times { renderer.render_frame_if_needed(app).should be_false }
+    v = fields[1].primitives_version
+    fields[1].primitives_version.should eq v
+    folds = CrymbleUI::CacheNode.fold_iterations
+    fields[1].primitives_version
+    (CrymbleUI::CacheNode.fold_iterations - folds).should eq 0
+  end
+end

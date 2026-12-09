@@ -49,7 +49,7 @@ private class ColorBox < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     w = constraints.max_width.finite? ? constraints.max_width : 100.0
     h = constraints.max_height.finite? ? constraints.max_height : 20.0
     CrymbleUI::Size.new(w, h)

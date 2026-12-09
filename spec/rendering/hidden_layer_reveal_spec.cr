@@ -21,7 +21,7 @@ class RvCell < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(60.0, 20.0)
   end
 
@@ -122,7 +122,7 @@ describe "a covered panel, revealed" do
     rv_lr.reset_frame_counters
     visible.request_rebuild
     renderer.render_frame(visible)
-    rv_lr.frame_widget_count.should eq 1
+    assert_repainted_only(visible.find("cell").not_nil!)
 
     app, renderer = rv_covered
     app.cell_color = RV_GREEN
@@ -137,7 +137,7 @@ describe "a covered panel, revealed" do
     rv_lr.reset_frame_counters
     app.request_rebuild
     renderer.render_frame(app)
-    rv_lr.frame_widget_count.should eq 0 # the reveal recorded what it painted
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 0 # the reveal recorded what it painted
     renderer.exceptions_caught.should eq 0
   end
 
@@ -155,7 +155,7 @@ describe "a covered panel, revealed" do
     cell.mark_needs_render
     rv_lr.reset_frame_counters
     renderer.render_frame(app)
-    rv_lr.frame_widget_count.should eq 1
+    assert_repainted_only(cell)
     rv_center(renderer, cell).should eq(cell.color)
   end
 end

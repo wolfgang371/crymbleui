@@ -164,4 +164,49 @@ describe "Panel Drag: Correctness and Performance" do
     renderer.compositor_call_count.should eq 10  # the compositor runs every rendered frame
 
   end
+
+  # A WindowPanel's chrome border frames the layer's composite frame (LayerRenderer#chrome_border_of), which the
+  # composite of that layer computes in the same pass: the border reads no position of its own. Measured before the
+  # border framed the composite (98a0f4c0, the border then the panel's own rect): 5 absolute_bounds steps a frame,
+  # static and dragged
+  it "draws the chrome border on the layer's composite frame, reading no bounds beyond the composite's" do
+    renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
+    app = TestApp.new
+    window = CrymbleUI::Window.new("Test", 800, 600)
+    panel = CrymbleUI::WindowPanel.new("Panel", 50.0, 50.0, 300.0, 200.0)
+    10.times { |i| panel.add_child(CrymbleUI::Button.new("Btn#{i}") { }) }
+    window.add_child(panel)
+    app.root_widget = window
+    renderer.render_frame(app)
+    renderer.settle_rendering(app)
+
+    # the border's left column, on the window, where the compositor puts the layer (snap the position)
+    border_on_frame = -> do
+      b = panel.layer.not_nil!.bounds
+      x0 = CrymbleUI::PixelSnap.snap(b.x).to_i
+      y_mid = (CrymbleUI::PixelSnap.snap(b.y) + b.height / 2).to_i
+      renderer.backend.get_pixel(x0, y_mid) == panel.chrome_border_color
+    end
+
+    static = (1..5).map do
+      CrymbleUI::Widget::Counters.absolute_bounds_count = 0
+      renderer.render_frame(app)
+      CrymbleUI::Widget::Counters.absolute_bounds_count
+    end
+    border_on_frame.call.should be_true
+
+    renderer.mouse_down(150.0, 65.0) # on the title bar
+    renderer.render_frame(app)
+    dragged = (1..10).map do |i|
+      renderer.mouse_move(150.0 + i * 7.5, 65.0 + i * 0.25) # fractional positions
+      CrymbleUI::Widget::Counters.absolute_bounds_count = 0
+      renderer.render_frame(app)
+      CrymbleUI::Widget::Counters.absolute_bounds_count.tap { border_on_frame.call.should be_true }
+    end
+    renderer.mouse_up(225.0, 67.5)
+    panel.x.should eq 125.0 # the drag moved it
+
+    static.each(&.should(be <= 5))
+    dragged.each(&.should(be <= 5))
+  end
 end

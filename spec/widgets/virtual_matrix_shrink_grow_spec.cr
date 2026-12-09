@@ -18,24 +18,16 @@ require "../../src/rendering/layer_renderer"
 #   2. When bounds grew BUT the pre-allocated backend still fit, no re-render
 #      was triggered for cursor_overlay, leaving the newly-exposed area with
 #      stale/uninitialized pixels.
-#   3. sticky_cells_can_use_blit_plan? silently skipped cells that lacked a
-#      cached widget_backend (rows that became visible only after bounds grow).
-#      The fast path then blitted only the N-1 cached cells, leaving the newly-
-#      visible cell's area on the layer untouched — blank.
+#   3. the sticky band's old fast path (a blit plan of cached per-cell surfaces) silently
+#      skipped cells that had never been painted (rows that became visible only after
+#      bounds grow). It then blitted only the N-1 cached cells, leaving the newly-visible
+#      cell's area on the layer untouched — blank.
+# Bug 3 is asserted on what the band SHOWS in the frame after the shrink+grow (the band
+# repaints damage from its record now).
 
 # Adapter whose row count can be changed dynamically, with 1 sticky row (col
 # headers at tail) + 1 sticky col (row headers at tail). Mirrors embrace's
 # Pivot::Hierarchic sticky layout.
-# Expose private methods for spec access
-class CrymbleUI::VirtualMatrix
-  def sticky_cells_can_use_blit_plan_for_spec
-    sticky_cells_can_use_blit_plan?
-  end
-
-  def compute_sticky_blit_plans_for_spec
-    compute_sticky_blit_plans
-  end
-end
 
 class ShrinkingStickyAdapter
   include CrymbleUI::Widgets::VirtualMatrix::MatrixAdapter
@@ -79,7 +71,7 @@ describe "VirtualMatrix shrink+grow invariants" do
         # Phase 1: small viewport — only first few rows visible in the sticky col
         matrix.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(600.0, 180.0)), CrymbleUI::Vec2.zero)
         renderer.settle_rendering(app)
-        # At this viewport, later rows have no widget_backend yet (never rendered)
+        # At this viewport, later rows have never been painted
 
         # Phase 2: shrink + grow — exact trigger
         adapter.data_rows = 10
@@ -122,12 +114,12 @@ describe "VirtualMatrix shrink+grow invariants" do
             "sticky-col cells with no text pixels after shrink+grow: #{blank_rows.inspect}"
     end
 
-    it "Bug 3: cells that lack widget_backend get routed to render_list (not silently skipped)" do
-        # Structural regression for the decision-point bug. Before the fix, the
-        # blit-plan builder silently skipped sticky cells that had no cached
-        # widget_backend (newly visible after bounds grow), leaving their layer
-        # area blank. After the fix, those cells must end up in the
-        # blit_plan_render_widgets list so they render normally after blits.
+    it "Bug 3: the sticky-col cells a bounds grow reveals show their fill in the next frame (not silently skipped)" do
+        # The decision point, on ONE frame (no settle to heal it): before the fix the band's fast path silently
+        # skipped the sticky cells a bounds grow made visible - margin cells never painted, no cached texture, while
+        # the others had one - and left their area blank. Every sticky-col cell the grow brings on screen must show
+        # its own fill in the frame that follows, whichever way the band is painted. The grow alone: with the
+        # shrink's invalidate_all! in the same frame every cell is made anew, and no fast path is taken at all.
         renderer = CrymbleUI::Testing::TestRenderer.new(600, 600)
         app = TestApp.new
         adapter = ShrinkingStickyAdapter.new(20, 3)
@@ -137,29 +129,22 @@ describe "VirtualMatrix shrink+grow invariants" do
 
         matrix.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(500.0, 150.0)), CrymbleUI::Vec2.zero)
         renderer.settle_rendering(app)
+        shown_before = matrix.active_cells.select { |k, w| k[1] == 0 && w.bounds.y < 150.0 }.values.to_set
 
-        adapter.data_rows = 10
-        adapter.invalidate_all!
         matrix.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(500.0, 500.0)), CrymbleUI::Vec2.zero)
+        renderer.render_frame(app) # ONE frame
 
-        # Sanity: some sticky-col cells should be freshly created (no backend yet)
-        cells_without_backend = matrix.@active_cells.select { |k, w| k[1] == 0 && w.widget_backend.nil? }
-        cells_without_backend.size.should be > 0,
-          "test setup didn't create any cells without backend — adjust viewport sizes"
-
-        # Trigger the blit-plan computation path directly, then inspect the
-        # sticky_col_layer's render list. Every backend-less sticky-col cell
-        # must be scheduled for a normal render (via blit_plan_render_widgets)
-        # — not silently skipped.
-        sv = matrix.@content_scroll_view.not_nil!
-        sc = sv.sticky_col_layer.not_nil!
-        matrix.as(CrymbleUI::VirtualMatrix).compute_sticky_blit_plans_for_spec
-        render_list = sc.blit_plan_render_widgets || [] of CrymbleUI::Widget
-        cells_without_backend.each do |k, widget|
-            next if widget.bounds.x < -100.0   # off-screen is OK to skip
-            render_list.includes?(widget).should be_true,
-              "cell at #{k.inspect} has no widget_backend and is not in sticky_col.blit_plan_render_widgets — will render blank"
+        # Instrument: sticky-col cells the grow brought on screen (below the old 150 px, inside the new 500)
+        revealed = matrix.active_cells.select do |k, w|
+          k[1] == 0 && k[0] > 0 && !shown_before.includes?(w) && w.bounds.y >= 150.0 && w.bounds.bottom <= 500.0
         end
+        revealed.size.should be > 2, "test setup revealed no sticky-col cells — adjust viewport sizes"
+        revealed.each do |k, widget|
+            painted_ink?(widget).should be_true,
+              "sticky-col cell #{k.inspect}, revealed by the grow, shows no fill on its layer — rendered blank"
+        end
+        # positive control: a cell shown before the grow shows its fill too (the probe reads a painted band)
+        painted_ink?(shown_before.find! { |w| w.bounds.y > 0.0 }).should be_true
     end
 
     it "Bugs 1+2: cursor_overlay_layer has no stale pixels beyond the new data extent" do
@@ -192,7 +177,7 @@ describe "VirtualMatrix shrink+grow invariants" do
         gs = (CrymbleUI::VirtualMatrix::GRID_SPACING_BASE * CrymbleUI::FontSizing.zoom_factor).round.to_i
         row_h = (gs + fh).to_i
         ruler = row_h
-        expected_max_y = ruler + matrix.@rows * row_h
+        expected_max_y = ruler + matrix.rows * row_h
 
         # Any non-transparent pixels beyond expected_max_y are ghosts from before
         # the shrink.

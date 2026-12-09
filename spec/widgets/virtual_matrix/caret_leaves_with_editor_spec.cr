@@ -6,11 +6,14 @@ require "../../../src/testing/test_renderer"
 # Field report 2026-09-05: leaving a multi-line cell left its caret on screen, and only an unrelated
 # action — Ctrl+0, a click — cleared it. Both of those run a matrix pass.
 #
-# Sticky layers are not viewport_cache: they are painted ONLY by reposition_sticky_cells /
-# compute_sticky_blit_plans, and every route to those goes through update_visible_cells, i.e. a
-# scroll or a pending update — not every frame. Leaving edit mode marks the cell (needs_render set,
-# primitive cache dropped) but nothing consulted that for a sticky layer, so the layer kept the
-# texture it last blitted: one drawn while the caret was showing.
+# The cause, on the bands' texture path: sticky layers were painted ONLY by the sticky pass
+# (reposition_sticky_cells, or the blit plan of cached cell textures), and every route to it went
+# through update_visible_cells, i.e. a scroll or a pending update — not every frame. Leaving edit
+# mode marks the cell (needs_render set, primitive cache dropped) but nothing consulted that for a
+# sticky layer, so the layer kept the texture it last blitted: one drawn while the caret was showing.
+# The claim is the cell's, whatever paints the band: on the frame the editor closes the cell is
+# painted (its primitives fresh, nothing left waiting) - a band that repaints damage paints a marked
+# cell in that frame as any damage layer does.
 #
 # embrace paints QuickEntry cells (shape.cr:388-394); the library default FullEdit always draws a
 # caret while proxy-focused and so cannot show this either way.

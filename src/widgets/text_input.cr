@@ -1,5 +1,6 @@
 require "../core/widget"
 require "../core/types"
+require "../input/double_click"
 require "../core/font_scalable"
 require "../dsl/primitive_builder"
 require "./text_lines"
@@ -11,11 +12,18 @@ module CrymbleUI
     FullEdit   # Arrows move cursor, Enter/Esc exits
   end
 
-  # Events fired by TextInput for richer interaction
+  # Events fired by TextInput for richer interaction. Each comes after the act it reports is done: a callback reads
+  # the final value, caret and selection.
   enum TextInputEvent
-    Change    # Text changed (each keystroke)
-    Submit    # Enter pressed (confirm)
-    Cancel    # Escape pressed (abort)
+    # The value moved, once per act: a user edit (a key, a paste, a cut), or Escape putting back the value it had
+    # before the edit - before Escape's Cancel. A write of the app's (value=, a bound Source) reports nothing.
+    Change
+    # Enter accepted the value. Escape's undo point is set after the handler returns: what the handler leaves (a
+    # command box clearing itself) is what a later Escape goes back to.
+    Submit
+    # Escape: the user abandons the edit. When there was one, its Change came first; on a field nothing was edited in
+    # (a parked cell, an untouched field) the value stays as it is, whoever wrote it, and Cancel says only that.
+    Cancel
     Blur      # Focus lost
     ArrowUp   # Up arrow pressed (for parent navigation)
     ArrowDown # Down arrow pressed (for parent navigation)
@@ -81,7 +89,7 @@ module CrymbleUI
     theme_property border_color, input_border
     theme_property focused_border_color, input_border_focused
     theme_property placeholder_color, input_placeholder
-    reactive_property padding : Float64, layout: true
+    reactive_property padding : Float64
 
     # Explicit width (nil = fill available space)
     @explicit_width : Float64?
@@ -91,7 +99,7 @@ module CrymbleUI
 
     # Selection anchor (start of selection, nil = no selection)
     # Selection range is between @selection_anchor and @cursor_pos
-    reactive_property selection_anchor : Int32? = nil
+    reactive_property selection_anchor : Int32? = nil, setter: :private
 
     # How far the value is scrolled, in content pixels. TWO axes now: the premise that made
     # this a scalar — "this widget is single-line by construction, so a Vec2 would carry a
@@ -136,20 +144,14 @@ module CrymbleUI
     end
 
     # Clamp both cursor indices to the current value length. Called at every write/edit ENTRY
-    # (value=, copy_state_from, on_text_input, on_key_down) so an operation always starts with valid
+    # (value=, copy_state_from, on_text_input, on_key_down, insert_char) so an operation always starts with valid
     # indices — in particular when an EXTERNAL writer has shrunk a bound value cell (a re-render, not
     # a rebuild, so copy_state_from's clamp never ran). Clamped ONCE at entry, NOT on read, so an
     # operation's own cursor arithmetic (e.g. backspace's `cursor_pos - 1`) is never shifted mid-op.
-    # (insert_char is ComboBox-internal, never caller-bound, so it needs no guard.)
     private def clamp_indices_to_value : Nil
       @cursor_pos.set(cursor_pos.clamp(0, value.size))
       @selection_anchor.set(selection_anchor.try(&.clamp(0, value.size)))
     end
-
-    # Selection highlight color (dynamic - must follow theme changes)
-
-    # QuickEntry mode background tint (subtle cream to distinguish from FullEdit)
-
 
     # Cursor blink state
     reactive_property cursor_visible : Bool = true, reconcile: true
@@ -160,32 +162,46 @@ module CrymbleUI
     # QuickEntry = grid/list navigation (Enter enters edit, arrows navigate)
     reactive_property edit_mode : TextInputMode = TextInputMode::FullEdit, reconcile: true
     @default_mode : TextInputMode = TextInputMode::FullEdit  # Initial mode (for focus reset)
-    reactive_property pending_replace : Bool = false, reconcile: true # Set to true on focus; first keystroke replaces content
+    reactive_property pending_replace : Bool = false, reconcile: true, setter: :private # Set to true on focus; first keystroke replaces content
 
     # PARKED: a QuickEntry cell armed on focus, nothing typed yet - the one predicate for "not editing
     # text": the clipboard keys and bare Delete decline to the owner here, Enter opens full edit, and the
-    # first character replaces the value.
+    # first character replaces the value. A parked field draws no caret, so the one it holds may be stale (carried
+    # by copy_state_from, left by an Escape that changed nothing): its caret is its END, which `unpark` makes true.
     private def parked? : Bool
       edit_mode == TextInputMode::QuickEntry && pending_replace
     end
 
-    # Escape aborts an edit once one has begun; a parked cell has nothing to abort (its value is the one
-    # it had on focus).
-    def consumes_escape? : Bool
+    # THE way out of the parked state, the first step of every edit (replace, and the range it is given -
+    # edit_range), of full edit (enter_edit_mode) and of a selection extended by Shift+arrows: the caret goes to
+    # the end and shows, blinking. The mode stays (a typed grid cell is still QuickEntry: its arrows commit).
+    # Ctrl+A selects and stays parked: typing replaces the whole value either way.
+    private def unpark : Nil
+      return unless parked?
+      @cursor_pos.set(value.size)
+      @pending_replace.set(false)
+      reset_cursor_blink
+    end
+
+    # Escape aborts an edit once one has begun; a parked cell has nothing to abort (nothing was edited in it)
+    private def uses_escape? : Bool
       !parked?
     end
 
-    # Value saved on focus for undo on Escape
-    reactive_property value_on_focus : String? = nil, reconcile: true
+    # What Escape goes back to: the value just before the user's first edit since the field took the keyboard or
+    # Enter accepted - nil while nothing was edited, so an app's write to an untouched field stands. Set by
+    # replace, the one edit. The field's own undo point; a grid's commit baseline is the grid's.
+    reactive_property value_before_edit : String? = nil, reconcile: true, setter: :private
 
     # The column a vertical run is aiming for. Without it, walking Down through a short line
     # collapses the caret to that line's end and the run never recovers its column — the exact
     # dishonesty line navigation exists to remove. Reconciled, because a rebuild mid-run must
     # not silently reset the aim.
-    reactive_property goal_column : Int32? = nil, reconcile: true
+    reactive_property goal_column : Int32? = nil, reconcile: true, setter: :private
 
-    # Double-click detection
-    @last_click_time : Time::Instant = Time.instant - 1.hour
+    # Double-click detection: the first click, carried across a rebuild (the field is one spot: Nil)
+    @[Reconcile]
+    @first_click = DoubleClick(Nil).new(nil)
 
     # Does this widget want to consume arrow keys?
     # In FullEdit mode, arrows move cursor; in QuickEntry, arrows should navigate focus
@@ -193,30 +209,22 @@ module CrymbleUI
       edit_mode == TextInputMode::FullEdit
     end
 
-    # Track if we entered FullEdit from QuickEntry (for Enter key behavior)
-    @was_quick_entry : Bool = false
-
-    # Enter FullEdit mode (double-click or Enter in QuickEntry)
+    # Enter FullEdit mode (double-click, Enter or F2 on a parked field, a parked line break): the caret at the end of
+    # a parked value, shown (unpark)
     def enter_edit_mode
-      @was_quick_entry = edit_mode == TextInputMode::QuickEntry
+      unpark
       @edit_mode.set(TextInputMode::FullEdit)
-      @pending_replace.set(false)
-      # Full-edit (character mode): the caret appears + blinks now.
-      @cursor_visible.set(true)
-      start_cursor_blink
     end
 
-    # Exit FullEdit mode (Enter or Esc in FullEdit)
+    # Back to the resting mode (Enter or Escape). A QuickEntry field parks again: no caret, no blink and no selection
+    # until you type - a parked field shows nothing typing would not replace. A default-FullEdit field stays in
+    # character mode, its caret and selection kept.
     def exit_edit_mode
       @edit_mode.set(@default_mode)
-      @was_quick_entry = false
-      # Back to cell-nav (QuickEntry): re-arm the fresh "type-to-replace" state so
-      # there's no caret (and no blink) until you type again. A default-FullEdit
-      # widget stays in character mode.
-      if edit_mode == TextInputMode::QuickEntry
-        @pending_replace.set(true)
-        stop_cursor_blink
-      end
+      return unless edit_mode == TextInputMode::QuickEntry
+      @pending_replace.set(true)
+      clear_selection
+      stop_cursor_blink
     end
 
     # On-change callback (simple value change)
@@ -233,24 +241,14 @@ module CrymbleUI
     # is unaffected. Trade-off: such a filter can't contain a literal space.
     property toggle_on_space : Bool = false
 
-    # Horizontal arrow intercept: called before Left/Right is processed.
-    # Bool param: true=Right, false=Left. Return true to consume: TextInput skips
-    # its own processing AND on_key_down reports the key handled, so the renderer's
-    # spatial-navigate fallback (FocusManager#navigate on an *unhandled* arrow) is
-    # NOT triggered. The intercept owns any resulting movement (e.g. a ComboBox
-    # commits the highlight and re-dispatches the arrow to its owning grid).
-    property on_horizontal_arrow : Proc(Bool, Bool)?
-
-    # Vertical arrow intercept: called before Up/Down is processed.
-    # Bool param: true=Down, false=Up. Return true to consume (same contract as
-    # on_horizontal_arrow above).
-    property on_vertical_arrow : Proc(Bool, Bool)?
-
-    # Tab intercept: called before Tab/Shift+Tab would cycle focus. Bool param: shift.
-    # Return true to consume so FocusManager keeps focus here instead of cycling out
-    # (e.g. a ComboBox popup commits the highlight and re-dispatches Tab to its owning
-    # focus-scope). Same true-on-consume contract as the arrow intercepts above.
-    property on_tab : Proc(Bool, Bool)?
+    # The owner's keys: the field's owner is asked first for the keys it navigates by - an arrow (with any
+    # modifiers) and Tab / Shift+Tab (a Tab chord with Ctrl or Alt is no Tab, and is not offered) - with the key and
+    # whether Shift is held, before the field handles the key or its mode declines it. True consumes: the field does
+    # nothing more (no ArrowUp / ArrowDown is told) AND on_key_down reports the key handled, so neither the renderer's
+    # spatial-navigate fallback (FocusManager#navigate on an *unhandled* arrow) nor FocusManager's Tab cycling runs;
+    # the owner owns what follows (a ComboBox's list commits its highlight and hands the key to its grid,
+    # PopupHost#wire_list_shared). False declines: the field goes on as without an owner.
+    property on_key : Proc(SF::Keyboard::Key, Bool, Bool)?
 
     # Paste transform: the consumer's reading of a clipboard payload, called with the RAW text before the
     # paste policy below flattens it - so what it returns is flattened by the same rules. For a consumer that
@@ -410,14 +408,28 @@ module CrymbleUI
       value[range[0]...range[1]]
     end
 
-    # Delete the selected text and update cursor
-    private def delete_selection
-      range = selection_range
-      return unless range
-      @value.set(value[0...range[0]] + value[range[1]..])
-      @cursor_pos.set(range[0])
+    # What an edit at the caret replaces: the selection, else the `back` characters before the caret and the
+    # `forward` ones after it (Backspace, Delete), clamped to the value. Half-open, [from, to). Read at the caret
+    # the user sees: a parked field's is its end, so it unparks first.
+    private def edit_range(back : Int32 = 0, forward : Int32 = 0) : {Int32, Int32}
+      unpark
+      selection_range || {Math.max(cursor_pos - back, 0), Math.min(cursor_pos + forward, value.size)}
+    end
+
+    # THE edit: the value's [from, to) becomes `text` - one write (of a bound value too), the caret after the new
+    # text, no selection - and then, iff the value moved, ONE Change: its callback reads the edit done. The first edit
+    # since the field took the keyboard records what Escape goes back to. Callers clamp at entry; a range at the
+    # caret comes from edit_range. replace unparks first, so a parked field's edit leaves it open for typing.
+    private def replace(from : Int32, to : Int32, text : String) : Nil
+      unpark
+      before = value
+      after = before.sub(from...to, text)
+      moved = after != before
+      @value_before_edit.set(before) if moved && value_before_edit.nil?
+      @value.set(after)
+      @cursor_pos.set(from + text.size)
       clear_selection
-      notify_change
+      notify_change if moved
     end
 
     # Clear the selection
@@ -425,8 +437,9 @@ module CrymbleUI
       @selection_anchor.set(nil)
     end
 
-    # Start or extend selection from current position
+    # Start or extend selection from current position (a parked field's is its end)
     private def start_selection_if_needed
+      unpark
       @selection_anchor.set(cursor_pos) if selection_anchor.nil?
     end
 
@@ -455,35 +468,38 @@ module CrymbleUI
     end
 
     def self.content_height_for(text : String, font_size : Float64, padding : Float64 = DEFAULT_PADDING) : Float64
-      lines = TextLines.of(text)
-      height = font_size + (padding + BORDER_WIDTH) * 2
-      height += (lines.line_count - 1) * lines.step(font_size) if lines.line_count > 1
-      height
+      content_height_for_lines(TextLines.count(text), font_size, padding)
+    end
+
+    # The same for a value of `lines` lines: an em, a slot per extra line, the chrome. `font_size + (n-1) * step`
+    # rather than the block extent: `ref_h` is the ink and `font_size` the em, so the extent would change the
+    # height of every SINGLE-line input.
+    def self.content_height_for_lines(lines : Int32, font_size : Float64, padding : Float64 = DEFAULT_PADDING) : Float64
+      font_size + (padding + BORDER_WIDTH) * 2 + (lines - 1) * TextLines.step(font_size)
     end
 
     # How many lines this input's value holds. Paired with `content_width` for auto-sizing: a
     # row's policy is expressed in LINES, and recovering a line count from a pixel height would
     # re-derive the chrome arithmetic that content_width exists to keep in one place.
     def content_line_count : Int32
-      TextLines.of(value).line_count
+      TextLines.count(value)
     end
 
-    # Measure text input size
-    def measure(constraints : BoxConstraints) : Size
-      # Height: tight constraints → fill exactly; loose → natural, clamped to max.
-      # The loose branch reserves a slot per EXTRA line, so a standalone multi-line editor
-      # stops measuring one line while painting N. Written as `font_size + (n-1) * step`
-      # rather than the block extent: `ref_h` is the ink and `font_size` the em, so using the
-      # extent here would change the loose height of every SINGLE-line input. Cells take the
+    # Measure text input size. A LOOSE measure reads the value's lines (a tight one fills its cell): the value is its
+    # layout input there - a write through any path (the setter, an edit, the app's bound Source) tells the field,
+    # which re-lays out only when its answers moved, so a keystroke that keeps the line count lays out nothing
+    # (REACTIVITY.md, "Where you read decides the channel").
+    def perform_measure(constraints : BoxConstraints) : Size
+      # Height: tight constraints → fill exactly; loose → natural (content_height_for: a slot per extra line, so a
+      # standalone multi-line editor stops measuring one line while painting N), clamped to max. Cells take the
       # tight branch, so nothing in a table moves either way.
-      extra_lines = TextLines.of(value).line_count - 1
-      height = font_size + (padding * 2) + (BORDER_WIDTH * 2)
-      height += extra_lines * TextLines.of(value).step(font_size) if extra_lines > 0
-      if constraints.min_height == constraints.max_height && constraints.max_height.finite?
-        height = constraints.max_height  # Tight: fill cell (e.g., merged VirtualMatrix cells)
-      elsif constraints.max_height.finite?
-        height = Math.min(height, constraints.max_height)  # Loose: clamp down only
-      end
+      height = if constraints.min_height == constraints.max_height && constraints.max_height.finite?
+                 constraints.max_height # Tight: fill cell (e.g., merged VirtualMatrix cells)
+               else
+                 lines = TextLines.count(value)
+                 natural = TextInput.content_height_for_lines(lines, font_size, padding)
+                 constraints.max_height.finite? ? Math.min(natural, constraints.max_height) : natural # clamp down only
+               end
 
       # Width: prefer explicit, but always respect constraint max
       width = @explicit_width || constraints.max_width
@@ -496,10 +512,7 @@ module CrymbleUI
     end
 
     # Layout the text input
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      @bounds = Rect.new(position, size)
-    end
+    include LeafLayout
 
     # Generate primitives for rendering
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
@@ -730,28 +743,37 @@ module CrymbleUI
       @cursor_visible.set(true)
       @edit_mode.set(@default_mode)
       @pending_replace.set(@default_mode == TextInputMode::QuickEntry)  # Only in QuickEntry mode
-      @value_on_focus.set(value) # Save for undo on Escape
-      @was_quick_entry = false
+      @value_before_edit.set(nil) # nothing edited yet
       start_cursor_blink
       mark_needs_render
     end
 
     # Reset the transient edit decoration a (real or proxy) focus left on the cell: stop the
-    # caret blink, hide the caret, drop FullEdit back to @default_mode, clear was_quick_entry,
-    # and drop any selection. Both on_blur (real focus) and deactivate_proxy_focus (proxy/cell
-    # focus) MUST run this so the two focus lifecycles stay in lockstep — their DRIFT (deactivate
-    # had silently dropped the mode reset) was the stuck-edit-mode-on-navigation bug.
+    # caret blink, hide the caret, drop FullEdit back to @default_mode, and drop any selection.
+    # Both on_blur (real focus) and deactivate_proxy_focus (proxy/cell focus) MUST run this so
+    # the two focus lifecycles stay in lockstep — their DRIFT (deactivate had silently dropped
+    # the mode reset) was the stuck-edit-mode-on-navigation bug.
     private def reset_transient_edit_state
       stop_cursor_blink
       @cursor_visible.set(false)
       @edit_mode.set(@default_mode)
-      @was_quick_entry = false
       clear_selection
       @goal_column.set(nil) # a vertical run belongs to the cell it was started in
       # Rest head-anchored. An abandoned cell left scrolled to its tail would sit in a table
       # showing a LEFT band, i.e. "there is more to the left", beside identical cells showing a
       # right band — a difference with no cause the user can see.
       @scroll_offset.set(Vec2.zero)
+    end
+
+    # The width of this field its layer shows: all of it, or less where a parent clips it (Widget#layer_clip) - the
+    # caret is kept in the part that shows. A viewport's clip is not one (its owner's): keeping the caret in view is
+    # the host's (a grid snaps to its cell editor's caret; a keystroke brings the caret into view of each ScrollView
+    # above - FocusManager#reveal_keyboard_point).
+    # Read in to_primitives, it makes them depend on where the field sits: a move re-derives them (the node captures
+    # the layer_clip and absolute_bounds reads - Widget#note_position_change).
+    private def shown_width : Float64
+      return bounds.width unless clip = layer_clip
+      Math.min(bounds.width, Math.max(0.0, clip.right - absolute_bounds.x))
     end
 
     # Width the value has to live in: the content box, less whatever the prefix occupies.
@@ -783,7 +805,7 @@ module CrymbleUI
       x = TextInput.derive_scroll_offset(scroll_offset.x,
         measure_text(prefix, fs).width,
         measure_text(value, fs).width,
-        value_box_width(bounds.width), CURSOR_WIDTH)
+        value_box_width(shown_width), CURSOR_WIDTH)
       # Y works on the caret LINE's top and the block's full extent, both measured FROM THE
       # BLOCK, and against the inner box — the same frame X uses. Measuring the caret from the
       # widget while scrolling against the widget's full height mixes two frames: the offset
@@ -817,7 +839,8 @@ module CrymbleUI
       lines = TextLines.of(value)
       offset = effective_scroll_offset
       slot = measure_text("x", fs).height
-      content_y = block_anchor(bounds.height, lines) - offset.y
+      # Placed for the asker, not drawn: the remembered ink stays the last drawn placement.
+      content_y = PrimitiveBuilder.not_drawing { block_anchor(bounds.height, lines) } - offset.y
       content_x = BORDER_WIDTH + padding + (prefix.empty? ? 0.0 : measure_text(prefix, fs).width)
       if value.empty?
         # The empty-value branch draws its caret at the block anchor, with no line to offset along.
@@ -828,6 +851,15 @@ module CrymbleUI
         Rect.new(content_x - offset.x + measure_text(caret_prefix, fs).width,
           content_y + line * lines.step(fs), CURSOR_WIDTH, slot)
       end
+    end
+
+    # A keystroke acts at the caret: it is what a keystroke that moved or edited it reveals (Widget#keyboard_point)
+    def keyboard_point : Rect?
+      caret_rect
+    end
+
+    def keyboard_mark : KeyboardMark?
+      KeyboardMark.new(cursor_pos, selection_anchor, value, draws_edit_caret?)
     end
 
     # Where the value's block starts inside the widget, before scrolling: centred when it
@@ -859,7 +891,7 @@ module CrymbleUI
     def activate_proxy_focus
       super
       @cursor_visible.set(true)
-      @value_on_focus.set(value)
+      @value_before_edit.set(nil) # nothing edited yet
       # A fresh cursor cell has no caret/blink — the caret starts blinking when you
       # type (on_text_input restarts it) or enter full-edit (enter_edit_mode).
       start_cursor_blink if edit_mode == TextInputMode::FullEdit
@@ -944,21 +976,9 @@ module CrymbleUI
         return
       end
 
-      # In QuickEntry mode, first keystroke replaces entire content
-      if parked?
-        @value.set(char.to_s)
-        @cursor_pos.set(1)
-        @pending_replace.set(false)
-        clear_selection
-      else
-        splice_at_caret(char.to_s)
-      end
-
-      # Reset cursor visibility on input
-      @cursor_visible.set(true)
-      restart_cursor_blink
-
-      notify_change
+      # A parked field's first character replaces its whole value (QuickEntry)
+      replace(*(parked? ? {0, value.size} : edit_range), char.to_s)
+      reset_cursor_blink
     end
 
     # Move the caret one line up (-1) or down (+1), keeping the column the run aims for.
@@ -984,23 +1004,11 @@ module CrymbleUI
       @goal_column.set(goal)
     end
 
-    # Replace any selection and splice `text` in at the caret. The one definition of "put
-    # this here": typing a character and authoring a line break are the same operation on
-    # different strings, and two copies of it would be free to drift.
-    private def splice_at_caret(text : String) : Nil
-      delete_selection if has_selection?
-      @value.set(value[0...cursor_pos] + text + value[cursor_pos..])
-      @cursor_pos.set(cursor_pos + text.size)
-    end
-
-    # Public method to insert a character programmatically
-    # Used by ComboBox to insert initial typed character after expand
+    # Type `char` for the user, as an edit at the caret: it replaces a selection, and a parked field takes it at its
+    # end (it unparks; no QuickEntry replacement). Used by ComboBox for the character that opened its list.
     def insert_char(char : Char)
-      # Insert at cursor position (no QuickEntry replacement)
-      @value.set(value[0...cursor_pos] + char.to_s + value[cursor_pos..])
-      @cursor_pos.set(cursor_pos + 1)
-
-      notify_change
+      clamp_indices_to_value
+      replace(*edit_range, char.to_s)
     end
 
     # Handle key down events
@@ -1020,6 +1028,13 @@ module CrymbleUI
         @goal_column.set(nil)
       end
 
+      # The owner's keys (on_key) first: an arrow, and Tab or Shift+Tab - a Tab chord with Ctrl or Alt is no Tab (the
+      # grid behind the editor declines it too). A Tab the owner declines (or no owner) is not the field's: declined,
+      # so FocusManager cycles on.
+      if key.left? || key.right? || key.up? || key.down? || (key.tab? && !control && !alt)
+        return true if @on_key.try(&.call(key, shift))
+      end
+
       # === CLIPBOARD OPERATIONS ===
       # The editor touches the clipboard ONLY while it is actually editing text.
       # While PARKED in QuickEntry (focus armed pending_replace, nothing typed yet)
@@ -1033,26 +1048,14 @@ module CrymbleUI
       # the earlier "decline only the keys that have a competing cell-op" rule
       # silently swallowed Ctrl+C and Shift+Insert from any application that later
       # grew a grid-level copy/paste — the key never reached the owner at all.
-      parked = parked?
-
-      # Ctrl+C or Ctrl+Insert = Copy
-      if (control && key == SF::Keyboard::Key::C) || (control && key == SF::Keyboard::Key::Insert)
-        return false if parked
-        copy_selection
-        return true
-      end
-
-      # Ctrl+X or Shift+Delete = Cut
-      if (control && key == SF::Keyboard::Key::X) || (shift && key == SF::Keyboard::Key::Delete)
-        return false if parked
-        cut_selection
-        return true
-      end
-
-      # Ctrl+V or Shift+Insert = Paste
-      if (control && key == SF::Keyboard::Key::V) || (shift && key == SF::Keyboard::Key::Insert)
-        return false if parked
-        paste_clipboard
+      #
+      # Copy is Ctrl+C or Ctrl+Insert, Cut Ctrl+X or Shift+Delete, Paste Ctrl+V or Shift+Insert; the one chord that
+      # is two of them, Ctrl+Shift+Insert, copies.
+      copy = control && (key.c? || key.insert?)
+      cut = (control && key.x?) || (shift && key.delete?)
+      if copy || cut || (control && key.v?) || (shift && key.insert?)
+        return false if parked?
+        copy ? copy_selection : cut ? cut_selection : paste_clipboard
         return true
       end
 
@@ -1069,31 +1072,14 @@ module CrymbleUI
           # browsers, editors and chat apps use; none collides with plain Enter = commit, so
           # whichever one a user already has in their fingers works first try.
           #
-          # Opening full edit FIRST is load-bearing, not tidiness. A PARKED cell (QuickEntry
-          # with pending_replace) draws no caret and REPLACES its whole value on the next
-          # typed character — so inserting a break and leaving that state destroys the cell:
-          # the user sees a blank-looking line, types the second one, and loses the break and
-          # the original value together. enter_edit_mode clears pending_replace and starts
-          # the caret, which is what every other editing key here already does.
-          #
-          # The caret is pinned to the end ONLY on that parked transition. copy_state_from
-          # carries cursor_pos from the previous occupant of this widget path, and Escape
-          # resets it only when the value CHANGED, so a parked cell can hold a stale
-          # mid-string caret and break "Alice" into "Al\nice". Pinning unconditionally would
-          # instead jump to the end whenever the user is already editing mid-value.
-          if parked?
-            @cursor_pos.set(value.size)
-            enter_edit_mode
-          end
-          splice_at_caret("\n")
-          @pending_replace.set(false)
+          # A PARKED cell opens full edit first: it draws no caret and its next typed character would replace the
+          # whole value, so a break left in that state is lost with the original value as the user types the
+          # second line. The break goes where the caret is - at a parked value's end (unpark) - or over the
+          # selection (Ctrl+A then a break gives the break alone). The size follows the new line count through its
+          # loose measure's read of the value (a grid cell's measure is tight: the grid sizes its lines).
+          enter_edit_mode if parked?
+          replace(*edit_range, "\n")
           reset_cursor_blink
-          # The loose measure reserves a slot per extra line, so adding one changes this
-          # widget's natural height. `value` is not a layout property (every keystroke would
-          # re-layout every cell in a grid), so the one edit that can change the LINE COUNT
-          # asks for it explicitly. Geometry only — never a rebuild.
-          mark_needs_layout
-          notify_change
           return true
         end
         if parked?
@@ -1102,26 +1088,18 @@ module CrymbleUI
           enter_edit_mode
           true
         else
-          # FullEdit, OR QuickEntry with a typed replacement: Enter ACCEPTS the value and LEAVES
-          # edit — the parent (matrix) commits and re-arms the cursor-flash state on the SAME cell
-          # (no cursor move, no dead cell). Typing directly into a cell then Enter must commit +
-          # exit, NOT drop into full-edit (the pending_replace guard above is what distinguishes them).
-          exit_edit_mode if @was_quick_entry
+          # Editing: Enter ACCEPTS the value. A QuickEntry field parks again (exit_edit_mode); a FullEdit one keeps
+          # its caret, selection and focus. The undo point moves after the Submit handler (TextInputEvent::Submit).
+          # A grid host commits on the declined key and re-arms its cursor cell: the proxy's lifecycle is the host's.
+          exit_edit_mode
           notify_submit
-          deactivate_proxy_focus
+          @value_before_edit.set(nil)
           false # let parent handle (commit + re-arm)
         end
       when SF::Keyboard::Key::Backspace
-        if has_selection?
-          delete_selection
-          reset_cursor_blink
-        elsif cursor_pos > 0
-          @value.set(value[0...(cursor_pos - 1)] + value[cursor_pos..])
-          @cursor_pos.set(cursor_pos - 1)
-          reset_cursor_blink
-          notify_change
-        end
-        @pending_replace.set(false) # Any editing clears pending replace
+        # A parked field loses its LAST character: its caret is its end (edit_range)
+        replace(*edit_range(back: 1), "")
+        reset_cursor_blink
         true
       when SF::Keyboard::Key::Delete
         # PARKED QuickEntry (nothing typed yet): the host owns bare Delete (its
@@ -1130,88 +1108,43 @@ module CrymbleUI
         # bubbles to the destructive record delete. Without the parked decline the host
         # shortcut would be dead.
         return false if parked?
-        if has_selection?
-          delete_selection
-          reset_cursor_blink
-        elsif cursor_pos < value.size
-          @value.set(value[0...cursor_pos] + value[(cursor_pos + 1)..])
-          reset_cursor_blink
-          notify_change
-        end
-        @pending_replace.set(false) # Any editing clears pending replace
+        replace(*edit_range(forward: 1), "")
+        reset_cursor_blink
         true
-      when SF::Keyboard::Key::Left
-        # Parent intercept consumed it (re-dispatches to the grid). Return true so
-        # the renderer does NOT then spatially navigate focus out of the matrix.
-        if @on_horizontal_arrow.try(&.call(false))
-          return true
-        end
+      when SF::Keyboard::Key::Left, SF::Keyboard::Key::Right
         # In QuickEntry mode, let FocusManager handle arrow navigation
         return false if edit_mode == TextInputMode::QuickEntry && !shift
 
+        d = key.left? ? -1 : 1 # back or on
         if shift
-          # Extend selection left
+          # Extend the selection one character, if there is one that way
           start_selection_if_needed
-          if cursor_pos > 0
-            @cursor_pos.set(cursor_pos - 1)
+          if (cursor_pos + d).in?(0..value.size)
+            @cursor_pos.set(cursor_pos + d)
             reset_cursor_blink
           end
         else
-          # Move cursor left, clear selection
-          if has_selection?
-            # Move to start of selection
-            range = selection_range
-            @cursor_pos.set(range[0]) if range
+          # A selection collapses to its end that way (Left: its start, Right: its end); else one character, if
+          # there is one that way
+          if range = selection_range
+            @cursor_pos.set(d < 0 ? range[0] : range[1])
             clear_selection
-          elsif cursor_pos > 0
-            @cursor_pos.set(cursor_pos - 1)
+          elsif (cursor_pos + d).in?(0..value.size)
+            @cursor_pos.set(cursor_pos + d)
           end
           reset_cursor_blink
         end
         true
-      when SF::Keyboard::Key::Right
-        # Parent intercept consumed it (re-dispatches to the grid). Return true so
-        # the renderer does NOT then spatially navigate focus out of the matrix.
-        if @on_horizontal_arrow.try(&.call(true))
-          return true
-        end
-        # In QuickEntry mode, let FocusManager handle arrow navigation
-        return false if edit_mode == TextInputMode::QuickEntry && !shift
-
-        if shift
-          # Extend selection right
-          start_selection_if_needed
-          if cursor_pos < value.size
-            @cursor_pos.set(cursor_pos + 1)
-            reset_cursor_blink
-          end
-        else
-          # Move cursor right, clear selection
-          if has_selection?
-            # Move to end of selection
-            range = selection_range
-            @cursor_pos.set(range[1]) if range
-            clear_selection
-          elsif cursor_pos < value.size
-            @cursor_pos.set(cursor_pos + 1)
-          end
-          reset_cursor_blink
-        end
-        true
-      when SF::Keyboard::Key::Up
-        # Parent intercept consumed it (commit + re-dispatch to the grid). Return
-        # true so the renderer does NOT then spatially navigate focus out of the matrix.
-        if @on_vertical_arrow.try(&.call(false))
-          return true
-        end
-        # Always fire ArrowUp event for parent widgets (e.g., ComboBoxPopup item navigation)
-        notify_arrow_up
+      when SF::Keyboard::Key::Up, SF::Keyboard::Key::Down
+        d = key.up? ? -1 : 1 # back or on
+        # Always fire ArrowUp / ArrowDown for parent widgets (e.g., ComboBoxPopup item navigation)
+        @on_event.try &.call(value, d < 0 ? TextInputEvent::ArrowUp : TextInputEvent::ArrowDown)
 
         # In QuickEntry mode, let FocusManager handle navigation
         return false if edit_mode == TextInputMode::QuickEntry
 
-        # In FullEdit, Up moves one LINE up — which for a single-line value is the start,
-        # exactly as before.
+        # In FullEdit, Up moves one LINE up and Down one line down — which for a single-line value is the start and
+        # the end, exactly as before.
         #
         # SHIFT EXTENDS, as it does on Left/Right. This branch did not exist: the handler called
         # clear_selection unconditionally, so Shift+Up moved the caret a line AND destroyed the
@@ -1223,36 +1156,8 @@ module CrymbleUI
         # (wants_arrow_keys? is false, so the matrix keeps them), and there shift+vertical is the
         # grid's own range selection over CELLS. Consuming it here would take that away to fix
         # something that is not broken.
-        if shift
-          start_selection_if_needed
-          move_caret_by_line(-1)
-        else
-          clear_selection
-          move_caret_by_line(-1)
-        end
-        reset_cursor_blink
-        true
-      when SF::Keyboard::Key::Down
-        # Parent intercept consumed it (commit + re-dispatch to the grid). Return
-        # true so the renderer does NOT then spatially navigate focus out of the matrix.
-        if @on_vertical_arrow.try(&.call(true))
-          return true
-        end
-        # Always fire ArrowDown event for parent widgets (e.g., ComboBoxPopup item navigation)
-        notify_arrow_down
-
-        # In QuickEntry mode, let FocusManager handle navigation
-        return false if edit_mode == TextInputMode::QuickEntry
-
-        # In FullEdit, Down moves one LINE down — which for a single-line value is the end,
-        # exactly as before. Shift extends; see the Up case for why the QuickEntry return stays.
-        if shift
-          start_selection_if_needed
-          move_caret_by_line(1)
-        else
-          clear_selection
-          move_caret_by_line(1)
-        end
+        shift ? start_selection_if_needed : clear_selection
+        move_caret_by_line(d)
         reset_cursor_blink
         true
       when SF::Keyboard::Key::Home, SF::Keyboard::Key::End
@@ -1276,13 +1181,12 @@ module CrymbleUI
         reset_cursor_blink
         true
       when SF::Keyboard::Key::Escape
-        # Undo any edits made since focus (restore value + caret), THEN always drop the
-        # selection — Escape abandons the edit interaction, selection and all (mirrors on_blur).
-        # The selection was previously cleared only on the value-changed path, so an
-        # unchanged-value Escape left the characters stranded as selected.
-        if (saved_value = value_on_focus) && value != saved_value
-          @value.set(saved_value)
-          @cursor_pos.set(saved_value.size)
+        # Undo the user's edit (the value before it, its Change first; the caret at its end), THEN always drop the
+        # selection — Escape abandons the edit interaction, selection and all (mirrors on_blur). Nothing edited
+        # (a parked field, an untouched one): nothing to undo, so an app's write to it stands.
+        if saved = value_before_edit
+          replace(0, value.size, saved)
+          @value_before_edit.set(nil)
         end
         clear_selection
 
@@ -1300,12 +1204,6 @@ module CrymbleUI
           release_focus
         end
         true
-      when SF::Keyboard::Key::Tab
-        # Let a focus-stealing overlay editor (e.g. a ComboBox popup) commit and
-        # re-dispatch Tab to its owning focus-scope. Consume (return true) so
-        # FocusManager keeps focus here rather than cycling out; decline (false, incl.
-        # no callback / standalone) so it cycles normally. See on_tab's polarity note.
-        @on_tab.try(&.call(shift)) || false
       else
         false # Not handled
       end
@@ -1321,9 +1219,9 @@ module CrymbleUI
 
     # Cut selected text to clipboard
     private def cut_selection
-      return unless has_selection?
+      return unless range = selection_range
       Widget.clipboard.text = selected_text
-      delete_selection
+      replace(*range, "")
       reset_cursor_blink
     end
 
@@ -1384,22 +1282,15 @@ module CrymbleUI
       raw = @paste_transform.try(&.call(raw)) || raw
 
       # Guard on the SANITISED result, not the raw payload: a control-only payload is
-      # non-empty raw but empty here, and a raw guard would let it through to
-      # delete_selection — destroying the selection for a paste that inserts nothing.
+      # non-empty raw but empty here, and a raw guard would let it replace the
+      # selection — destroying it for a paste that inserts nothing.
       text = sanitize_pasted(raw)
       return if text.empty?
 
-      # Delete selection first if any
-      if has_selection?
-        delete_selection
-      end
-
-      # Insert pasted text at cursor. `text.size` is the SANITISED length in
-      # CHARACTERS (never bytes) — the caret must not desync on non-ASCII.
-      @value.set(value[0...cursor_pos] + text + value[cursor_pos..])
-      @cursor_pos.set(cursor_pos + text.size)
+      # Over the selection, else at the caret (replace counts characters, never bytes: the caret must not desync on
+      # non-ASCII)
+      replace(*edit_range, text)
       reset_cursor_blink
-      notify_change
     end
 
     # Select all text
@@ -1409,19 +1300,13 @@ module CrymbleUI
       @cursor_pos.set(value.size)
     end
 
-    # Reset cursor to visible state and restart blink timer
+    # Reset cursor to visible state and restart blink timer (start_cursor_blink stops the running one first)
     private def reset_cursor_blink
       @cursor_visible.set(true)
-      restart_cursor_blink
-    end
-
-    # Restart the cursor blink timer
-    private def restart_cursor_blink
-      stop_cursor_blink
       start_cursor_blink
     end
 
-    # Notify on_change callback and fire Change event
+    # Notify on_change callback and fire Change event (replace's, the one edit)
     private def notify_change
       @on_change.try &.call(value)
       @on_event.try &.call(value, TextInputEvent::Change)
@@ -1437,30 +1322,15 @@ module CrymbleUI
       @on_event.try &.call(value, TextInputEvent::Cancel)
     end
 
-    # Fire ArrowUp event (Up arrow pressed)
-    private def notify_arrow_up
-      @on_event.try &.call(value, TextInputEvent::ArrowUp)
-    end
-
-    # Fire ArrowDown event (Down arrow pressed)
-    private def notify_arrow_down
-      @on_event.try &.call(value, TextInputEvent::ArrowDown)
-    end
-
     # === MOUSE INPUT ===
 
     # Click to focus and clear selection, detect double-click
     def on_click
-      now = Time.instant
-
-      # Check for double-click
-      if (now - @last_click_time).total_milliseconds < DOUBLE_CLICK_THRESHOLD_MS
+      if @first_click.press(nil, DOUBLE_CLICK_THRESHOLD_MS.milliseconds)
         on_double_click
-        @last_click_time = Time.instant - 1.hour # Reset to far past to prevent triple-click triggering
       else
         clear_selection
-        request_focus
-        @last_click_time = now
+        request_focus(reveal: false) # a click's focus: the field is shown under the pointer
       end
     end
 

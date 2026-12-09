@@ -2,10 +2,14 @@
 # soak_tick, when no wasm frame - and so no pointer held only in a wasm local - is live). Each tick makes garbage,
 # keeps a sliding window of live rows (Array#shift: an interior pointer into the buffer - the reason the toolchain
 # builds Boehm with ALL_INTERIOR_POINTERS) and objects with finalizers. soak_check recomputes every kept row from
-# the tick number alone.
+# the tick number alone. A callback ending in a value, stored as a Proc(Nil) (an adapter, codegen/cast.cr), is
+# called one tick and one collection later: the adapter alone keeps the closure and what it captured alive.
 class Store
   class_property rows = [] of Array(String)
   class_property finalized = 0
+  class_property callback : Proc(Nil) = -> { }
+  class_property called = ""
+  class_property bad_callback = 0
 end
 
 class Finalized
@@ -23,6 +27,10 @@ fun soak_init : Int32
 end
 
 fun soak_tick(t : Int32) : Int32
+  Store.callback.call
+  Store.bad_callback = t if Store.bad_callback == 0 && t > 0 && Store.called != "callback #{t - 1}"
+  text = "callback #{t}"
+  Store.callback = -> { Store.called = text.dup; text }
   garbage = Array(String).new(5_000) { |i| "cell #{t}/#{i}" }
   10.times { Finalized.new }
   Store.rows << ["tick #{t}", garbage[t % 5_000]]
@@ -37,8 +45,10 @@ fun soak_gc : Int32
   0
 end
 
-# 0 when every kept row reads what was written, else 1000000 + the first bad tick.
+# 0 when every kept row reads what was written and every stored callback ran with what it captured, else
+# 1000000 + the first bad tick (a row), 2000000 + the first bad tick (a callback).
 fun soak_check(last : Int32) : Int32
+  return 2_000_000 + Store.bad_callback unless Store.bad_callback == 0
   Store.rows.each_with_index do |row, k|
     t = last - Store.rows.size + 1 + k
     return 1_000_000 + t unless row == ["tick #{t}", "cell #{t}/#{t % 5_000}"]

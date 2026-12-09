@@ -1,4 +1,4 @@
-require "spec"
+require "../spec_helper"
 require "../../src/crymble-ui"
 require "../../src/testing/test_renderer"
 require "../../src/dsl/builder"
@@ -140,10 +140,10 @@ describe "overlay dependents leak on open/close" do
 
     app.show = false # remove the owning combo while its dropdown is open
     app.request_rebuild
-    r.settle_rendering(app) # rebuild → popup migrated, then cleanup_orphaned_overlays rejects + disposes it
+    r.settle_rendering(app) # rebuild → popup migrated, then the dropped combo's release (old tree disposed) closes + disposes it
 
-    # If this is > base, the orphan re-registered (the rejected orphan keeps parent=window → its layer
-    # stays active → next render recreates the node) and the reject-branch dispose is NOT terminal.
+    # If this is > base, the closed list's nodes re-registered (its layer stayed active → the next render
+    # recreated them): its close was not a terminal dispose.
     theme_count.should be <= base
   end
 

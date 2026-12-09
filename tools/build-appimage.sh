@@ -43,7 +43,20 @@ source setup.sh
 # 2) Build the release binary. NOT --static: the C/SFML deps are bundled into the
 #    AppImage instead, and a fully static GUI binary is fragile on Linux anyway.
 #    (The font + themes are compiled in via read_file, so no runtime resources.)
-shards build showcase_demo --release --no-debug
+#    --emit=llvm-ir writes bin/showcase_demo.ll beside it: the IR of THIS build, for
+#    the scan below (shards wants the `=` form).
+shards build showcase_demo --release --no-debug --emit=llvm-ir
+
+# 2b) The x87 tail-jump scan (README, "Build note"), before anything is packed: a
+#     binary with a tail jump into an x87-returning function must not ship. Then
+#     the positive control: the repro, built with the same compiler and flags, must
+#     hit - otherwise the scan is blind and its clean verdict means nothing.
+bin/crymble-x87-scan bin/showcase_demo bin/showcase_demo.ll
+rm -rf "$TEMP/x87-control"
+mkdir -p "$TEMP/x87-control"
+crystal build --release --no-debug --emit llvm-ir "$(bin/crymble-x87-scan --control-source)" \
+    -o "$TEMP/x87-control/repro"
+bin/crymble-x87-scan --control "$TEMP/x87-control/repro" "$TEMP/x87-control/repro.ll"
 
 # 3) Fetch linuxdeploy (assembles the AppDir) + appimagetool (packs it). Cached
 #    across local re-runs. linuxdeploy walks ldd, copies the dependency closure

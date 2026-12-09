@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../../src/widgets/virtual_matrix"
+require "../../../src/testing/test_renderer"
 
 # Test app for cursor preservation (must be outside describe block)
 class CursorPreserveApp < CrymbleUI::App
@@ -16,9 +17,33 @@ describe CrymbleUI::VirtualMatrix do
     end
 
     it "can set cursor position" do
-      matrix = CrymbleUI::VirtualMatrix.new(rows: 10, cols: 10, id: "cursor_set")
-      matrix.cursor_rc = {5, 3}
-      matrix.cursor_rc.should eq({5, 3})
+      # More rows than columns, so a row and a column bound cannot stand in for each other.
+      # The caller sets the cursor on a new matrix, then shows it; what it sees is the cursor
+      # drawn at that cell, through the first layout and render.
+      matrix = CrymbleUI::VirtualMatrix.new(rows: 10, cols: 4, id: "cursor_set")
+      matrix.cursor_rc = {7, 2}
+      app = TestApp.new
+      app.root_widget = matrix
+      app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      renderer.settle_rendering(app)
+
+      # Layout arithmetic at frame height 20, independent of the overlay: rulers 20px (top) and
+      # 40px (left), rows 23px (3 + 1.0*20), columns 103px (3 + 5.0*20); no sticky lines, no scroll.
+      row_h = 23.0
+      col_w = 103.0
+      row7_y = 20.0 + 7 * row_h # 181
+      col2_x = 40.0 + 2 * col_w # 246
+
+      overlay_widget = matrix.cursor_overlay_layer.not_nil!.widgets.first
+      fill_rects = overlay_widget.get_primitives(overlay_widget.bounds)
+        .select(CrymbleUI::FillRect).map(&.as(CrymbleUI::FillRect))
+      row_band = fill_rects.find { |fr| fr.bounds.height == row_h && fr.bounds.width > 2 * col_w }
+      row_band.should_not be_nil, "no row band: #{fill_rects.map(&.bounds)}"
+      row_band.not_nil!.bounds.y.should eq(row7_y), "the row band is not on row 7: #{fill_rects.map(&.bounds)}"
+      col_band = fill_rects.find { |fr| fr.bounds.width == col_w && fr.bounds.height > 2 * row_h }
+      col_band.should_not be_nil, "no column band: #{fill_rects.map(&.bounds)}"
+      col_band.not_nil!.bounds.x.should eq(col2_x), "the column band is not on column 2: #{fill_rects.map(&.bounds)}"
     end
 
     it "clamps cursor to valid bounds" do
@@ -36,24 +61,6 @@ describe CrymbleUI::VirtualMatrix do
       # Should be clamped to max valid position
       matrix.cursor_rc[0].should be <= 9
       matrix.cursor_rc[1].should be <= 9
-    end
-
-    it "row highlight marks entire cursor row" do
-      matrix = CrymbleUI::VirtualMatrix.new(rows: 10, cols: 10, id: "row_highlight")
-      matrix.cursor_rc = {3, 5}
-
-      matrix.is_row_highlighted?(3).should be_true
-      matrix.is_row_highlighted?(2).should be_false
-      matrix.is_row_highlighted?(4).should be_false
-    end
-
-    it "column highlight marks entire cursor column" do
-      matrix = CrymbleUI::VirtualMatrix.new(rows: 10, cols: 10, id: "col_highlight")
-      matrix.cursor_rc = {3, 5}
-
-      matrix.is_col_highlighted?(5).should be_true
-      matrix.is_col_highlighted?(4).should be_false
-      matrix.is_col_highlighted?(6).should be_false
     end
 
     it "arrow keys move cursor" do
@@ -260,10 +267,6 @@ describe CrymbleUI::VirtualMatrix do
       # Click on (0,4) inside merged region → should store exact cell (0,4)
       matrix.set_cursor_from_cell({0, 4})
       matrix.cursor_rc.should eq({0, 4})
-
-      # Both cells in the merged region should report as cursored
-      matrix.is_cell_cursored?({0, 3}).should be_true
-      matrix.is_cell_cursored?({0, 4}).should be_true
 
       # Arrow right from (0,4) → (0,5)
       matrix.move_cursor(:right)

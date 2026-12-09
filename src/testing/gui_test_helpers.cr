@@ -12,25 +12,79 @@ module CrymbleUI::Testing
   #
   # BAD (internal state - tests pass but demo broken):
   # ```crystal
-  # popup.item_count.should eq 3      # Just checks array size
+  # popup.children.size.should eq 3   # Just checks array size
   # combo.popup_open?.should be_true  # Just checks boolean
   # ```
   #
   # GOOD (GUI behavior - tests verify what user sees):
   # ```crystal
-  # assert_rendered(popup)                    # Verify popup has render backend
-  # assert_children_rendered(popup, 3)        # Verify 3 items are actually rendered
+  # assert_rendered(popup)                    # Verify popup left ink on its layer
   # click_on(app, item)                       # Simulate real user click through App
   # ```
   module GUITestHelpers
-    # Verify widget is rendered with non-zero size
-    # Checks: bounds.width > 0, bounds.height > 0, widget_backend exists
+    # Verify widget is rendered: a non-zero size, and ink on the layer that paints it
     def assert_rendered(widget : CrymbleUI::Widget, msg : String = "")
       prefix = msg.empty? ? "" : "#{msg}: "
       bounds = widget.absolute_bounds
       bounds.width.should be > 0, "#{prefix}widget has zero width"
       bounds.height.should be > 0, "#{prefix}widget has zero height"
-      widget.widget_backend.should_not be_nil, "#{prefix}widget has no render backend (not rendered)"
+      painted_ink?(widget).should be_true, "#{prefix}widget left no ink on its layer (not rendered)"
+    end
+
+    # The last frame repainted `root`, its descendants, and only ancestors lying under it (a damage repaint redraws
+    # what lies beneath a change, clipped to it) - nothing beside it. Read off LayerRenderer.rendered_widgets.
+    def assert_repainted_only(root : CrymbleUI::Widget, msg : String = "")
+      prefix = msg.empty? ? "" : "#{msg}: "
+      painted = CrymbleUI::LayerRenderer.rendered_widgets.map { |entry| entry.split('#', 2)[1] }
+      painted.should_not be_empty, "#{prefix}nothing was repainted"
+      at = root.path_id
+      painted.each do |path|
+        (path == at || path.starts_with?(at + "/") || at.starts_with?(path + "/")).should be_true,
+          "#{prefix}#{path} was repainted, and it is neither #{at}, inside it, nor under it"
+      end
+    end
+
+    # Whether `widget` left ink on the layer that paints it: a pixel of its span there that is not the layer's
+    # background - a spec asks the buffer, not the mechanism. Sampled every 2 px.
+    def painted_ink?(widget : CrymbleUI::Widget) : Bool
+      layer = widget.painting_layer || return false
+      backend = layer.backend.as?(CrymbleUI::Testing::TestRenderBackend) || return false
+      b = widget.absolute_bounds
+      origin = layer.content_rect
+      f = layer.render_scale
+      x0 = ((b.x - origin.x) * f - layer.buffer_origin.x).to_i
+      y0 = ((b.y - origin.y) * f - layer.buffer_origin.y).to_i
+      x1 = x0 + (b.width * f).to_i
+      y1 = y0 + (b.height * f).to_i
+      bg = layer.background_color
+      (y0...y1).step(2).any? do |y|
+        (x0...x1).step(2).any? { |x| (px = backend.get_pixel(x, y)) && px != bg }
+      end
+    end
+
+    # The pixels `widget` shows on the layer that paints it, row by row: its span there, cut by what its ancestors
+    # show (Widget#layer_clip). Raises when that layer has no buffer: a read of nothing must not pass as "nothing painted".
+    # Match the widget's OWN colour in it, never "not the background": the span holds its parent's fill too.
+    def shown_pixels(widget : CrymbleUI::Widget) : Array(Array(CrymbleUI::Color))
+      layer = widget.painting_layer || raise "#{widget.path_id} has no layer"
+      backend = layer.backend.as?(CrymbleUI::Testing::TestRenderBackend) ||
+                raise "#{widget.path_id}'s layer #{layer.id} has no buffer"
+      b = widget.absolute_bounds
+      if clip = widget.layer_clip
+        b = b.intersection(clip) || return [] of Array(CrymbleUI::Color)
+      end
+      origin = layer.content_rect
+      f = layer.render_scale
+      x0 = ((b.x - origin.x) * f - layer.buffer_origin.x).to_i
+      y0 = ((b.y - origin.y) * f - layer.buffer_origin.y).to_i
+      x1 = x0 + (b.width * f).to_i
+      y1 = y0 + (b.height * f).to_i
+      (y0...y1).map { |y| (x0...x1).map { |x| backend.get_pixel(x, y) || raise "#{x},#{y} outside #{layer.id}'s buffer" } }
+    end
+
+    # How many of the pixels `widget` shows are exactly `color`
+    def shown_count(widget : CrymbleUI::Widget, color : CrymbleUI::Color) : Int32
+      shown_pixels(widget).sum(&.count(color))
     end
 
     # Verify widget is rendered within parent's visible area
@@ -41,18 +95,6 @@ module CrymbleUI::Testing
       # Widget should overlap with parent's visible area
       overlap = bounds_intersect?(parent_bounds, widget_bounds)
       overlap.should be_true, "widget not visible within parent bounds (widget: #{widget_bounds}, parent: #{parent_bounds})"
-    end
-
-    # Verify N children are rendered (have widget_backend, not just in array)
-    def assert_children_rendered(parent : CrymbleUI::Widget, expected_count : Int32)
-      rendered = parent.children.count { |c| c.widget_backend != nil }
-      rendered.should eq expected_count, "expected #{expected_count} rendered children, got #{rendered}"
-    end
-
-    # Verify at least N children are rendered
-    def assert_min_children_rendered(parent : CrymbleUI::Widget, min_count : Int32)
-      rendered = parent.children.count { |c| c.widget_backend != nil }
-      rendered.should be >= min_count, "expected at least #{min_count} rendered children, got #{rendered}"
     end
 
     # Simulate click at widget center through App (full event path).

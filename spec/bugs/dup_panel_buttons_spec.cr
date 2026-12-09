@@ -80,9 +80,9 @@ describe "Dup panel - buttons must remain visible after adding second panel" do
     app.rebuild
     renderer.settle_rendering(app)
 
-    # The left panel is UNCHANGED, so cheap-rebuild re-renders it selectively / skips it — an unchanged
-    # button keeps its buffer pixels WITHOUT a fresh widget_backend, so `widget_backend != nil` is no
-    # longer a "visible" proxy here. Assert the REAL invariant this test guards ("buttons must remain
+    # The left panel is UNCHANGED, so cheap-rebuild damages nothing of it — an unchanged
+    # button keeps its buffer pixels without being repainted, so "it was painted this frame" is no
+    # "visible" proxy here. Assert the REAL invariant this test guards ("buttons must remain
     # visible"): the buttons' on-screen pixels are unchanged (still drawn) and the widgets still exist.
     btn_add_after = app.find("addf_0")
     btn_add_after.should_not be_nil, "Add field button not found after dup"

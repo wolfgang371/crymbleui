@@ -9,7 +9,7 @@ require "../../src/layout/split_view"
 private class HoverProbe < CrymbleUI::Widget
   getter points = [] of CrymbleUI::Vec2
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(200.0, 100.0)
   end
 

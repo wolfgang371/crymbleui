@@ -134,20 +134,22 @@ module CrymbleUI
       "listboxitem"
     end
 
-    # Measure item size
-    def measure(constraints : BoxConstraints) : Size
-      text_size = measure_text(label_text, font_size)
-      width = text_size.width + PADDING * 2
-      height = item_height
-      Size.new(width, height)
+    # One size for measure and layout: a bounded width whole (a row fills its list), its text's natural width when
+    # unbounded; its item height - both constrained, so a min above them or a max below them holds
+    def perform_measure(constraints : BoxConstraints) : Size
+      own_size(constraints)
     end
 
-    # Layout
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      # Use constraint width if available (fill parent)
-      width = constraints.max_width.finite? ? constraints.max_width : size.width
-      @bounds = Rect.new(position.x, position.y, width, size.height)
+    include LeafLayout
+
+    # Where the label starts: past the check gutter on a checkable row - its natural width counts the gutter too
+    private def label_origin : Float64
+      checkable? ? GUTTER_WIDTH + PADDING : PADDING
+    end
+
+    private def own_size(constraints : BoxConstraints) : Size
+      width = constraints.max_width.finite? ? constraints.max_width : label_origin + measure_text(label_text, font_size).width + PADDING
+      constraints.constrain(Size.new(width, item_height))
     end
 
     # Mouse events
@@ -160,19 +162,24 @@ module CrymbleUI
     end
 
     # For checkable items: split the click region in on_mouse_up so we can
-    # fire toggle (stay open) vs select (close) with no double-fire.
+    # fire toggle (stay open) vs select (close) with no double-fire. Either is the item's act, through the gate.
     def on_mouse_up(point : Vec2, button : MouseButton = MouseButton::Left)
       return unless button == MouseButton::Left
       if checkable?
         # Checkable mode: decide by horizontal position
         local_x = point.x - absolute_bounds.x
         if local_x < GUTTER_WIDTH
-          @on_toggle.try &.call
+          toggle
         else
-          @on_click_callback.try &.call(@value)
+          act { @on_click_callback.try &.call(@value) }
         end
       end
       # Non-checkable items: fall through to on_click (trigger_click path)
+    end
+
+    # A checkable item's check flips (a gutter click, Space on its highlighted row): the item's act, through the gate
+    def toggle : Nil
+      act { @on_toggle.try &.call }
     end
 
     def on_click
@@ -214,7 +221,6 @@ module CrymbleUI
         # still overhang a short row vertically. The checkbox glyph is emitted OUTSIDE this
         # clip — it sits at x in [2, ~16], left of the label origin, so a clip around the
         # whole block would delete it from every checkable row.
-        label_origin = @check_state_fn ? GUTTER_WIDTH + PADDING : PADDING
         label_box = Rect.new(label_origin, 0.0, bounds.width - label_origin - PADDING, bounds.height)
 
         # Say so where the label is cut, BEFORE the clip so the band sits behind the glyphs.

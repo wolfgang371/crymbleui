@@ -117,41 +117,52 @@ export async function boot({ canvas, wasmUrl, onStatus = () => {}, confirmLeave 
 
   // --- the frame loop --------------------------------------------------------------------------------------------
   let frames = 0;
-  const idleWaiters = [];
+  const idleWaiters = []; // { resolve, reject } of each idle() promise not yet settled
   let idleTicks = 0;
+  let stopped = null; // why the frame loop ended, once it has: no tick comes after it, so no idle either
   const threshold = Math.round(gcThresholdMB * 1048576);
   const STOPPED = 'Files saved in this tab are gone. Reload to start again.';
   let note = null;
+  function stop(kind, text, cause) {
+    stopped = new Error(cause ? `${text} (${cause})` : text);
+    idleWaiters.splice(0).forEach((w) => w.reject(stopped));
+    onStatus(kind, text);
+  }
   function frame() {
     let r;
-    let shortcuts = null;
-    try { // every call into the module: a trap, or a page function that threw, is reported nowhere else
+    let trap = null;
+    try { // every call into the module or the page: a trap, or a page function that threw, is reported nowhere else
       r = x.crymble_tick();
       if (r > 0) x.crymble_gc(threshold);
-      if (r === 2) shortcuts = unavailableShortcuts().join(', ');
+      if (r === 2) {
+        const shortcuts = unavailableShortcuts().join(', ');
+        if (shortcuts !== note) onStatus('shortcuts', (note = shortcuts));
+      }
     } catch (e) {
       console.error(e);
+      trap = e;
       r = -1;
     }
-    if (r === 0) { onStatus('closed', `This session ended. ${STOPPED}`); return; }
-    if (r === -1) { onStatus('error', `The app stopped with an error. ${STOPPED}`); return; }
+    if (r === 0) { stop('closed', `This session ended. ${STOPPED}`); return; }
+    if (r === -1) { stop('error', `The app stopped with an error. ${STOPPED}`, trap && String(trap)); return; }
     if (r === 2) {
       frames++;
       idleTicks = 0;
-      if (shortcuts !== note) onStatus('shortcuts', (note = shortcuts));
     } else idleTicks++;
-    if (idleTicks >= 3) idleWaiters.splice(0).forEach((resolve) => resolve());
+    if (idleTicks >= 3) idleWaiters.splice(0).forEach((w) => w.resolve());
     requestAnimationFrame(frame);
   }
   requestAnimationFrame(frame);
   onStatus('running', '');
 
-  // For smokes and diagnostics: frames rendered, a promise for three idle ticks in a row, the in-memory file system,
+  // For smokes and diagnostics: frames rendered, a promise for three idle ticks in a row (rejected with the reason
+  // once the app has stopped - closed or failed - as it then never ticks again), the in-memory file system,
   // live canvases (and how many were made and freed), the heap, the app's shortcuts a browser keeps for itself,
   // and the app's stderr.
   const handle = {
     get frames() { return frames; },
-    idle: () => new Promise((resolve) => idleWaiters.push(resolve)),
+    idle: () => (stopped ? Promise.reject(stopped)
+      : new Promise((resolve, reject) => idleWaiters.push({ resolve, reject }))),
     fs: wasi.fds[3],
     canvases: () => crymble.canvasCount(),
     canvasCounts: () => crymble.canvasCounts(),

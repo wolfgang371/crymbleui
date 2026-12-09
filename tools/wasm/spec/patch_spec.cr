@@ -240,6 +240,235 @@ describe "wasm32 exceptions and procs, built optimized too (raise.cr @[NoInline]
   end
 end
 
+# A proc stored as a proc type of another return type (codegen/cast.cr, adapt_proc): `Proc(*T, R)` where
+# `Proc(*T, Nil)` is declared. Called through the declared type, the stored function must have that signature - the
+# call traps otherwise. Each cast site Crystal has: an assignment (`@proc = proc`, a declared local, a union of
+# procs), a call argument (`proc=`'s restriction), a return value (`: Proc(Nil)`). The calls are @[NoInline]: an
+# optimizer that sees the proc's function calls it directly, and a direct call checks no signature.
+private class VoidProcs
+  class_property hits = 0
+
+  @proc : Proc(Nil) = -> { }
+  @with_int : Proc(Int32, Nil) = ->(i : Int32) { }
+  @with_tuple : Proc({Int32, Int64}, Nil) = ->(t : {Int32, Int64}) { }
+  @with_many : Proc(Int32, String, {Int32, Int64}, Int32?, Nil) = ->(i : Int32, s : String, t : {Int32, Int64}, n : Int32?) { }
+  @value : Proc(Int32) = -> { 0 }
+  @large : Proc({Int64, Int64, Int64, Int64, Int64}) = -> { {0_i64, 0_i64, 0_i64, 0_i64, 0_i64} }
+
+  def assign(proc : Proc(R)) : self forall R
+    @proc = proc
+    self
+  end
+
+  def assign_with_int(proc : Proc(Int32, R)) : self forall R
+    @with_int = proc
+    self
+  end
+
+  def assign_with_tuple(proc : Proc({Int32, Int64}, R)) : self forall R
+    @with_tuple = proc
+    self
+  end
+
+  def assign_with_many(proc : Proc(Int32, String, {Int32, Int64}, Int32?, R)) : self forall R
+    @with_many = proc
+    self
+  end
+
+  def assign_value(proc : Proc(R)) : self forall R
+    @value = proc
+    self
+  end
+
+  def assign_large(proc : Proc(R)) : self forall R
+    @large = proc
+    self
+  end
+
+  # The assignment's own value is the original proc - what is stored is another
+  def assign_returning(proc : Proc(R)) forall R
+    @proc = proc
+  end
+
+  def proc=(@proc : Proc(Nil))
+  end
+
+  @[NoInline]
+  def call : Int32
+    @proc.call
+    @with_int.call(VoidProcs.hits + 1)
+    @with_tuple.call({VoidProcs.hits, 2_i64})
+    @with_many.call(3, "four", {5, 6_i64}, VoidProcs.hits > 99 ? 1 : nil)
+    VoidProcs.hits
+  end
+
+  @[NoInline]
+  def value : Int32
+    @value.call
+  end
+
+  @[NoInline]
+  def large : Int64
+    @large.call[4]
+  end
+
+  def bump : Int32
+    VoidProcs.hits += 1
+  end
+end
+
+private def bump_hits : Int32
+  VoidProcs.hits += 1
+end
+
+private def as_void(proc : Proc(Int32)) : Proc(Nil)
+  proc
+end
+
+private def either_as_void(pick : Int32) : Proc(Nil)
+  pick == runtime_zero ? -> { VoidProcs.hits += 1 } : -> { VoidProcs.hits += 2; "s" }
+end
+
+private def never : NoReturn
+  raise SpecError.new("never")
+end
+
+# A field of an extern struct holds C's bare function, one pointer: a proc stored there is never adapted
+@[Extern]
+private struct ExternProcs
+  @callback : Proc(Int32, Nil)
+  @tail : Int32
+
+  def initialize
+    @callback = ->(x : Int32) { }
+    @tail = 42
+  end
+
+  def callback=(callback : Proc(Int32, Int32))
+    @callback = callback
+  end
+
+  getter tail
+end
+
+# qsort with a comparator declared to return nothing: never called for 0 elements - a proc of another return type
+# handed to C as is (no adapter: C takes no closure)
+lib LibProcToC
+  fun qsort(base : Void*, count : LibC::SizeT, size : LibC::SizeT, compare : (Void*, Void*) -> Void)
+end
+
+private def calls(procs : VoidProcs) : Int32
+  VoidProcs.hits = runtime_zero
+  procs.call
+end
+
+describe "wasm32: a proc stored as a proc of another return type (codegen/cast.cr)" do
+  it "calls a closure and a plain proc ending in a value, assigned as a Proc(Nil)" do
+    seen = runtime_zero
+    calls(VoidProcs.new.assign(-> { seen = 7 })).should eq 0
+    seen.should eq 7
+    calls(VoidProcs.new.assign(-> { VoidProcs.hits += 1 })).should eq 1
+  end
+
+  it "calls procs of methods (->bump_hits, ->obj.bump) as Proc(Nil)" do
+    calls(VoidProcs.new.assign(->bump_hits)).should eq 1
+    procs = VoidProcs.new
+    calls(procs.assign(->procs.bump)).should eq 1
+  end
+
+  it "drops every kind of value: Int64, Float64, Bool, a reference, a union, a large struct" do
+    seen = runtime_zero
+    calls(VoidProcs.new.assign(-> { seen += 1; seen.to_i64 })).should eq 0
+    calls(VoidProcs.new.assign(-> { seen += 1; seen * 0.5 })).should eq 0
+    calls(VoidProcs.new.assign(-> { seen += 1; seen > 2 })).should eq 0
+    calls(VoidProcs.new.assign(-> { seen += 1; "s#{seen}" })).should eq 0
+    calls(VoidProcs.new.assign(-> { seen += 1; seen.odd? ? seen : "even" })).should eq 0
+    calls(VoidProcs.new.assign(-> { seen += 1; {seen.to_i64, 2_i64, 3_i64, 4_i64, 5_i64} })).should eq 0
+    seen.should eq 6
+  end
+
+  it "passes the arguments through: an Int32, a tuple, four of them with a nilable one" do
+    got = [] of String
+    procs = VoidProcs.new
+    procs.assign_with_int(->(i : Int32) { got << i.to_s; i.to_i64 })
+    procs.assign_with_tuple(->(t : {Int32, Int64}) { got << t[1].to_s; {t[1], t[1], t[1], t[1], t[1]} })
+    procs.assign_with_many(->(i : Int32, s : String, t : {Int32, Int64}, n : Int32?) { got << "#{i} #{s} #{t} #{n.inspect}"; s })
+    calls(procs).should eq 0
+    got.should eq ["1", "2", "3 four {5, 6} nil"]
+  end
+
+  it "casts at a call argument (a restriction)" do
+    calls(VoidProcs.new.tap { |procs| procs.proc = -> { VoidProcs.hits += 1 } }).should eq 1
+  end
+
+  it "casts at a return value (a return type)" do
+    calls(VoidProcs.new.tap { |procs| procs.proc = as_void(-> { VoidProcs.hits += 1 }) }).should eq 1
+  end
+
+  it "casts at an Array(Proc(Nil))'s <<" do
+    list = [] of Proc(Nil)
+    list << -> { VoidProcs.hits += 1 }
+    calls(VoidProcs.new.tap { |procs| procs.proc = list.first }).should eq 1
+  end
+
+  it "casts at a declared local" do
+    local : Proc(Nil) = -> { VoidProcs.hits += 1 }
+    calls(VoidProcs.new.tap { |procs| procs.proc = local }).should eq 1
+  end
+
+  it "casts a union of procs, whichever it holds" do
+    [0, 1].each do |pick|
+      either = pick == runtime_zero ? -> { VoidProcs.hits += 1 } : -> { VoidProcs.hits += 2; "s" }
+      from_union : Proc(Nil) = either
+      calls(VoidProcs.new.tap { |procs| procs.proc = from_union }).should eq pick + 1
+    end
+  end
+
+  it "casts a union holding a Proc(Nil) itself, kept as it is" do
+    [0, 1].each do |pick|
+      either = pick == runtime_zero ? -> { VoidProcs.hits += 1 } : -> { VoidProcs.hits += 2; nil }
+      from_union : Proc(Nil) = either
+      calls(VoidProcs.new.tap { |procs| procs.proc = from_union }).should eq pick + 1
+    end
+  end
+
+  it "casts a union of procs at a return type" do
+    [0, 1].each do |pick|
+      calls(VoidProcs.new.tap { |procs| procs.proc = either_as_void(pick) }).should eq pick + 1
+    end
+  end
+
+  it "stores the adapter while the assignment's value stays the original" do
+    procs = VoidProcs.new
+    original = procs.assign_returning(-> { VoidProcs.hits += 1 })
+    calls(procs).should eq 1
+    original.call.should eq 2
+  end
+
+  it "raises from a proc that never returns (->never), stored as a Proc(Nil), Proc(Int32), Proc(large struct)" do
+    expect_raises(SpecError, "never") { calls(VoidProcs.new.assign(->never)) }
+    expect_raises(SpecError, "never") { VoidProcs.new.assign_value(->never).value }
+    expect_raises(SpecError, "never") { VoidProcs.new.assign_large(->never).large }
+  end
+
+  it "hands C a proc as is: an extern struct's field, a lib fun's argument" do
+    procs = ExternProcs.new
+    procs.callback = ->(x : Int32) { x + 1 }
+    procs.tail.should eq 42
+    LibProcToC.qsort(Pointer(Void).null, 0, 4, ->(a : Void*, b : Void*) { runtime_zero })
+  end
+
+  it "rescues a raise from a proc called as a Proc(Nil)" do
+    message = begin
+      calls(VoidProcs.new.assign(-> { raise SpecError.new("void #{runtime_zero}") if runtime_zero == 0; 1 }))
+      "none"
+    rescue e : SpecError
+      e.message
+    end
+    message.should eq "void 0"
+  end
+end
+
 # Layout numbers (sizeof & co) typed BEFORE the struct that includes a generic module exists: a module-typed
 # field was then laid out as a pointer, and the number - fixed while typing - stayed too small. Each example's types
 # are its own, so nothing earlier in this file creates the including struct first; each number typed early is

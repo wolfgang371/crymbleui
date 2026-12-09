@@ -3,72 +3,87 @@ module CrymbleUI
     # === MATRIX OVERLAY WIDGETS ===
 
     # Shared base for the matrix's non-scrolling overlay widgets (cursor band,
-    # drag decals). Each holds a back-reference to its parent matrix (re-bound on
-    # reconcile), never caches (CachePolicy::Never — it repaints its current
-    # highlight region every marked frame), and fills its layer. Subclasses only
-    # supply to_primitives.
+    # drag decals). Each fills its overlay layer, the layer's one widget (render_layer), and is DERIVED from what it
+    # reads (CachePolicy::Dynamic): its primitives node captures every input as a Source - the matrix's dimension and
+    # scroll Sources, Theme.current, the cursor, flash, drag and delta Sources, the polled caret and highlight digest
+    # (VirtualMatrix#poll_overlay_inputs) and the host's signal counters (mark_cursor_overlay_dirty /
+    # mark_drag_overlay_dirty) - so nothing marks it: a change re-derives it, the layer repaints that damage, and the
+    # frame wakes by the node's enqueue. The back-reference to its matrix is a Source too: the reconcile re-bind
+    # (VirtualMatrix#copy_state_from) is a tracked write, and the node re-reads the NEW grid's Sources. Its own size
+    # (a tight re-layout to a new layer size) touches its node (Widget#layout). Subclasses only supply to_primitives,
+    # which reads `matrix` once and the dimension Sources FIRST (before any early return: a compute that returns
+    # while the size caches are empty must still have captured what refills them).
     private abstract class MatrixOverlayWidget < Widget
       include PrimitiveBuilder
 
-      property matrix : VirtualMatrix
+      reactive_property matrix : VirtualMatrix
 
-      def initialize(@matrix : VirtualMatrix, id : String)
+      def initialize(matrix : VirtualMatrix, id : String)
+        @matrix = Source(VirtualMatrix).new(matrix)
         super(id: id)
       end
 
       def cache_policy : CachePolicy
-        CachePolicy::Never
+        CachePolicy::Dynamic
       end
 
-      def measure(constraints : BoxConstraints) : Size
+      def perform_measure(constraints : BoxConstraints) : Size
         width = constraints.max_width.finite? ? constraints.max_width : 100.0
         height = constraints.max_height.finite? ? constraints.max_height : 100.0
         Size.new(width, height)
       end
 
-      def perform_layout(constraints : BoxConstraints, position : Vec2)
-        @bounds = Rect.new(position, measure(constraints))
-      end
+      include LeafLayout
     end
 
     # === CURSOR OVERLAY WIDGET ===
 
-    # Renders cursor row/col highlight bands on the overlay layer.
+    # Renders cursor row/col highlight bands, the cell flash and the change highlights on the overlay layer.
     # Reads cursor_rc and where the lines are painted (painted_row / painted_col) from the parent matrix
-    # at render time, so cursor movement only requires marking this widget dirty.
+    # at render time - each a Source its node captures (MatrixOverlayWidget).
     private class CursorOverlayWidget < MatrixOverlayWidget
-      property flash_on : Bool = true
-
       def initialize(matrix : VirtualMatrix)
         super(matrix, "#{matrix.id}_cursor_overlay")
       end
 
       def to_primitives(bounds : Rect) : Array(DrawPrimitive)
-        cursor_row, cursor_col = @matrix.cursor_rc
-        return [] of DrawPrimitive unless @matrix.@cached_col_sizes && @matrix.@cached_row_sizes
-        # the cursor can briefly lie past a shrunk grid (its clamp runs after the size caches are rebuilt)
-        return [] of DrawPrimitive unless cursor_row < @matrix.placed_row_sizes.size && cursor_col < @matrix.placed_col_sizes.size
+        m = matrix
+        # Every input is read before the early returns, the lines FIRST (sizes, counts, merges, sticky counts, an
+        # adapter swap - each reaches invalidate_dimension_caches): a compute that returns early must still have
+        # captured what changes it next. Then where the cells stand, the scroll, the cursor, the flash and the caret,
+        # the delta and the theme, the host's "the highlights changed" signal and the drawn highlights' digest.
+        m.row_dims_rev
+        m.col_dims_rev
+        m.placed_cells_rev # the flash stands where the cursor cell is painted (painted_rect)
+        whole_scroll = m.painted_scroll # the axis Sources: whole-pixel steps only
+        cursor_row, cursor_col = m.cursor_rc
+        flash_on = m.cursor_flash_on && !m.edit_caret_shown? # the flash yields to the cell's own editor caret
+        delta = m.cursor_highlight_delta.abs.clamp(0, 255) # the explicit delta, else the live theme's
+        theme = Theme.current
+        m.cursor_signal_rev
+        m.highlight_digest
+        return [] of DrawPrimitive unless m.@cached_col_sizes && m.@cached_row_sizes
+        # the cursor is clamped to the line counts where it is read; the placed sizes can briefly lag a shrunk grid
+        return [] of DrawPrimitive unless cursor_row < m.placed_row_sizes.size && cursor_col < m.placed_col_sizes.size
 
-        is_sticky_row = cursor_row < @matrix.sticky_row_count
-        is_sticky_col = cursor_col < @matrix.sticky_col_count
+        is_sticky_row = cursor_row < m.sticky_row_count
+        is_sticky_col = cursor_col < m.sticky_col_count
 
         # The cursor's row and column, where they are painted (the line rule: a sticky line holds still,
         # any other moves by the whole scroll the grid paints with).
-        band_y, row_h = @matrix.painted_row(cursor_row)
-        band_x, col_w = @matrix.painted_col(cursor_col)
-        whole_scroll = @matrix.painted_scroll
+        band_y, row_h = m.painted_row(cursor_row)
+        band_x, col_w = m.painted_col(cursor_col)
 
-        delta = @matrix.cursor_highlight_delta.abs.clamp(0, 255)
         band_delta = (delta * 1.5).to_i.clamp(0, 255)
         flash_delta = (delta * 2.5).to_i.clamp(0, 255)
-        band_base = Theme.current.grid_cursor_band
-        flash_base = Theme.current.grid_cursor_flash
+        band_base = theme.grid_cursor_band
+        flash_base = theme.grid_cursor_flash
         band_color = Color.new(band_base.r, band_base.g, band_base.b, band_delta.to_u8)
         cell_flash_color = Color.new(flash_base.r, flash_base.g, flash_base.b, flash_delta.to_u8)
 
         # Sticky region dimensions for clipping (includes ruler space)
-        sticky_h = @matrix.sticky_row_height_pixels + @matrix.ruler_row_height_pixels
-        sticky_w = @matrix.sticky_col_width_pixels + @matrix.ruler_col_width_pixels
+        sticky_h = m.sticky_row_height_pixels + m.ruler_row_height_pixels
+        sticky_w = m.sticky_col_width_pixels + m.ruler_col_width_pixels
 
         # Check visibility of each band independently (don't kill both when one is off-screen)
         row_visible = is_sticky_row || (band_y + row_h > sticky_h && band_y < bounds.height)
@@ -85,10 +100,10 @@ module CrymbleUI
         # Clamp bands to actual data extent (prevents visible darkening beyond last row/col
         # since subtractive blending on the content background creates gray stripes).
         # Use actual layer bounds (not widget bounds) for robustness during resize transitions.
-        overlay_h = @matrix.cursor_overlay_layer.try(&.bounds.height) || bounds.height
-        overlay_w = @matrix.cursor_overlay_layer.try(&.bounds.width) || bounds.width
-        total_data_h = @matrix.placed_row_start(@matrix.placed_row_sizes.size) - whole_scroll.y
-        total_data_w = @matrix.placed_col_start(@matrix.placed_col_sizes.size) - whole_scroll.x
+        overlay_h = m.cursor_overlay_layer.try(&.bounds.height) || bounds.height
+        overlay_w = m.cursor_overlay_layer.try(&.bounds.width) || bounds.width
+        total_data_h = m.placed_row_start(m.placed_row_sizes.size) - whole_scroll.y
+        total_data_w = m.placed_col_start(m.placed_col_sizes.size) - whole_scroll.x
         data_bottom = {total_data_h, overlay_h}.min
         data_right = {total_data_w, overlay_w}.min
 
@@ -116,32 +131,32 @@ module CrymbleUI
           end
           # Skip the whole-cell flash when the cursor cell draws its own caret
           # (a focused TextInput) — the two would compete and read as jitter.
-          if row_visible && col_visible && @flash_on && !@matrix.cursor_cell_draws_edit_caret?
+          if row_visible && col_visible && flash_on
             # Size the flash to the CELL, not the row/col pitch: cells are laid out at
             # pitch MINUS grid_spacing (update_visible_cells), so a pitch-sized flash
             # overhangs the inter-row gap below the cell — and as the flash blinks that
             # asymmetric overhang reads as the cell's text jittering ~1px. The row/col
             # bands above deliberately keep the full pitch (a contiguous strip); only the
             # blinking whole-cell flash must match its cell - where it is painted.
-            if flash = @matrix.painted_rect(@matrix.get_bounding_box(@matrix.cursor_rc), pitch: false)
+            if flash = m.painted_rect(m.get_bounding_box(m.cursor_rc), pitch: false)
               fill_rect(flash, cell_flash_color)
             end
           end
 
           # Change animation: a white wash on each highlighted cell box, once per box (at the strongest
           # alpha of its cells), where the box is painted. Skipped when idle.
-          if (adapter = @matrix.adapter) && adapter.has_active_highlights?
+          if (adapter = m.adapter) && adapter.has_active_highlights?
             strongest = {} of Region => UInt8
-            @matrix.@visible_rows.each do |r|
-              @matrix.@visible_cols.each do |c|
+            m.@visible_rows.each do |r|
+              m.@visible_cols.each do |c|
                 alpha = adapter.cell_highlight_alpha(r, c)
                 next if alpha == 0
-                box = @matrix.get_bounding_box({r, c})
+                box = m.get_bounding_box({r, c})
                 strongest[box] = {strongest[box]? || 0_u8, alpha}.max
               end
             end
             unless strongest.empty?
-              painted = @matrix.painted_rects
+              painted = m.painted_rects
               strongest.each do |box, alpha|
                 next unless rect = painted[box]?
                 fill_rect(rect, Color.new(255_u8, 255_u8, 255_u8, (alpha // 2).to_u8))
@@ -181,7 +196,16 @@ module CrymbleUI
       end
 
       def to_primitives(bounds : Rect) : Array(DrawPrimitive)
-        adapter = @matrix.adapter
+        m = matrix
+        # Every input is read before the early return, the lines FIRST (MatrixOverlayWidget); then where the cells stand
+        # and the scroll (a decal stands where its cells are painted - painted_rect; a pinned cell moves with the scroll
+        # on its other axis), and the host's "the decal changed" signal (its cut is adapter state the decal box reads)
+        m.row_dims_rev
+        m.col_dims_rev
+        m.placed_cells_rev
+        m.painted_scroll
+        m.decal_signal_rev
+        adapter = m.adapter
         return [] of DrawPrimitive unless adapter
 
         cells = [] of Tuple(Int32, Int32)
@@ -189,11 +213,11 @@ module CrymbleUI
         # (on_drag_start) or an app-level cut set it. The provisional mouse-down
         # candidate is skipped: DragManager needs the source set eagerly to build
         # the ghost, but a plain click must not flash the decal before a drag starts.
-        if (src = @matrix.@drag_source_cell) && !@matrix.drag_source_provisional?
+        if (src = m.drag_source_cell) && !m.drag_source_provisional?
           cells << src
         end
         # Target: only ever set during an active drag-over, so no gating needed.
-        if tgt = @matrix.@drag_target_cell
+        if tgt = m.drag_target_cell
           cells << tgt
         end
 
@@ -201,7 +225,7 @@ module CrymbleUI
           cells.each do |drag_cell|
             # the drag box where it is painted (its visible part) - nothing when none of it is
             box = adapter.cell_get_drag_bounding_box(drag_cell[0], drag_cell[1])
-            @matrix.painted_rect(box).try { |rect| fill_rect(rect, DRAG_HIGHLIGHT_COLOR) }
+            m.painted_rect(box).try { |rect| fill_rect(rect, DRAG_HIGHLIGHT_COLOR) }
           end
         end
       end

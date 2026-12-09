@@ -26,7 +26,7 @@ class OffsetColorCell < CrymbleUI::Widget
     super()
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     w = constraints.max_width.finite? ? constraints.max_width : 100.0
     h = constraints.max_height.finite? ? constraints.max_height : 20.0
     CrymbleUI::Size.new(w, h)
@@ -75,6 +75,44 @@ class RebuildOffsetApp < CrymbleUI::App
   end
 end
 
+# Layout arithmetic for StickyOffsetAdapter at frame height 20 (independent of the renderer):
+# the column ruler is 20px and the row ruler 40px; rows are 3 + 1.0*20 = 23px, columns 3 + 4.0*20 = 83px.
+# The sticky band is ruler + 2 sticky rows: it ends 20 + 2*23 = 66px below the matrix top, and the
+# first content row's box starts right there. The sticky columns end 40 + 2*83 = 206px right of the
+# matrix's left edge, so x = left + 226 is inside content column 2.
+private OFFSET_BAND_BOTTOM = 20 + 2 * 23
+private OFFSET_CONTENT_X   = 40 + 2 * 83 + 20
+
+private def offset_green?(p : CrymbleUI::Color?) : Bool
+  !p.nil? && p.g > 150 && p.r < 100
+end
+
+private def offset_red?(p : CrymbleUI::Color?) : Bool
+  !p.nil? && p.r > 150 && p.g < 100
+end
+
+# Scans ONE content column top to bottom: the last sticky-coloured pixel row above the first
+# content-coloured one (the sticky band's bottom IN THIS COLUMN), and that first content row.
+private def offset_column_scan(renderer, matrix : CrymbleUI::Widget) : {Int32, Int32, Int32, Int32}
+  # the fixture's colours must differ from what a shifted content layer would leave showing
+  {CrymbleUI::Theme.current.app_background, CrymbleUI::Theme.current.grid_content_background}.each do |bg|
+    offset_red?(bg).should be_false
+    offset_green?(bg).should be_false
+  end
+  backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
+  ab = matrix.absolute_bounds
+  top = ab.y.to_i
+  x = ab.x.to_i + OFFSET_CONTENT_X
+  first_red = (top...top + 360).find { |y| offset_red?(backend.get_pixel(x, y)) } || Int32::MAX
+  last_green = (top...{first_red, top + 360}.min).select { |y| offset_green?(backend.get_pixel(x, y)) }.max? || -1
+  {top, x, last_green, first_red}
+end
+
+private def offset_diagnosis(top, x, last_green, first_red)
+  "column x=#{x}: sticky(green) ends y #{last_green}, content(red) starts y #{first_red}; " \
+  "expected band bottom y #{top + OFFSET_BAND_BOTTOM}"
+end
+
 describe "VirtualMatrix content/sticky alignment on first render" do
   it "content block starts directly after the sticky band (no initial offset)" do
     renderer = CrymbleUI::Testing::TestRenderer.new(700, 360)
@@ -87,40 +125,18 @@ describe "VirtualMatrix content/sticky alignment on first render" do
     matrix.layout(constraints, CrymbleUI::Vec2.zero)
     renderer.settle_rendering(app)
 
-    backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-    g_max_y = g_max_x = -1
-    g_min_y = g_min_x = r_min_y = r_min_x = Int32::MAX
-    (0...360).each do |y|
-      (0...700).each do |x|
-        pixel = backend.get_pixel(x, y)
-        next unless pixel
-        if pixel.g > 150 && pixel.r < 100
-          g_min_y = y if y < g_min_y
-          g_max_y = y if y > g_max_y
-          g_min_x = x if x < g_min_x
-          g_max_x = x if x > g_max_x
-        elsif pixel.r > 150 && pixel.g < 100
-          r_min_y = y if y < r_min_y
-          r_min_x = x if x < r_min_x
-        end
-      end
-    end
+    top, x, last_green, first_red = offset_column_scan(renderer, matrix)
+    diagnosis = offset_diagnosis(top, x, last_green, first_red)
+    last_green.should be >= top, "no sticky row in the content column — #{diagnosis}"
 
-    diagnosis = "sticky(green) y #{g_min_y}..#{g_max_y} x #{g_min_x}..#{g_max_x}; " \
-                "content(red) starts y #{r_min_y} x #{r_min_x}; " \
-                "content_layer.bounds=#{matrix.content_layer.try(&.bounds)}"
-
-    r_min_y.should_not eq(Int32::MAX), "no content cells rendered at all — #{diagnosis}"
-    g_max_y.should be > 0, "no sticky cells rendered at all — #{diagnosis}"
-
-    # The content block must begin within grid spacing (3px, + slack)
-    # of the sticky band's bottom edge — not ~100px below it.
-    offset_y = r_min_y - g_max_y - 1
+    # The sticky band ends where the arithmetic says, and the content begins within grid
+    # spacing (3px, + slack) of it — not ~100px below.
+    (top + OFFSET_BAND_BOTTOM - last_green).should be <= 8, diagnosis
+    # THE CLAIM: in this content column the first content row starts right at the band's bottom
+    # (its box starts there; Int32::MAX = no content at all in the column).
+    first_red.should be <= top + OFFSET_BAND_BOTTOM + 3, "content does not start right below the sticky band — #{diagnosis}"
+    offset_y = first_red - last_green - 1
     offset_y.should be <= 8, "content starts #{offset_y}px below the sticky band — #{diagnosis}"
-    # And horizontally right after the sticky columns.
-    offset_x = r_min_x - g_min_x
-    sticky_cols_width = (g_max_x - g_min_x + 1) # full matrix width is green (sticky rows span all cols)
-    offset_x.should be <= sticky_cols_width, "content starts at x #{r_min_x} — #{diagnosis}"
   end
 
   # Same assertion, with the matrix inside a Window widget root and
@@ -135,26 +151,14 @@ describe "VirtualMatrix content/sticky alignment on first render" do
     app.build_tree
     renderer.settle_rendering(app)
 
-    backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-    g_max_y = -1
-    r_min_y = Int32::MAX
-    (0...360).each do |y|
-      (0...700).each do |x|
-        pixel = backend.get_pixel(x, y)
-        next unless pixel
-        if pixel.g > 150 && pixel.r < 100
-          g_max_y = y if y > g_max_y
-        elsif pixel.r > 150 && pixel.g < 100
-          r_min_y = y if y < r_min_y
-        end
-      end
-    end
-
-    diagnosis = "sticky(green) max y #{g_max_y}; content(red) first y #{r_min_y}; " \
-                "matrix.absolute_bounds=#{matrix.absolute_bounds}; " \
-                "content_layer.bounds=#{matrix.content_layer.try(&.bounds)}"
-    r_min_y.should_not eq(Int32::MAX), "no content cells rendered at all — #{diagnosis}"
-    offset_y = r_min_y - g_max_y - 1
+    top, x, last_green, first_red = offset_column_scan(renderer, matrix)
+    diagnosis = offset_diagnosis(top, x, last_green, first_red) + "; matrix.absolute_bounds=#{matrix.absolute_bounds}"
+    last_green.should be >= top, "no sticky row in the content column — #{diagnosis}"
+    (top + OFFSET_BAND_BOTTOM - last_green).should be <= 8, diagnosis
+    # THE CLAIM: in this content column the first content row starts right at the band's bottom
+    # (its box starts there; Int32::MAX = no content at all in the column).
+    first_red.should be <= top + OFFSET_BAND_BOTTOM + 3, "content does not start right below the sticky band — #{diagnosis}"
+    offset_y = first_red - last_green - 1
     offset_y.should be <= 8, "content starts #{offset_y}px below the sticky band — #{diagnosis}"
   end
 
@@ -172,26 +176,15 @@ describe "VirtualMatrix content/sticky alignment on first render" do
       renderer.settle_rendering(app)
     end
 
-    backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-    g_max_y = -1
-    r_min_y = Int32::MAX
-    (0...360).each do |y|
-      (0...700).each do |x|
-        pixel = backend.get_pixel(x, y)
-        next unless pixel
-        if pixel.g > 150 && pixel.r < 100
-          g_max_y = y if y > g_max_y
-        elsif pixel.r > 150 && pixel.g < 100
-          r_min_y = y if y < r_min_y
-        end
-      end
-    end
-
-    matrix = app.find("offset_rebuild")
-    diagnosis = "sticky(green) max y #{g_max_y}; content(red) first y #{r_min_y}; " \
-                "matrix=#{matrix.try(&.absolute_bounds)}"
-    r_min_y.should_not eq(Int32::MAX), "no content cells rendered at all — #{diagnosis}"
-    offset_y = r_min_y - g_max_y - 1
+    matrix = app.find("offset_rebuild").not_nil!
+    top, x, last_green, first_red = offset_column_scan(renderer, matrix)
+    diagnosis = offset_diagnosis(top, x, last_green, first_red) + " (after rebuilds)"
+    last_green.should be >= top, "no sticky row in the content column — #{diagnosis}"
+    (top + OFFSET_BAND_BOTTOM - last_green).should be <= 8, diagnosis
+    # THE CLAIM: in this content column the first content row starts right at the band's bottom
+    # (its box starts there; Int32::MAX = no content at all in the column).
+    first_red.should be <= top + OFFSET_BAND_BOTTOM + 3, "content does not start right below the sticky band — #{diagnosis}"
+    offset_y = first_red - last_green - 1
     offset_y.should be <= 8, "content starts #{offset_y}px below the sticky band after rebuilds — #{diagnosis}"
   end
 end

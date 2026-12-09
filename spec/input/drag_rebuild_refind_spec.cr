@@ -3,8 +3,9 @@ require "../../src/crymble-ui"
 require "../../src/testing/test_renderer"
 
 # A REBUILD DURING A PRESS OR A DRAG hands the gesture to the widgets that replace the ones it began on -
-# the ones RECONCILE paired them with (by id, else by index and class), never merely the first widget whose
-# path matches. And a drag whose source a rebuild removes ends cleanly; one whose target it removes or
+# the ones RECONCILE paired them with, never merely the first widget whose path matches. Reconcile pairs each
+# old widget at most once: ids match ids in order, id-less widgets the id-less old ones in their order among
+# themselves (reconcile_pairs_once_spec holds the rule itself). And a drag whose source a rebuild removes ends cleanly; one whose target it removes or
 # replaces keeps an honest highlight. Each case names the mutation that turns it red.
 
 # A block that records releases as "<its parent's id>:<its index among its siblings>", and asks for a
@@ -12,7 +13,7 @@ require "../../src/testing/test_renderer"
 class ReleaseRecorder < CrymbleUI::Widget
   class_getter released = [] of String
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100.0, 40.0)
   end
 
@@ -55,7 +56,7 @@ class HoverTarget < CrymbleUI::Widget
     @@entered += 1
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(200.0, 60.0)
   end
 
@@ -70,7 +71,7 @@ end
 
 # Takes a drop zone's place and size, but takes no drop.
 class ZoneGap < CrymbleUI::Widget
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(200.0, 60.0)
   end
 
@@ -138,50 +139,51 @@ describe "a rebuild during a press re-finds what reconcile paired" do
     ReleaseRecorder.released.should eq(["column:1"])
   end
 
-  # Reconcile can pair one old widget twice: by id with a new sibling, then by index with the id-less one
-  # that took its place - or by index first, then by id. The id match is the widget either way. Mutations:
-  # the later pairing wins (this case); the first pairing wins (the next).
-  it "hands the release to the id-matched widget when reconcile paired the pressed one twice" do
+  # An id-less sibling takes the pressed widget's old place and an id'd one carries its id: the id match is the
+  # pressed widget, whichever comes first (this case: the id'd one first; the next: the id-less one first).
+  # Mutations: id-less widgets matched by absolute index; counterpart ignoring the recorded pairing.
+  it "hands the release to the id-matched widget when an id-less sibling takes its old place after it" do
     ReleaseRecorder.released.clear
     app, renderer = run([-> { CrymbleUI::Text.new("first").as(CrymbleUI::Widget) },
                          -> { ReleaseRecorder.new(id: "x").as(CrymbleUI::Widget) }])
     pressed = column(app)[1]
     at = pressed.viewport_bounds.center
-    app.parts = [-> { ReleaseRecorder.new(id: "x").as(CrymbleUI::Widget) }, # the pressed one, by id, first
+    app.parts = [-> { ReleaseRecorder.new(id: "x").as(CrymbleUI::Widget) }, # the pressed one, by its id, first
                  -> { ReleaseRecorder.new.as(CrymbleUI::Widget) }]           # an id-less one at its old index
     app.handle_mouse_down(at) # the press's rebuild builds the new parts
     app.handle_mouse_up(at)
     ReleaseRecorder.released.should eq(["column:0"])
   end
 
-  it "hands the release to the id-matched widget when the index pairing came first" do
+  # Mutation: counterpart ignoring the recorded pairing.
+  it "hands the release to the id-matched widget when an id-less sibling takes its old place before it" do
     ReleaseRecorder.released.clear
     app, renderer = run([-> { ReleaseRecorder.new(id: "x").as(CrymbleUI::Widget) }])
     at = column(app)[0].viewport_bounds.center
-    app.parts = [-> { ReleaseRecorder.new.as(CrymbleUI::Widget) },          # an id-less one at its old index
+    app.parts = [-> { ReleaseRecorder.new.as(CrymbleUI::Widget) },          # an id-less one in its old place
                  -> { ReleaseRecorder.new(id: "x").as(CrymbleUI::Widget) }] # the pressed one, by id, later
     app.handle_mouse_down(at)
     app.handle_mouse_up(at)
     ReleaseRecorder.released.should eq(["column:1"])
   end
 
-  # The id decision holds for what is INSIDE the double-paired widget too: its children are paired under
-  # both copies (by index), and the one under the id-matched copy is the pressed widget. Mutation: a child's
-  # pairing not following its parent's.
+  # The id decision holds for what is INSIDE that widget too: the widget inside the id-matched copy of its
+  # container is the pressed one, not the one inside the id-less copy that took the container's old place.
+  # Mutation: counterpart ignoring the recorded pairing.
   it "hands the release to the widget inside the id-matched copy of its container" do
     ReleaseRecorder.released.clear
     holder = ->(id : String?) { -> { CrymbleUI::VStack.new(id: id).tap(&.add_child(ReleaseRecorder.new)).as(CrymbleUI::Widget) } }
     app, renderer = run([holder.call("x")])
     at = column(app)[0].children[0].viewport_bounds.center
-    app.parts = [holder.call(nil), holder.call("x")] # an id-less copy at the old index, the id'd one after
+    app.parts = [holder.call(nil), holder.call("x")] # an id-less copy in the old place, the id'd one after
     app.handle_mouse_down(at)
     app.handle_mouse_up(at)
     ReleaseRecorder.released.should eq(["x:0"])
   end
 
-  # The id-matched copy of the container holds no counterpart of the pressed widget (the index copy does):
-  # the widget is gone - whichever order reconcile paired the container in. Mutation: counterpart answering a
-  # pairing made under a copy its container has since left.
+  # The id-matched copy of the container holds no counterpart of the pressed widget, and the id-less copy in its
+  # old place is not its container (an id'd old widget is never matched by position): the widget is gone.
+  # Mutations: an id'd old widget as a positional candidate; id-less widgets matched by absolute index.
   it "loses the press when the id-matched copy of its container has no counterpart for it" do
     ReleaseRecorder.released.clear
     holder = ->(id : String?, inside : Bool) {
@@ -189,14 +191,14 @@ describe "a rebuild during a press re-finds what reconcile paired" do
     }
     app, renderer = run([holder.call("x", true)])
     at = column(app)[0].children[0].viewport_bounds.center
-    app.parts = [holder.call(nil, true), holder.call("x", false)] # index copy first, holding a recorder
+    app.parts = [holder.call(nil, true), holder.call("x", false)] # an id-less copy first, holding a recorder
     app.handle_mouse_down(at)
     app.handle_mouse_up(at)
     ReleaseRecorder.released.should be_empty
   end
 
-  # The same one level deeper: the pressed widget's container is gone, so the widget is too - not left in
-  # the copy its container's container left. Mutation: counterpart checking only the immediate container.
+  # The same one level deeper: the pressed widget's container is gone, so the widget is too - not found in the
+  # id-less copy of its container's container. Mutations: as the case before.
   it "loses the press when a container above it has no counterpart in the id-matched copy" do
     ReleaseRecorder.released.clear
     outer = ->(id : String?, inside : Bool) {

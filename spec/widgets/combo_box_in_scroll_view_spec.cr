@@ -10,7 +10,7 @@ class ComboScrollFiller < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width, 50.0)
   end
 
@@ -42,7 +42,7 @@ describe "ComboBox inside a scrolled ScrollView" do
     app.root_widget = window
     renderer.render_frame(app)
 
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 100.0))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, 100.0)
     renderer.render_frame(app)
 
     painted = combo.viewport_bounds

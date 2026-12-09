@@ -2,14 +2,14 @@ require "../spec_helper"
 
 # HStack used to TOP-align children (y = padding), so a row mixing a short bare text()
 # label with a taller combo_box / button left the label riding high. A horizontal row
-# should cross-axis CENTER its children. (Expanded children stay at the top — they
-# typically fill or carry their own content.)
+# should cross-axis CENTER its children - every one, Expanded ones too, in its tallest child
+# (spec/layout/row_rule_spec.cr).
 private class FixedBox < CrymbleUI::Widget
   def initialize(@w : Float64, @h : Float64)
     super(id: nil)
   end
 
-  def measure(c : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(c : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@w, @h)
   end
 

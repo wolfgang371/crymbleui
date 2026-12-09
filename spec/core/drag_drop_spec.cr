@@ -18,7 +18,7 @@ class TestDraggableWidget < CrymbleUI::Widget
     CrymbleUI::TextDragData.new(@drag_data_value)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100, 50)
   end
 
@@ -52,7 +52,7 @@ class TestDropTarget < CrymbleUI::Widget
     @drop_position = position
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(200, 100)
   end
 
@@ -72,6 +72,15 @@ class RefusingDropTarget < TestDropTarget
   end
 end
 
+# A drop target that counts the drag's leaves.
+class LeaveCountingTarget < TestDropTarget
+  getter leaves = 0
+
+  def on_drag_leave(data : CrymbleUI::DragData)
+    @leaves += 1
+  end
+end
+
 # Simple concrete widget for testing (root container), laid out as a root always is - the drop
 # search starts from a hit test, which needs the root's bounds.
 class TestContainerWidget < CrymbleUI::Widget
@@ -80,7 +89,7 @@ class TestContainerWidget < CrymbleUI::Widget
     @bounds = CrymbleUI::Rect.new(0, 0, 800, 600)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(800, 600)
   end
 
@@ -297,6 +306,29 @@ describe CrymbleUI::DragManager do
       manager.state.phase.idle?.should be_true # else the next drag cannot start
     end
 
+    it "leaves the target it moves off for the next one: hovered no more, told once; the next one hovered" do
+      manager = CrymbleUI::DragManager.new
+      loose = CrymbleUI::BoxConstraints.loose(CrymbleUI::Size.new(800, 600))
+      draggable = TestDraggableWidget.new("hello")
+      draggable.perform_layout(loose, CrymbleUI::Vec2.new(10, 10))
+      first = LeaveCountingTarget.new
+      first.perform_layout(loose, CrymbleUI::Vec2.new(200, 200))
+      second = LeaveCountingTarget.new
+      second.perform_layout(loose, CrymbleUI::Vec2.new(200, 400))
+      root = TestContainerWidget.new
+      {draggable, first, second}.each { |w| root.add_child(w) }
+      manager.begin_drag_tracking(draggable, CrymbleUI::Vec2.new(20, 20))
+      manager.update_drag(CrymbleUI::Vec2.new(30, 30), root)
+      manager.update_drag(CrymbleUI::Vec2.new(250, 250), root)
+      manager.state.current_target.should eq(first) # instrument: over the first
+      manager.update_drag(CrymbleUI::Vec2.new(250, 450), root)
+      manager.state.current_target.should eq(second) # instrument: over the second
+      first.drag_hover?.should be_false
+      first.leaves.should eq(1)
+      second.drag_hover?.should be_true
+      second.leaves.should eq(0)
+    end
+
     it "rejects incompatible data types" do
       manager = CrymbleUI::DragManager.new
 
@@ -413,7 +445,7 @@ private class HookedDraggable < CrymbleUI::Widget
     @log << "end"
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100, 50)
   end
 

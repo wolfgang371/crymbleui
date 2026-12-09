@@ -49,6 +49,8 @@ front. The renderer, a frame capture (`SFMLRenderer#capture_composited_frame`), 
   VirtualMatrix sticky header cell is painted into the sticky band), else the nearest ancestor's layer. So what
   covers a widget covers the layers inside it: a grid's sticky header covers a scroll view nested in a cell, the
   scroll view's scrollbar included.
+  Dirty-marking follows the same rule (`propagate_to_layer`): a widget marks the layer that paints it, so a
+  checkbox nested in a sticky header cell marks the band - except a layer owner, which marks its own layer.
 - **z orders an owner's OWN layers only** (ScrollView: content 1 < sticky 2..4 < scrollbar 5; VirtualMatrix:
   content 1 < cursor band 2 < drag decal 3). What is painted into the content layer composites right after it,
   before the owner's next layer - a grid's cells' layers and its chrome under its cursor band.
@@ -68,7 +70,8 @@ front. The renderer, a frame capture (`SFMLRenderer#capture_composited_frame`), 
   order, while an owner's layers composite after everything painted into its X - an overlapping container would
   need an "owns a layer" tier.
 - **Re-ordering**: the renderer re-collects after a layout, and when `Layer.order_version` moved - bumped by a
-  WindowPanel, LayerBox or Popup z change (a raise re-orders without a layout).
+  WindowPanel, LayerBox or Popup z change (a raise re-orders without a layout) and by a layer joining or leaving the
+  registry (`Layer#register` / `#unregister`).
 - **Every layer has a place**: a layer owner painted into a layer no widget owns (a stale `render_layer`, on it or
   inherited from its cell) raises `CompositeOrderError` under `Layer.strict_nesting` (specs, checked builds); a
   release build places it under the nearest ancestor layer that IS in the tree and counts
@@ -97,23 +100,23 @@ class Layer
   property z_index : Int32           # Order among its OWNER's layers (higher = on top); see The Composite Order
   property bounds : Rect             # Position and size in window coordinates
   property opacity : Float64         # 0.0 - 1.0
-  property blend_mode : BlendMode
-  property background_color : Color  # For clearing buffer
+  property blend_mode : BlendMode    # PULLED from the owner (compute_blend_for_layer), else the value set
+  property background_color : Color  # For clearing buffer - PULLED from the owner (the theme), see below
 
   property backend : RenderBackend?  # Render target (texture)
   property parent : Layer?
   property children : Array(Layer)
   property widgets : Array(Widget)   # Widgets that render to this layer
 
-  property state : WidgetState       # Clean, NeedsRender, NeedsLayout
-  getter dirty_widgets : Set(Widget) # For selective rendering
+  getter? marked : Bool              # a pass is asked for (any mark); the pass ends it
+  property damage_record : DamageRecord?  # What the buffer was painted from - the next pass diffs against it
 end
 ```
 
 **Layer Responsibilities:**
 1. **Own a render target** (texture/framebuffer) to cache rendering
 2. **Track which widgets** render to this layer
-3. **Track dirty widgets** for selective rendering
+3. **Hold the damage record** its buffer was painted from (each painting widget's span, shown part, primitives)
 4. **Provide background color** for clearing (instead of rendering FillRect)
 5. **Maintain bounds** for positioning during composite
 
@@ -133,9 +136,9 @@ Every frame goes through exactly 3 phases:
                    │
 ┌──────────────────▼──────────────────────────────┐
 │  PHASE 2: RENDER                                │
-│  - Generate primitives for dirty widgets        │
-│  - Render primitives to layer backends          │
-│  - Performance: O(dirty) - only changed widgets │
+│  - Diff each due layer against its record       │
+│  - Clear + repaint only the damage rects        │
+│  - Performance: O(walk) + O(damage) painted     │
 │  - Triggered by: content changes, layout changes│
 │  - NOT triggered by: layer position changes     │
 └──────────────────┬──────────────────────────────┘
@@ -173,9 +176,9 @@ LAYOUT Phase:     O(n) where n = total widgets
                   - EXPENSIVE with many widgets
                   - Example: 400 buttons = 76ms
 
-RENDER Phase:     O(dirty) where dirty = changed widgets
-                  - Only renders widgets marked dirty
-                  - Selective rendering optimization
+RENDER Phase:     O(walk) + O(damage)
+                  - One walk of each due layer builds its record
+                  - Paints only what meets a damage rect
                   - Example: 1 button = 0.2ms, not 400!
 
 COMPOSITE Phase:  O(layers) where layers = # of layer objects
@@ -227,7 +230,7 @@ With layer caching (current):
 **Scenario 2: Button Hover (1 button changes)**
 ```
   Layout:    0ms    (no size change)
-  Render:    0.2ms  (1 button = 1 dirty widget)
+  Render:    0.2ms  (1 button's rect is the damage)
   Composite: 0.1ms
   TOTAL:     0.3ms  ← Smooth!
 ```
@@ -235,7 +238,7 @@ With layer caching (current):
 **Scenario 3: Panel Resize**
 ```
   Layout:    76ms   (must recalculate 400 button positions)
-  Render:    154ms  (full render after layout)
+  Render:    154ms  (every span moved: the whole layer is damage)
   Composite: 0.1ms
   TOTAL:     230ms  ← Acceptable for resize (one-time)
 ```
@@ -323,18 +326,22 @@ Window (dirty via propagation)
 
 ### Layer-Owning Widgets
 
-Widgets with their own layers (Popup, MenuBar) override `can_skip_layout?` to always return `false`:
+Widgets with their own layers (Popup, MenuBar, WindowPanel, ScrollView, ...) never skip their layout once they hold
+their layer - the `LayerOwner` mixin says so, for all of them:
 
 ```crystal
-class Popup < Widget
+module LayerOwner
   protected def can_skip_layout?(constraints : BoxConstraints) : Bool
-    return false if @internal_layer  # Never skip - layer.bounds must sync
+    return false if layer # never skip while it holds its layer
     super
   end
 end
 ```
 
-**Why**: These widgets update `layer.bounds` in `perform_layout`. If layout is skipped but `@bounds` is updated (position change), `layer.bounds` becomes out of sync, causing rendering at wrong coordinates.
+**Why**: the layer's bounds are pulled (`compute_bounds_for_layer`), but `perform_layout` also populates
+`layer.widgets`, syncs the layer's z-index after a reconcile and updates layer-specific state (scroll offsets, cache
+extent); skipped, they go stale. A Popup also places itself there (see "Coordinate Systems", popups), so a popup is
+placed on every layout of the window.
 
 ### Self-Positioning Widgets
 
@@ -391,7 +398,7 @@ The state machine that controls rendering:
 ```crystal
 enum WidgetState
   Clean         # No changes, skip rendering
-  NeedsRender   # Content changed, selective render
+  NeedsRender   # Content changed: the layer's next pass repaints its damage
   NeedsLayout   # Size/structure changed, full layout + render
 end
 ```
@@ -414,30 +421,28 @@ the widget for re-render. The author never wires this up, and the edge cannot be
 the value is what declares it.
 
 `mark_needs_render` survives only as a **structural** signal — for state that is not paint content expressed
-as a `Source`: `visible`/`enabled`/`focus_highlighted`, drag/reflow transitions, and the like. It still does
-the layer bookkeeping below (add to `dirty_widgets`), but it is no longer the channel for "the color/text
-changed."
+as a `Source`: `visible`/`enabled`/`focus_highlighted`, drag/reflow transitions, and the like. It still
+requests a pass of the layer below, but it is no longer the channel for "the color/text changed."
 
 ```crystal
 # Structural re-render request (NOT used for ordinary content changes anymore)
 widget.mark_needs_render
   → widget.state = WidgetState::NeedsRender
-  → widget.layer.mark_needs_render(widget)  # Add to dirty_widgets
-  → widget.layer.state = WidgetState::NeedsRender
+  → widget.layer.mark_needs_render  # Requests a pass; nothing is named - the pass diffs its record
 
 widget.mark_needs_layout
   → widget.state = WidgetState::NeedsLayout
   → widget.invalidate_last_constraints  # Force re-layout even if constraints unchanged
   → widget.parent.mark_needs_layout  # Propagate WITHIN layer only (stops at layer boundary)
-  → widget.layer.mark_needs_layout
-  → widget.layer.dirty_widgets.clear  # Full render needed
-  → widget.layer.state = WidgetState::NeedsLayout
+  → widget.layer.mark_needs_layout  # A pass, and a pending resize move dropped
   → DOES NOT propagate to parent layers  # Layout is confined to single layer
 ```
 
-> Layout stays an imperative pass (not a pull node), so a field that affects size/position still pokes
-> `mark_needs_layout` explicitly — via the `reactive_property ... layout: true` setter. Only *render*
-> invalidation moved to auto-capture.
+> Layout stays an imperative pass (not a pull node), but its input is captured too: a `reactive_property` read by
+> a `measure` registers the widget as a layout reader, and a write re-lays out only what the change reaches - the
+> widget, and its askers while an answer moved (docs/RENDERING_LAWS.md, "A layout input change"). A structural
+> change (a child added or removed, a zoom) still marks `mark_needs_layout`, which walks up to the first relayout
+> boundary (a widget laid out with `parent_uses_size: false`), else to the root.
 
 **Layout Scope and Isolation (as of 2025-11-30)**
 
@@ -459,7 +464,7 @@ Window (owns root layer)
 CPUMonitor.mark_needs_layout
   → LayerBox.mark_needs_layout  # Propagates to parent
   → STOPS (LayerBox owns a layer - boundary reached)
-  → Overlay layer marked NeedsLayout
+  → Overlay layer marked for a pass
   → Root layer unaffected ✓
 
 # Performance: O(overlay widgets) not O(all widgets)
@@ -476,9 +481,8 @@ CPUMonitor.mark_needs_layout
 
 Rendering changes, like layout changes, are **confined to a single layer** and do NOT propagate across layer boundaries:
 
-- `Widget.mark_needs_render` marks the widget dirty within its layer
-- `Layer.mark_needs_render(widget)` adds widget to dirty set - does NOT notify parent
-- `Layer.mark_needs_full_render` empties the dirty set and requests a render - a full one only for a render that ignores the set (a first render, a blit plan); a later mark narrows it to that widget, so a repaint that must survive is `mark_needs_clear_and_render`. Does NOT propagate to parent
+- `Widget.mark_needs_render` requests a pass of the layer that paints it
+- `Layer.mark_needs_render` requests a pass, naming nothing (the pass diffs its record against every widget); a repaint of the WHOLE layer is `mark_needs_clear_and_render` (needs_clear: the record is not trusted). Does NOT notify the parent layer
 - This isolation prevents expensive cascading re-renders up the layer tree
 
 **Architecture: Independent Layer Rendering**
@@ -493,16 +497,16 @@ Each layer is an independent render target:
 **Example: Button hover in WindowPanel**
 ```
 Button hover in panel
-→ Panel layer marks button dirty (adds to dirty_widgets)
-→ Panel re-renders ONLY the button (selective render)
+→ Panel layer needs a pass (the button's primitives version moved)
+→ Its damage repaint finds the button's rect changed, clears it, repaints what meets it
 → NO notification to Window layer (parent)
 → Compositor blits Window layer (unchanged) + Panel layer (updated)
 ```
 
 **Why parent notification is NOT needed:**
 
-- Each layer maintains its own cached texture
-- When a child layer changes, it just re-renders itself
+- Each layer maintains its own buffer
+- When a child layer changes, it repaints its own damage
 - Parent layer's texture stays unchanged
 - Compositor always runs and blits all layers together
 - Transparency works at composite time (lower layers show through)
@@ -589,13 +593,11 @@ layer.bounds = Rect.new(
 
 ### Why Overlay Layers?
 
-**Problem:** If drop zones changed background color on hover:
-- Parent color change invalidates children's background cache
-- Children would re-capture stale backgrounds from SFML RenderTexture
-- Result: visual glitches, O(n) re-render on every hover
+**Problem:** If drop zones changed background color on hover, every hover would repaint the zone and everything
+on it (a parent's damage repaints its children with it) - O(subtree) per hover.
 
 **Solution:** Overlay layer with opacity:
-- Drop zone background stays static (no cache invalidation)
+- Drop zone background stays static (nothing on its layer changes)
 - `HighlightWidget` renders on separate layer at 40% opacity
 - `layer.opacity` applied during compositing (`sfml_renderer.cr` lines 298-300 for standard layers, lines 376-378 for viewport-cache layers)
 - Result: O(1) visual feedback, no widget cache touched
@@ -626,82 +628,134 @@ Override in `DropTarget` implementations:
 - `highlight_color : Color` - Overlay color (default: blue)
 - `highlight_opacity : Float64` - Overlay opacity 0.0-1.0 (default: 0.4)
 
-## Selective Rendering
+## Damage Repaint
 
-The optimization that makes large UIs fast:
+### The record and the diff (every layer)
 
-### Full Render vs Selective Render
+A layer keeps a record of what its buffer holds - each painting widget's span, version and primitives - and
+each pass compares the widgets with it. Where they differ (a widget moved, appeared, left, or draws something else) is
+damage: those rects are cleared and the widgets meeting them repainted parent-first from their cached primitives,
+each clipped to its parent. Nothing is captured, nothing is blitted: a hover costs no surface, no copy and no
+readback (the GPU ledger, `GpuWork`). The walk that
+diffs visits every widget of the layer once; the walk that paints visits only what the damage meets. Because the
+record is compared by value, a rebuild that creates fresh instances repaints only what they draw differently, and
+after a rebuild every layer is only asked for a pass (`mark_active_layers`). The rules, with their
+enforcing symbols: RENDERING_LAWS.md, "A layer repaints damage". It is the one render path - every layer of every
+owner: window content, panels, popups, a ScrollView's content layer (a matrix's chrome view's holds no widget;
+asserted under `-Dverify_bounds`), sticky bands and scrollbar layer, a VirtualMatrix's content layer and overlays.
+No widget keeps a surface: every surface is held by a live holder (a registered layer, a renderer's window, the
+copy_within scratch) or released (the surface census, `src/rendering/surface_census.cr`, armed around every spec
+example).
+
+**The owner's flush runs before the gate.** `LayerRenderer#render_all_layers` runs an owner's `pre_render_flush`
+once per frame, at the turn of its first layer and BEFORE that layer's gate (covered or not); the flush checks its own
+state and returns false at once when nothing changed (an idle owner costs nothing), true when it ran work. No pass
+flushes. The flush's marks - a matrix's held ink, deferred thumb scroll, sticky pass, fit; a
+panel's coalesced resize relayout - so reach the gates of the owner's layers. `Layer.order_version` is sampled before
+the flush and compared at the TAIL of every turn, whichever branch it took (pass, gate skip, hidden skip): a flush
+that created layers has the list re-collected (new layers prepared, occlusion re-decided) before the next turn, the
+last turn's included. Work a later owner's flush queues for an owner that already flushed waits for the next frame,
+which its marks wake: an owner's flush moves only what comes after it (`-Dverify_bounds`' turn-region check).
+
+**Pairing.** A pass pairs each widget with its entry of the pass before by its place in the layer's tree; for the
+layer's top-level widgets the key is the owner's (`Widget#damage_key(child, index)`, by default the index). A
+VirtualMatrix keys a content cell by the {row, col} of its merged region's canonical top-left (`@damage_keys`), so a
+scroll repaints only the cells that entered or left; a miss falls back to the index and is counted. Its chrome
+widgets (the rulers on the bands, the one widget of each overlay layer) pair by role, `(1 << 62) | role`
+(`chrome_role_key`); a ScrollView itself on its scrollbar layer pairs by index.
+
+**A VirtualMatrix's overlays are derived.** Its cursor and drag overlay widgets are `CachePolicy::Dynamic`: each one's
+primitives node captures every input as a Source (the line and scroll Sources, cursor, flash phase, drag state,
+highlight delta, theme, the caret and highlight digest the grid polls at the head of its `pre_render_flush`, and the
+host's signal counters). Nothing marks them; a change re-derives the node, its enqueue wakes the frame, and the diff
+repaints the band the overlay left and the one it drew. RENDERING_LAWS.md, "A VirtualMatrix's overlays are DERIVED".
+
+
+**A scrolling content layer** (a ScrollView's, `viewport_cache`) repaints damage in its oversized BUFFER: the buffer
+is viewport + 2 x cache_extent and holds content space from `buffer_origin` on, so every span is `paint_span` less
+the whole-pixel origin (`LayerRenderer#damage_buffer`, the one helper that owns this case). A wheel step that stays
+inside the buffer runs NO pass: the composite samples the buffer at the new `scroll_offset - buffer_origin`. The
+scroll-only gate that makes this so: `Layer#scroll_offset=` marks no damage layer, the body gate
+(`Layer#viewport_body_stale?`) compares a scroll-free content version and asks `viewport_fits_buffer?`, and a
+ScrollView's own render enqueue (its scrollbar chrome) goes to its scrollbar layer, not its content layer. When the
+viewport leaves the buffer, the pass RECENTERS it: the buffer's pixels MOVE by the origin's change
+(`RenderBackend#copy_within`), the record moves with them, and only the strips the move uncovered are damage; a jump
+of at least the buffer is whole damage. A pass still visits every widget of the layer once (the diff), O(content), as
+a panel's does. A VirtualMatrix's LINE RESIZE moves the buffer past the line the same way (`ResizeShift`, consumed by
+`damage_buffer` on every exit: moved on a trusted record with neither a reset nor a recenter - the region past the
+line's old trailing edge by the delta, the record's entries there with it, the line and the uncovered strip repainted
+- else dropped, and the diff repaints the moved cells).
+
+**The move's scratch** (CrSFMLBackend). A GPU texture cannot be drawn into itself, so `copy_within` goes through a
+scratch render texture: the buffer drawn into it shifted, then drawn back clipped to the destination - two
+full-texture blits, never a partial `texture_rect` sample (whose bottom-up FBO texture needs a flip). Its lifetime:
+ONE per process (`CrSFMLBackend.move_scratch`), not one per backend - render textures are what SFML's GL-context
+failure grows with; made on the first move and grown, never shrunk, each dimension on its own - so it ends as the
+largest WIDTH by the largest HEIGHT of any buffer moved (a 4000 x 300 buffer and a 300 x 4000 one leave a
+4000 x 4000 scratch). A content buffer is its viewport + 2 x cache_extent (200 px) per axis, so the scratch is
+bounded by (widest viewport + 200) x (tallest viewport + 200) x 4 bytes - about 11 MB for viewports up to a full-HD
+window; kept until the
+process ends (a backend's dispose does not release it - an equal-sized survivor would only make it again); one it
+outgrew is destroyed through the reaper (`drain_reaper`, at the frame boundary). A bare render texture - SFML's means
+to a move, which the move's definition already counts (`GpuWork.note_move_submissions`): no backend, no surface. It is drawn only
+inside a move, on the render thread, and is a render texture with SFML's context of its own, so no window owns it:
+a window closing does not take it along. The web flavour's move is crymble.js' self-copy through its one scratch
+canvas (grown, never shrunk); headless, a row memmove.
+
+### Whole damage
 
 ```crystal
-def render_layer(layer : Layer)
-  full_render = layer.first_render? || layer.state == WidgetState::NeedsLayout
-
-  if full_render
-    # O(n): Traverse entire widget tree recursively
-    backend.clear(layer.background_color)  # Clear to background
-    layer.widgets.each do |widget|
-      render_widget_to_backend(widget, layer, backend, full_render)
-    end
-  else
-    # O(dirty): Only render specific dirty widgets
-    layer.dirty_widgets.each do |dirty_widget|
-      render_single_widget(dirty_widget, backend)
-    end
+def render_damage(layer : Layer, backend : RenderBackend)
+  entries = record_damage_entries(layer, ...)       # one walk: each painting widget, its span, what it shows
+  damage = if record.nil? || !record_trusted?(record, layer, backend)
+             [whole]                                # the buffer is not what the record describes
+           else
+             damage_between(record, entries, extent) # where the record and the widgets now differ
+           end
+  merge_damage(damage, whole).each do |rect|
+    backend.clear_region(rect, layer.background_color)
+    paint_damage(entries, rect, layer, backend)     # parent-first, each within what it shows
   end
-
-  layer.clear_render_state  # Mark clean, clear dirty list
+  layer.damage_record = DamageRecord.new(backend, layer.background_color, extent, entries, ...)
 end
 ```
 
-### Dirty Widget Tracking
+The WHOLE layer is damage when the record cannot be trusted (`LayerRenderer#record_trusted?`): no record (a first
+pass, a new surface), another surface than the one it describes, another background than it was painted on, or a
+requested clear (`needs_clear`, `mark_needs_clear_and_render`). The layer background is pulled live from its owner
+(`compute_background_for_layer`) and read outside any capture, so a `Theme.set` marks nothing for it:
+`Layer#background_stale?` compares it by value with the record's - the first term of `needs_render?` - and the pass's
+`record_trusted?` turns it into whole damage. The render trigger sees it through `content_rev`'s monotone
+`@background_rev` (RENDERING_LAWS.md, "Buffers and caches").
 
-```crystal
-class Layer
-  getter dirty_widgets : Set(Widget)
-
-  def mark_needs_render(widget : Widget)
-    @state = WidgetState::NeedsRender if @state == WidgetState::Clean
-    @dirty_widgets << widget
-  end
-
-  def mark_needs_layout
-    @state = WidgetState::NeedsLayout
-    @dirty_widgets.clear  # a layout is a full render anyway
-  end
-end
-```
-
-**Key Insight**: a selective frame renders exactly the widgets in `dirty_widgets`; a full render (NeedsLayout, a
-first render, `needs_clear`) ignores the set. An empty set never means "all": a later `mark_needs_render` makes it
-just that widget. A repaint that must survive later marks is `needs_clear` - which is how a layer covered while it needed a render repaints in full when revealed (its set
-is emptied while covered, so it cannot pin discarded widgets).
+A layer keeps no set of dirty widgets: `Layer#mark_needs_render` names no widget, it only requests a pass,
+and the pass diffs the record against EVERY widget. So no mark can be lost - a layer covered while it needed a pass
+diffs everything when it is revealed - and a parent's damage repaints its children with it (they are painted after
+it in every damage rect: RENDERING_LAWS, "A parent that repaints takes its children with it").
 
 ### The Version-Keyed Fast Path
 
-Before any of the above runs, a per-widget **version gate** decides whether a widget needs to be visited at
-all. Each widget exposes a primitives version (the fold of its cached node's `local_rev` plus the versions of
-every dependency it auto-captured, plus a `slot_rev` for its cache slot). A widget whose version is unchanged
-since it was last rendered is skipped outright — no `to_primitives`, no blit. This is the render-side
-counterpart of the frame trigger described in `REACTIVITY.md`: identity by version, never by deep comparison.
-`dirty_widgets` is still consulted for non-`viewport_cache` layers, but the version gate is the authority on
-*whether the work is actually needed*; an unchanged widget in the dirty set still costs nothing.
+Inside the diff, a per-widget **version gate** decides whether a widget is damage at all. Each widget exposes a primitives version (its cached node's version TOKEN - a new one whenever the fold of its
+`local_rev` and every auto-captured dependency moves, and on every recompute; REACTIVITY.md). A widget whose
+version is unchanged
+since the last pass (same object, same span, same shown part, same foreground) is no damage: no `to_primitives`, no
+paint - its cached primitives are drawn again only where another widget's damage rect meets it. This is the
+render-side counterpart of the frame trigger described in `REACTIVITY.md`: identity by version, never by deep
+comparison (a rebuild's NEW instance is compared by its primitives' value, since its version is its own).
 
-### viewport_cache Layers: the Pull / SlotBuffer Model
+### viewport_cache Layers: the Body Gate
 
-`viewport_cache` layers (the VirtualMatrix viewport) do **not** use the `dirty_widgets` set. They run a
-**pull, visit-all-visible** model: each frame the renderer walks every currently-visible cell, and for each
-one compares its version against the version recorded in the slot it occupies in the buffer (`slot_rev`). A
-cell whose version matches its slot is **slot-skipped** — its cached pixels are already correct and stay put.
-Only cells whose version moved (a value edit) are re-rendered into their slot. Scrolling is mostly *spatial
-coherence* (re-blit the buffer at a new offset; slots keep their versions), distinct from a value edit which
-is *dependency freshness* — see the "two orthogonal axes" section of `REACTIVITY.md`. This keeps a scrolling
-or idle matrix at near-zero render work while still catching a single edited cell.
+A `viewport_cache` layer (a ScrollView's content, a VirtualMatrix's content) repaints damage in its buffer (above): a
+pass diffs every widget against the record and repaints only what changed; scrolling is *spatial coherence* (the
+composite resamples the buffer, a recenter moves it), distinct from a value edit, which is *dependency freshness* -
+see the "two orthogonal axes" section of `REACTIVITY.md`.
 
-**Layer-level gate (above the per-slot pull).** The visit-all-visible pass is itself O(visible) — cheap per
-cell, but not free when a maximized matrix is dragged and a frame fires per mouse-move. So a `viewport_cache`
-layer runs the pass **only when its content could have changed**: `Layer#viewport_body_stale?` gates it on a
-per-layer version, `content_rev` (= `scroll_rev + clear_rev + render_rev + Σ visible-widget `primitives_version``) plus the
-push flags (`needs_render?`/`needs_clear`), a pending resize `resize_shift`, and `size_changed?`. Crucially it
+**Layer-level gate.** The diff pass is itself O(content) — cheap per cell, but not free when a maximized matrix is
+dragged and a frame fires per mouse-move. So a `viewport_cache` layer runs the pass **only when its content could
+have changed**: `Layer#viewport_body_stale?` gates it on a per-layer scroll-free version (`content_rev` less
+`scroll_rev`: `clear_rev + render_rev + background_rev + Σ widget `primitives_version``) plus the push flags
+(`needs_render?`/`needs_clear` - a resize move marks its layer), `size_changed?`, and whether the viewport still fits
+the buffer at its origin (a recenter due). Crucially it
 **excludes `position_rev`**: a WindowPanel *drag* bumps only the layer's composite position, and the
 unconditional composite already re-blits the cached buffer at the pulled `bounds` (`compute_bounds_for_layer` →
 `absolute_bounds`, live parent chain, less the enclosing scroll). So a position-only frame skips the whole pass — the matrix drags as a
@@ -713,8 +767,9 @@ and gate cannot drift; the stamp of "what was last rendered" lives in `clear_ren
 > changes move a *version* (as the RULE below already requires). Two concrete traps:
 > - A `CachePolicy::Never` widget that repaints on an external clock (its `primitives_version` does **not**
 >   move per frame) placed **directly on a `viewport_cache` layer** would freeze between content changes.
->   Today none exist there (the cursor-overlay and rulers live on their own non-`viewport_cache` layers); a
->   future one must force `needs_render?` on its layer each tick, or live on a non-`viewport_cache` layer.
+>   Today none exist there (the drag ghosts are the only Never widgets, on their own layer; a grid's cursor
+>   overlay is Dynamic and derived, its flash a Source); a future one must force `needs_render?` on its layer
+>   each tick, or live on a non-`viewport_cache` layer.
 > - A `MatrixAdapter` whose `start_frame`/`cell_read` change-poll is the **only** notice of a value change
 >   (a derived / background-recomputed cell with no version bump) is polled only on a content-rendering
 >   frame, so its change-flash is deferred across a pure drag until release. Embrace's flashes are
@@ -731,67 +786,27 @@ section is the single "what invalidates what" reference, so a widget author pick
 
 | Cache | Holds | Owned by |
 |-------|-------|----------|
-| **A1 primitives** (`@cached_primitives` / primitives node) | the widget's DrawPrimitives at (0,0) origin | every widget |
-| **A2 widget texture** (`widget_backend`) | the rasterized widget | every rendered widget **except** a `tiled_cells` layer's cells (see Direct-to-layer below) |
-| **A3 background** (`background_backend`) | the layer pixels behind the widget, memorized | every rendered widget (same exception) |
-| **A4 slot buffer** | rasterized visible cells, one per buffer slot | `viewport_cache` layers (VirtualMatrix, ScrollView content) |
-| **A5 layer texture** | the composited layer | layer-owning widgets |
+| **A1 primitives** (the primitives node) | the widget's DrawPrimitives at (0,0) origin | every widget |
+| **A2 damage record** (`Layer#damage_record`) | what a layer's buffer holds: each painting widget's span, shown part, version, primitives | every layer |
+| **A3 layer texture** | the composited layer | layer-owning widgets |
 
-### Direct-to-layer render (`tiled_cells` layers)
-
-A `viewport_cache` layer whose top-level widgets form a **grid of tiling cells** — adjacent, gaps filled by
-grid lines, over a uniform background — sets `layer.tiled_cells = true` (VirtualMatrix does this on its
-content layer). On a full render of such a layer (`buffer_just_cleared`), each cell's primitives are drawn
-**directly into the layer buffer** via `execute_primitive_with_offset` — skipping the per-cell `widget_backend`
-entirely: no texture allocation, no background capture/restore (invariants f/h), no per-cell blit. The buffer
-is the single source of truth, so the pixels are identical to the texture path (any device-pixel edge a cell
-leaves uncovered is a tiling neighbour, a grid line, or the just-cleared uniform bg). This is the measured
-DnD-reconfigure win (~130 texture allocs+blits → 0). The cell is left in the clean state {no `widget_backend`,
-no `background_backend`, `slot` stamped at its buffer position}, so it costs zero GPU texture memory.
-
-**Validity is the slot, not the texture.** Because a direct-rendered cell has no `widget_backend`, the
-scroll-skip and blit-shift paths key off the **slot** (`slot_rev` = `primitives_version`, `slot_buffer_pos` =
-buffer position) rather than texture existence: a cell is skipped when `slot_fresh?` (content + position
-unchanged), and the blit-shift moves each cell's slot in lockstep with the pixels it translates
-(`shift_slot`), so a scroll skips the still-valid cells with no re-render. Only a genuinely reflowed or
-newly-exposed cell (stale/absent slot) re-renders. Non-tiling `viewport_cache` content (a ScrollView's spaced
-list, a ComboBox popup) leaves cell edges exposed over the layer bg, so it stays on the per-cell texture path.
-
-> **Testing note:** a direct-rendered cell has no `widget_backend`, so "did this cell paint?" is the
-> renderer's per-frame **disposition** (`widget_disposition(cell)` → `:rendered`/`:blitted`/`:skipped` =
-> painted; `nil` = culled), or a `get_pixel` on the **layer buffer** — never `widget_backend` presence.
+> **Testing note:** a widget keeps no surface, so "did this cell paint?" is a `get_pixel` on the **layer buffer**
+> or the window, or its entry in the layer's damage record. The renderer's per-frame **disposition**
+> (`widget_disposition(cell)` → `:rendered`; `nil` = not painted this frame) is recorded where a damage pass draws
+> a widget's primitives - so it says "a damage rect met it", not "it is on screen".
 >
-> **LAW — assert viewport-cache RE-RENDER via the disposition oracle, NOT pixels.** For any test of
-> whether a viewport-cache body *re-rendered* (collapse→re-expand, grow-ghost, reflow), use
-> `widget_disposition` (`nil` = the cell was dropped — the bug), NEVER a pixel assertion. The headless
-> `TestRenderBackend` is a plain pixel array that **retains** stale content, whereas a real SFML
-> `RenderTexture` **blanks** a culled/un-repainted buffer — so a pixel assertion is a **false green**
-> headless (the bug is invisible). The disposition is deterministic and backend-agnostic. (A pixel
-> `get_pixel` is fine for a *within-frame* paint check, e.g. border parity above — just not for
-> re-render-after-cull correctness.) An "unavailable pixel" fault on the test backend was considered and
-> rejected: a collapse drops individual *cells*, not the layer (`valid_layer_dimensions?` stays true),
-> so a correct fault would just re-derive the disposition oracle.
+> **Re-render after a cull.** The pixels are the oracle: a cell that left the record has its old rect repainted
+> as background on every backend, so a dropped cell shows - compare the window against a fresh render.
 >
-> **Border pixel-parity:** the direct path draws a cell's primitives at a *buffer offset*, whereas the texture
-> path draws them widget-local at (0,0), so a border must render identically either way. It now does
-> **unconditionally**, because neither path skips anything: `draw_rect` draws all four edges INSIDE bounds,
-> which is the shape `CrSFMLBackend#draw_rect` produces (four filled rects). An edge on the clip boundary is
-> inside the scissor and IS drawn; an edge genuinely outside is removed by the ordinary clip.
+> **Border pixel-parity:** a damage pass draws a cell's primitives at a *buffer offset*, the cv oracle's fresh
+> render likewise, so a border must render the same at any offset. It does, because nothing skips an edge:
+> `draw_rect` draws all four edges INSIDE bounds, which is the shape `CrSFMLBackend#draw_rect` produces (four
+> filled rects). An edge on the clip boundary is inside the scissor and IS drawn; an edge genuinely outside is
+> removed by the ordinary clip.
 >
-> It used to simulate SFML's **centred** `outline_thickness` and skip the leftmost column / topmost row at a
-> clip edge. Production replaced that outline with filled rects in 2025-12 (fixing sub-pixel artifacts at
-> fractional zoom), so the simulation modelled an abandoned behaviour for eight months — that, not a parity
-> defect, is why it went. For the record: the clip-relative keying **did** deliver the cell parity it claimed.
-> The cell clip's origin IS the primitive offset (both are `layer_local_x/y`), so the skip test reduced to
-> `bounds.x <= 0` — bit-identical to the widget-backend path, whose clip origin is 0. What it did NOT cover is
-> the general case: the two paths agreed only where the clip origin equalled the primitive offset, so a border
-> at widget-local 0 inside a widget at a non-zero layer offset skipped on one path and not the other.
->
-> Still divergent, recorded rather than fixed here: the instrument ignores `draw_rect`'s `width` (always 1px)
-> where production honours thickness — live at `drag_manager.cr:49`, which asks for 2.0; and
-> `SFMLRenderer#execute_primitive`'s DrawRect arm still uses a centred outline, so the instrument matches
-> production on the layer path and not on the direct-to-window overlay path (latent: no DrawRect currently
-> reaches `overlay_primitives`).
+> Its edges are fills: the headless `draw_rect` paints its four edges as four `fill_rect`s, `width` thick (centre
+> coverage, as every fill), as CrSFMLBackend and the web backend do; a window-direct DrawRect draws through the same
+> backend op (one dispatcher, `RenderBackend#execute_primitive`).
 
 ### Two kinds of signal — and the trap
 
@@ -803,21 +818,19 @@ There are exactly two ways to mark a cache stale, and they are **not** interchan
   rebuild; the global `theme_rev` counter was deleted). It is a *value*, so it survives until the widget is
   actually re-rendered. You raise it by **reading a `reactive_property` getter in `to_primitives`**
   (content/theme/zoom auto-capture → content_rev) or by **`mark_needs_layout`** (size/structure → layout_rev).
-- **TRANSIENT — a dirty flag.** `mark_needs_render(widget)` adds the widget to its layer's `dirty_widgets`
-  set, which is **swept Clean every frame by `clear_render_state`**.
+- **TRANSIENT — a render request.** `Layer#mark_needs_render` requests a pass of the widget's layer (its mark
+  is **swept by `clear_render_state` at the pass's end**); it keeps no set of widgets.
 
-**THE TRAP.** A `viewport_cache` layer does **not consult `dirty_widgets` at all** — it re-evaluates every
-visible cell each frame and **slot-skips** any whose `primitives_version` still matches its slot's `slot_rev`
-(`slot_rev_matches?`). So a transient `mark_needs_render` on a viewport_cache *child* is **silently dropped**:
-the flag is swept Clean before the visit-all-visible pass runs, and the pass never looks at it anyway. The
-cell keeps its stale slot pixels.
+**THE TRAP.** The pass diffs every widget against the record and repaints only an entry whose version,
+primitives, foreground or span changed. So a transient `mark_needs_render` that moves no version and changes no
+output is **silently dropped**: the pass runs, and finds nothing to repaint. The widget keeps its stale pixels.
 
-> **RULE:** an *appearance* change for anything inside a `viewport_cache` layer must move a **version**
-> (`primitive_cache_rev`) — express it as a `reactive_property` read in `to_primitives`, or as
+> **RULE:** an *appearance* change for anything on a layer (a VirtualMatrix's content among them) must
+> move a **version** (`primitive_cache_rev`) — express it as a `reactive_property` read in `to_primitives`, or as
 > `mark_needs_layout` for size. Never rely on `mark_needs_render` alone there.
 >
 > *Worked example:* a grid cell's selection highlight toggled via `mark_needs_render` repainted fine in a
-> normal panel but never updated in the matrix viewport — the version-gated pull path ignored the dirty flag.
+> normal panel but never updated in the matrix viewport — the version-gated diff ignored the request.
 > Routing the highlight through a versioned (reactive) field fixed it.
 
 ### What invalidates what
@@ -826,20 +839,20 @@ cell keeps its stale slot pixels.
 |--------------|-------|---------|------|
 | paint content (color, text, …) | read a `reactive_property` getter in `to_primitives` | content_rev — **persistent** | O(1) re-render |
 | theme / zoom | *(automatic)* `Theme.theme_rev` / `FontSizing.zoom_*` | theme_rev / zoom_rev — **persistent** | O(visible) |
-| structural state not backed by a `Source` (focus highlight, drag/reflow) | `mark_needs_render` | `dirty_widgets` — **transient, non-`viewport_cache` only** | O(1) |
-| size / structure | `mark_needs_layout` (or a `reactive_property … layout: true`) | layout_rev — **persistent** | O(n) layout |
+| a layer's background (`Layer#background_color`, pulled: a theme swap, `background_color=`) | *(automatic)* `Layer#background_stale?` compares it with what the buffer was painted on | the gate's first term (`needs_render?`) + content_rev's `@background_rev` — **persistent** | O(layer): whole damage |
+| structural state not backed by a `Source` (focus highlight, drag/reflow) | `mark_needs_render` | a pass request — **transient**: repaints only output that changed | O(walk) |
+| a field a measure reads (`reactive_property`) | *(automatic)* its layout readers are told | layout_rev of each widget re-laid out — **persistent** | O(what moved): the widget, its askers while an answer moved |
+| structure | `mark_needs_layout` | layout_rev — **persistent** | O(n) layout |
 | position only (drag) | set `layer.bounds` | composite | O(layers) |
 | widget hidden / collapsed | `zero_bounds!` | releases the cache | O(subtree) |
-| DSL rebuild (`app.rebuild`) | — | per-layer **content-staleness**: after layout repopulates `layer.widgets`, the renderer's `assess_rebuild_staleness` marks `mark_needs_clear_and_render` ONLY on a non-overlay / non-`viewport_cache` layer whose `{path_id, absolute_bounds, primitives}` signature changed vs. what its buffer holds (carried on the reconciled `Layer`; captured on a full render, refreshed for each widget a selective render paints - a flash step, a hover - and dropped to nil when an entry can't be trusted: a misaligned walk, a moved widget, a widget with same-layer descendants. Not covered: a blit-plan frame, foreground primitives. Entries alias `get_primitives`, so a returned primitive array is never mutated); an **unchanged** layer is left Clean → its carried buffer re-blits (0 re-render). Overlays (`skip_rebuild_clear`) refresh in `app.rebuild`; `viewport_cache` layers self-gate via `viewport_body_stale?`. | O(chrome widgets) assess per rebuild; **0** re-render for unchanged layers, O(n) full clear for changed |
+| DSL rebuild (`app.rebuild`) | — | per-layer **content-staleness**: after layout repopulates `layer.widgets`, the renderer's `mark_active_layers` requests a pass on every layer: its diff is the assessment (the reconciled `Layer` carries its record; the new instances pair by place and compare by what they draw). | O(walk) per layer per rebuild; **0** repainted pixels for an unchanged layer, the changed rects for a changed one |
 
 ### Footprint vacate: release the whole subtree
 
 When a widget leaves the visible area (TreeNode collapse, hide), `zero_bounds!` zeroes its bounds **and
-recurses into the whole subtree**, releasing every descendant's `widget_backend`/`background_backend`. This
-is load-bearing for `viewport_cache` layers: their visit-all-visible pass discovers cells by their *bounds*
-and never traverses *through* a zeroed parent to learn a descendant is gone. If `zero_bounds!` cleared only
-the top node, a grandchild would keep stale bounds + a cached texture, and the pass would re-blit it next
-frame as a ghost.
+recurses into the whole subtree**, dropping every descendant's cached primitives. A walk discovers widgets by
+their *bounds*; if `zero_bounds!` cleared only the top node, a grandchild would keep stale bounds and primitives,
+and a walk that reached it some other way would record it again - a ghost.
 
 > *Worked example:* collapsing a TreeNode inside a ScrollView left its children for one frame, then a stale
 > copy re-appeared — the collapse had released only the top node's pixels, not the subtree's.
@@ -853,21 +866,21 @@ special case to guard. The coherency hazards that remain are the two above: the 
 
 ## Backend Lifecycle: One Owner, Release Is Real
 
-A render backend (a widget's `widget_backend` / `background_backend`, a layer's surface) holds a
-native payload under SFML - a RenderTexture - so dropping the reference frees nothing. The rules:
+A render backend (a layer's surface, or a scratch) holds a native payload under SFML - a RenderTexture - so
+dropping the reference frees nothing. The rules:
 
 - **`dispose` releases.** It is abstract on `RenderBackend`: the inherited no-op it replaced is what
   let every "release GPU memory" call site free nothing for months (d8bdd09).
-- **The setter is the release point.** `Widget#widget_backend=`, `#background_backend=` and `Layer#backend=`
-  release the backend they replace - nil included - so no path drops one without freeing it (a zoom step, a
-  buffer recenter, a ScrollView exit, a tab switch, a resize, recovery: each used to strand surfaces). The
-  one write that must not release is reconciliation's TRANSFER (`copy_state_from` writes the ivar and the
-  old widget relinquishes); `initialize` is the other ivar write. `spec/core/backend_release_on_drop_spec.cr`
+- **The setter is the release point.** `Layer#backend=` releases the backend it replaces - nil included - and
+  drops the damage record that described it, so no path drops one without freeing it (a zoom step, a ScrollView
+  exit, a tab switch, a resize, recovery: each used to strand surfaces). `spec/core/backend_release_on_drop_spec.cr`
   asks each path, both ways (nothing unreachable unreleased, nothing reachable released).
-- **No second holder.** A sticky layer's blit plan names a widget and the texture GENERATION it saw
-  (`BlitEntry`; `widget_backend=` moves `backend_generation` on every replace), never the texture. Nothing
-  between a plan's build and its run may replace a texture it names - a content recenter spares the sticky
-  cells, a detach voids the plan - and the blit asserts the generation it recorded still holds. A layer
+- **No other holder.** A widget keeps no surface (a damage record names widgets and their primitives, never a
+  surface), and every surface is held by a live holder - a registered layer, a renderer's window, the copy_within
+  scratch (`CrSFMLBackend.move_scratch`) - or released: the surface census (`src/rendering/surface_census.cr`; the
+  spec hooks arm it
+  around every example and prints `[surfaces] stray surfaces: N` at exit, `tools/parallel-spec.sh` fails a run on
+  any). A layer
   resize creates the new surface, blits the old one into it, THEN assigns - so the old one is read before it
   is released.
 - **Destruction happens at one point per frame.** `CrSFMLBackend#dispose` only enqueues; the
@@ -877,13 +890,23 @@ native payload under SFML - a RenderTexture - so dropping the reference frees no
 - **Use after release raises.** Anything touching the payload of a disposed backend raises
   `DisposedBackendError`; size and counters stay answerable (`spec/rendering/disposed_backend_contract_spec.cr`).
   The frame rescue re-raises it rather than recovering, so it is never swallowed.
-- **Teardown reaches every backend.** `dispose_subtree` walks `@children`; widgets hosted by a layer
-  (VirtualMatrix cells live in `layer.widgets`, never in a parent's `@children`) are released by
-  `Layer#release` - from `Layer.cleanup_orphaned_layers` for an owned layer whose owner left the tree,
-  from DragManager for its own two - once unreachable. Missing that second net stranded two textures per
-  cell - 160 per open/close cycle of 16 panels (`spec/core/layer_hosted_backend_release_spec.cr`).
-  Reconciliation TRANSFERS a background to the new twin (`relinquish_background_backend`) instead
-  of sharing it.
+- **Teardown reaches every backend.** `dispose_subtree` walks `@children` - a VirtualMatrix's cells are its children,
+  and it releases them first (`VirtualMatrix#leaving_for_good`, through its one cell-leave, so an adapter can hand
+  them to the next matrix); widgets listed only by a layer are released by `Layer#release` - from
+  `Layer.cleanup_orphaned_layers` for an owned layer whose owner left the tree, from DragManager for its own two -
+  once unreachable (`spec/core/layer_hosted_backend_release_spec.cr`).
+- **A raising hook ends no release.** In `App#release` and a terminal leave (`Widget#leave_for_good`: a closed
+  overlay, a replaced root) every step that runs an app's hook is attempted (`CrymbleUI.attempt`,
+  src/core/attempt.cr): each widget told it leaves (`Widget#notify_leaving_for_good`; a grid's own leave detaches
+  every cell whole, whatever the commit of an open edit raised - `VirtualMatrix#destroy_active_cells`), the dispose
+  walk (each widget's `release_own` - a window's closes its overlays one by one - and each child's walk), each layer's
+  release (`Widget#leave_for_good`) and each widget on it (`Layer.release_unreachable_widgets`; the layer leaves the
+  registry all the same), each app's release (`TestRenderer.release_rendered_apps`). A layer's release runs app hooks
+  too: a child an app took out of a layer's owner (a LayerBox's child, a ScrollView's content) stays on that layer,
+  not dead, until the next layout, and a terminal leave before it disposes the child there. The first failure is
+  raised after the last: whatever an app's hook raised, the tree is told once, dead, and nothing of it stays
+  registered (`spec/core/app_release_spec.cr`, "a step raising"). Not yet so: a rebuild's discarded tree and its
+  orphan sweeps (`Layer.cleanup_orphaned_layers`, `Layer.cleanup_orphaned_widgets`), a Menu's closed items.
 
 **The trade.** A holder of a backend that this section does not know about - something keeping one across a
 call that may replace it - is now a use after release, which raises `DisposedBackendError` and is never
@@ -908,9 +931,8 @@ single-production-writer seam in `src/core/layer.cr`:
   for recenter operations. All `viewport_cache` recenter and first-render sites funnel through this; it
   calls `write_buffer_origin` and asserts the resulting origin fits the buffer under `-Dverify_bounds`.
 - **Pure computation**: `Layer#compute_buffer_origin` (`layer.cr:235`) computes a candidate whole+fitting
-  origin given scroll and buffer dimensions but **never writes** `@buffer_origin`. The blit-shift path
-  pre-computes the origin (to reuse it for overlap math) and then passes it into `recenter_origin!`.
-- **Test seam**: `Layer#set_buffer_origin_for_test` (`layer.cr:186`) — the only non-production writer,
+  origin given scroll and buffer dimensions but **never writes** `@buffer_origin`.
+- **Test seam**: `Layer#set_buffer_origin_for_test` (`src/testing/test_only_api.cr`) — the only non-production writer,
   used to position the buffer at an arbitrary offset in isolation without triggering a full recenter.
 - **Deleted**: `quantized_buffer_origin` no longer exists; its quantization logic was absorbed into
   `compute_buffer_origin_axis`.
@@ -978,7 +1000,7 @@ scroller is the whole integration.
 everyone must remember:**
 
 1. **A widget always sees points in its own space.** `hit_test` had always worked that way
-   (`ScrollView#hit_test` converts for its children); delivery does too, so the line
+   (`ScrollView#hit_test` converts for its content); delivery does too, so the line
    every handler writes — `point - absolute_bounds` — is right by construction, scrolled or not.
    The conversion lives where points are delivered — `App`'s four dispatch sites and `DragManager`'s
    two drop-target hooks — always via `Widget#to_content`.
@@ -991,7 +1013,7 @@ wrong. Concretely:
 
 | consumer | space | how |
 |---|---|---|
-| `ScrollView#hit_test` | converts the POINT inward | `point + scroll_offset`, then tests children's `absolute_bounds` |
+| `ScrollView#hit_test` | converts the POINT inward | `point + scroll_offset`, then asks its content's own `hit_test` |
 | mouse handlers (`on_mouse_down/move/up/wheel`) | receive the widget's OWN space | `App` converts with `widget.to_content(point)` before delivering |
 | `on_right_click_handler` | window | `to_window(point)` — the handler exists to place something on the screen |
 | drop-target hooks (`on_drop`, `on_drag_over`) | receive the target's OWN space | `DragManager` converts with `target.to_content(point)` before delivering |
@@ -999,11 +1021,11 @@ wrong. Concretely:
 | drop-target hit test | converts the POINT inward | `root.hit_test(point)` (`drag_manager.cr#find_drop_target`), as a click finds its widget |
 | drag ghost | converts the WIDGET outward | `viewport_bounds` (`drag_manager.cr`) |
 | drop highlight | converts the WIDGET outward, then clips | `visible_bounds` (`widget.cr`): `viewport_bounds` cut by `ancestor_clip` |
-| combo / multi-combo popups | converts the WIDGET outward | `viewport_bounds` (`popup_host.cr`) — they mount into `Window.overlays`, and the flip-above test compares against the WINDOW height |
+| every popup (a combo's list, a menu's dropdown, a context menu, the DSL's `popup(x:, y:)`) | window | `PopupPlacement` (`popup_placement.cr`): an anchored popup is placed from its anchor's `viewport_bounds` - below it if it fits, else on the side with more room, then clamped into the window's rect at the origin; a targeted one at its target, clamped into where its parent is drawn, then into the window. The popup places itself on every layout (`Popup#placed_position`) and follows its anchor every frame (`Window#follow_anchors`, from `App#prepare_layout`: a scroll moves an anchor without a layout) and when its host is laid out outside the window's pass (the host's `perform_layout` calls `follow_anchor`). It lives exactly while its anchor is in its window's tree, acts and is in view (the close rule, `Window#follow_anchors`; an anchored popup is an overlay); every close is `Window#remove_overlay`, which tells the anchor first (`Widget#popup_closing`); across a rebuild it goes on from the anchor's successor (`App#carry_popups`, `Widget#popup_carried`) |
 | a layer's content rect | content | `compute_bounds_for_layer` → `absolute_bounds` (never `viewport_bounds`): `Layer#content_rect`, the origin its widgets are painted from - see below |
 | a layer's bounds | converts the LAYER outward | `Layer#bounds` = `(content_rect.position - owner.enclosing_scroll, Layer#size)`: where it composites onto the WINDOW (`size` = `content_rect.size * render_scale`) |
 | a layer's composite clip | window | `owner.ancestor_clip`, through `LayerRenderer#composite_region` - see below |
-| foreground primitives | buffer space | `paint_span(layer, content_rect, abs)` minus `buffer_origin` — the same rule the widget's own primitives use (`slot_axis`'s arithmetic, unscaled) |
+| foreground primitives | buffer space | `paint_span(layer, content_rect, abs)` minus `buffer_origin` — the same rule the widget's own primitives use (unscaled) |
 | a scaled child (inside a `fitted`) | crosses only by the three walks | `viewport_bounds`, `to_window`, `to_content` apply `scale_for`; its `absolute_bounds` is pre-scale - see "A scaled subtree" |
 | Tab order / arrow navigation | painted | `viewport_bounds`: "the next one down" is a statement about the screen |
 | `VirtualMatrix#drag_ghost_bounds` | asks the placed cells | `viewport_bounds.position + painted_rect(drag box)` - where the box is painted (its visible part) |
@@ -1024,7 +1046,7 @@ a panel's stack. Its layer has two rects, and each side of the pipeline uses its
 
 | | rect | who uses it |
 |---|---|---|
-| `Layer#content_rect` | the owner's rect in CONTENT space - what `compute_bounds_for_layer` returns (`absolute_bounds`-based for every owner; a WindowPanel's and the Window's rects are the same in both spaces, nothing above them scrolls - for a panel asserted under `-Dverify_bounds`; the Window is the root) | RENDER: widgets are painted at `abs - content_rect` (+ `buffer_origin`); the viewport-cache visibility window, the blit-shift slot keys, the sticky blit plans |
+| `Layer#content_rect` | the owner's rect in CONTENT space - what `compute_bounds_for_layer` returns (`absolute_bounds`-based for every layer owner, the rect set on the layer for a plain widget's; a WindowPanel's and the Window's rects are the same in both spaces, nothing above them scrolls - for a panel asserted under `-Dverify_bounds`; the Window is the root) | RENDER: widgets are painted at `abs - content_rect` (+ `buffer_origin`); a damage pass's spans (less `buffer_origin` in a viewport_cache buffer) |
 | `Layer#bounds` | `(content_rect.position - owner.enclosing_scroll, size)`: WINDOW space | COMPOSITE: where the buffer is blitted; occlusion; the drop highlight's place |
 | `Layer#size` | the extent in buffer and window pixels: `content_rect.size * render_scale` (just the content size when unscaled) | readers of the layer's pixel extent - the backend size, the layer clip, culling - no scroll walk |
 
@@ -1040,7 +1062,7 @@ chrome ScrollView; a `WindowPanel` clips to its interior. `Widget#ancestor_clip`
 chain - all four sides, every depth. Both walks (`enclosing_scroll`, `ancestor_clip`) STOP after an overlay: a
 popup places itself in window space and is clipped by nothing above it, wherever it is parented.
 
-`LayerRenderer#composite_region(layer, clip, ...)` turns that into whole device pixels - the one rule for the
+`LayerRenderer#composite_region(layer, bounds, clip, ...)` turns that into whole device pixels - the one rule for the
 SFML composite, the headless composite and `capture_composited_frame`: an edge the clip does not reach keeps the
 unclipped arithmetic (`snap(bounds)`, `cover(extent)`); a clipped left/top edge moves both the destination and
 the source sample; a clipped right/bottom edge shortens the extent. The viewport-cache sample is asserted on the
@@ -1048,24 +1070,26 @@ unclipped rect.
 
 A layer COUNTS as what it shows (`shown_rect`: bounds cut by the clip): occlusion compares shown rects, so an
 opaque layer is never credited with covering what its clip cut away. A layer showing nothing is skipped - asked
-at ITS turn in the render loop, after the flushes of the layers before it (an owner's flush runs in its
-`render_layer`), so a layer a flush reveals - a panel's deferred resize layout, a grid's scroll - is painted in the
+at ITS turn in the render loop, after the flushes of the layers before it (an owner's flush runs at its first
+layer's turn, before that layer's gate), so a layer a flush reveals - a panel's deferred resize layout, a grid's scroll - is painted in the
 frame it appears. Under `-Dverify_bounds` each rendered layer's shown rect at the composite must equal the one it
 had after its turn (`LayerSpaceError`).
 
-A flush may also change the composite SET - a grid attaching cells that own layers, or detaching them - which it
-announces with `Layer.reorder!`. The loop then re-collects the frame's list (`collect_frame_layers`: the composite
-order, the ghost, the drop highlight) and turns every layer it has not yet visited, WHEREVER it sorts (an owner with
-several layers - a grid: content, cursor and drag overlays - may flush at a later one's turn); the new layers are
+A flush may also change the composite SET - a grid attaching cells that own layers, or detaching them, a cell's
+open list closing with it - which the layers announce themselves: joining or leaving the registry bumps
+`Layer.order_version` (`Layer#register` / `#unregister`). At the tail of that turn (whichever branch it took) the loop re-collects the
+frame's list (`collect_frame_layers`: the composite order, the ghost, the drop highlight) and turns every layer it
+has not yet visited, WHEREVER it sorts; the new layers are
 prepared (a backend, the size checks) and occlusion is decided again. Occlusion is decided before the loop and
 re-asked: at a covered layer's turn (a flush before it may have moved what covered it), and once the flushes are done
 for a layer still skipped as covered (its occluder sorts after it, so it flushes after its turn) - which then gets
 its turn. A layer is rendered at most once a frame. A layer owner is painted only in the layers it owns, never into
 a layer it merely stands on (a grid cell that is a ScrollView stands on the grid's content layer).
 
-Pinned by `spec/rendering/scrolled_layer_space_spec.cr` (headless) and `spec/autotest/scrolled_layer_space_autotest.cr`
-(SFML, window and capture); a layer owner INSIDE a grid cell by `spec/widgets/virtual_matrix/layer_owning_cell_spec.cr`
-and the loop's re-collect and re-asks by `spec/rendering/flush_changes_composite_spec.cr`.
+Pinned by `spec/rendering/scrolled_layer_space_spec.cr` (headless) and the parity sweep's window-composite
+scene `scrolled_layer_space` (`src/testing/scrolled_layer_space_scene.cr`, run by
+`spec/autotest/sfml_parity_autotest.cr` in SFML, window and capture, and by its headless twin in that spec); a layer owner
+INSIDE a grid cell by `spec/widgets/virtual_matrix/layer_owning_cell_spec.cr` and the loop's re-collect and re-asks by `spec/rendering/flush_changes_composite_spec.cr`.
 
 ### A scaled subtree (`fitted`): one factor, about the child's origin
 
@@ -1105,11 +1129,9 @@ fitted refuses one on every layout, before laying the child out, naming it, wher
 assertion is the backstop if one slips past (its `Layer#bounds` asks `enclosing_scroll`). A viewport_cache layer
 being scaled is asserted at `render_layer`'s entry.
 
-A factor change (`Fitted#apply_scale`) marks the layer for a clear and a full render and releases every surface of
-the subtree, so each widget re-captures its background over the cleared, parent-first buffer at its new device
-size - as a zoom change does. The flat fill a mere size change would give (`render_single_widget`'s size-changed
-branch) lost a transparent child's parent: a hole. A live resize therefore reallocates the subtree's surfaces each
-frame - inherent, the sizes change. The factor is a reconciled property, so a rebuild that keeps it re-scales
+A factor change (`Fitted#apply_scale`) marks the layer for a clear and a render (`mark_needs_clear_and_render`): the
+record is not trusted, so the pass is whole damage at the new device size - as a zoom change does. A live resize
+therefore repaints the layer whole each frame - inherent, every span changes. The factor is a reconciled property, so a rebuild that keeps it re-scales
 nothing.
 
 Layout: the fitted's size is its constraints applied to `N * f`. In a tight slot (a window's single child, an
@@ -1126,7 +1148,7 @@ natural size (~1px at a large factor); a text whose natural width changes moves 
 constant); Ctrl+zoom inside a filling fitted is cancelled by the fit; nothing that owns a layer inside.
 
 Pinned by `spec/widgets/fitted_spec.cr`, `spec/widgets/fitted_cv_spec.cr` (cached vs immediate under
-`tools/cv-coherency.sh`), and rows in `spec/rendering/window_space_containment_spec.cr` and
+the cache-coherency gate), and rows in `spec/rendering/window_space_containment_spec.cr` and
 `spec/rendering/scroll_space_sweep_spec.cr`.
 
 ### Widget-Local Coordinates (primitives)
@@ -1187,7 +1209,7 @@ So primitive renders at (10, 30) within layer texture
 
 ```
 non-viewport_cache: buffer position = abs - layer.content_rect
-viewport_cache:     buffer position = abs - layer.content_rect - buffer_origin      # = slot_axis()
+viewport_cache:     buffer position = abs - layer.content_rect - buffer_origin
 scaled (a fitted):  buffer position = (abs - layer.content_rect) * render_scale     # both EDGES snapped
 ```
 
@@ -1199,18 +1221,17 @@ above. A viewport_cache layer is never scaled.
 COMPOSITE step is what applies the viewport transform (`scroll_offset - buffer_origin`). Painting
 is content space; only compositing knows where the viewport currently is.
 
-Both terms live in one helper, `LayerRenderer#slot_axis(coord, layer_bound, buffer_origin)` — use
-it, do not re-derive it. The paint paths ask `LayerRenderer#paint_span` for the first term (it is `slot_axis`'s
-arithmetic when the layer is unscaled, and the scaled form below a `fitted`) and subtract the buffer origin as
-`slot_axis` does. `buffer_origin` is `Vec2.zero` off the viewport_cache path (its single
-production writer is `recenter_origin!`), so the one call is correct for every layer.
+The first term has one owner, `LayerRenderer#paint_span` — use it, do not re-derive it (it is the scaled form
+below a `fitted`); every paint path then subtracts the buffer origin as whole pixels, AFTER paint_span
+(`LayerRenderer#damage_buffer`'s shift). `buffer_origin` is `Vec2.zero` off the viewport_cache path (its single
+production writer is `recenter_origin!`), so the one rule is correct for every layer.
 
-> Written down in 2026-09 because it was NOT written down: `render_foreground_primitives` derived
-> its own position as `abs - layer.bounds`, exactly the incomplete rule documented above, and so
-> painted every DecoratedContainer foreground 100px off inside any scrolled view — embrace's
-> Configurator arrows pointing into empty space (`spec/rendering/foreground_scroll_offset_spec`).
-> The full-repaint path had its own third copy of the rule. A rule stated three times is a rule
-> that will disagree with itself.
+> Written down in 2026-09 because it was NOT written down: a foreground pass derived its own
+> position as `abs - layer.bounds`, exactly the incomplete rule documented above, and so painted
+> every DecoratedContainer foreground 100px off inside any scrolled view — embrace's Configurator
+> arrows pointing into empty space (`spec/rendering/foreground_scroll_offset_spec`). A rule stated
+> three times is a rule that will disagree with itself; the damage walk and the validator now both
+> place through `paint_span`.
 
 ### Float-to-Integer Coordinate Rounding — the PixelSnap policy
 
@@ -1224,35 +1245,41 @@ fails on any raw conversion in render-path files outside its reviewed per-file b
 the rendering core (`src/rendering/`), the headless instruments, the matrix blit/park internals
 (`src/widgets/virtual_matrix/`), and the layer sampling seam (`src/core/layer.cr`).
 
-**Why floats for layout:**
-- Smooth scrolling (scroll_offset accumulates sub-pixel deltas)
-- Layout division: `300px / 7 children = 42.857...` per child
-- Zoom/DPI scaling produces fractional sizes
-- Drag offset for smooth panel movement
+**Why floats in the public API, and a grid inside layout:** the public geometry stays `Float64` -
+smooth scrolling (scroll_offset accumulates sub-pixel deltas), zoom/DPI scaling (fractional sizes) and
+drag offsets all produce fractions, and every widget author already speaks floats. But float SUMS are not
+associative: a stack's measure and its layout add the same extents in different orders (or once with a
+padding subtracted back), and the two differ by an ulp - which broke a one-row FlowLayout onto two rows,
+painted a ScrollView scrollbar with nothing to scroll, and let `300px / 7` flex parts overshoot their
+parent. So the library's own layout sums run on THE LAYOUT GRID: `Fixed` (`src/core/fixed.cr`), an Int64
+count of 1/256 px, exact under addition and integer split. A float enters it once, rounded half-up, and
+leaves exactly; bounds set through `Widget#layout` lie on the grid (row 1 below; the law, its scope and
+its residual are in RENDERING_LAWS.md, "The layout grid").
 
 **The role table:**
 
 | Coordinate role | Conversion | Owner | Why |
 |-----------------|-----------|-------|-----|
-| DRAW position: glyph-atlas text, texture-blit sprite/layer-composite destinations | `PixelSnap.snap` (half-up, `floor(v+0.5)`) | `src/rendering/pixel_snap.cr` | Whole pixels avoid GPU bilinear blur on the glyph atlas; half-up is TRANSLATION-INVARIANT (`snap(v+n) == snap(v)+n` for integer n), so widget-local (texture) and layer-local (direct) rasterization land on the same device pixel, and the headless and SFML compositors place layers identically. `Float#round`'s ties-to-even is parity-dependent at exact .5 fractions and violated this — text visibly jumped 1px whenever a cell flipped between render paths. |
+| LAYOUT bounds (anything set through `Widget#layout`, and the library's writers outside layout) | `Fixed.snap_f` / `Layout.on_grid` onto the 1/256 px grid (half-up, `floor(v*256 + 0.5)/256`), still `Float64` - NOT a device conversion | `src/core/fixed.cr`; `Widget#layout` (the position at entry, then x/w each on its own) | Exact layout sums (see "Why floats" above). DOUBLE ROUNDING, stated: a coordinate is first grid-snapped, then converted per its role below, so a value within 1/512 px of a device rounding point can land one pixel over from where its raw float would have - a 1 px move, never a blur (the second rounding is the role's, as before). |
+| DRAW position: glyph-atlas text, texture-blit sprite/layer-composite destinations | `PixelSnap.snap` (half-up, `floor(v+0.5)`) | `src/rendering/pixel_snap.cr` | Whole pixels avoid GPU bilinear blur on the glyph atlas; half-up is TRANSLATION-INVARIANT (`snap(v+n) == snap(v)+n` for integer n), so the same content placed at any whole-pixel offset (a buffer origin, a recenter's move) lands on the same device pixel, and the headless and SFML compositors place layers identically. `Float#round`'s ties-to-even is parity-dependent at exact .5 fractions and violated this — text visibly jumped 1px between two placements of one cell. |
 | Value WHOLE BY CONSTRUCTION (viewport-cache `buffer_origin`) | `PixelSnap.whole` (asserting cast, exact tolerance) | `pixel_snap.cr` + the single writer (`recenter_origin!`) | Not a rounding: a fractional value is a broken invariant. The buffer-origin quantization itself is a separate, deliberately bespoke owner. |
 | Widget/layer-local ORIGIN | `PixelSnap.origin` (floor) | `paint_span` → `round_to_layer_pixels` → PixelSnap | Floor of the DIFFERENCE (never floor terms separately — `floor(a-b) != floor(a)-floor(b)`). Floor equals the old truncation for non-negative coords and, unlike it, stays translation-invariant at negative fractions (top/left-clipped content at fractional zoom). |
 | Backend/texture EXTENT | `PixelSnap.span` (via `device_pixel_span`) | `paint_span` → `device_pixel_span` → `pixel_snap.cr` | Defined AS `origin(start+len) - origin(start)`, so both edges share origin's floor direction BY CONSTRUCTION — exact sibling tiling, and a 1px widget at a negative fractional start keeps its pixel (truncate-both-edges dropped it). |
 | Origin and extent below a SCALE (a fitted's layer) | `PixelSnap.origin` of both scaled EDGES: `l = origin((start - c) * f)`, span `origin((start + len - c) * f) - l` | `paint_span` (its scaled branch) | Siblings sharing an edge share its pixel by construction: the start + length form (`origin(l)` plus a span from the scaled length) leaves a background column or an overlap at a fractional factor. Kept apart from the unscaled form on purpose: the edge form is not bit-identical at f = 1 (`(a + w - c)` vs `(a - c) + w` differ in the last ulp). A covering fill becomes this span itself (`FillRect#covers`). |
-| Slot keys (viewport-cache stamp + blit-shift bookkeeping) | `slot_axis` | `layer_renderer.cr` | ONE arithmetic for both sides: `origin(abs - layer_bound) - buffer_origin`. The blit-shift previously re-derived keys with term-wise ties-even rounds, diverging from the stamp whenever widget coords were fractional → mis-classified boundary cells moved slot stamps onto stale pixels. |
 | Culling/visibility BOUND | `PixelSnap.cover` (ceil) | culling sites | Conservative: may over-include, never under-include (`cover(len) >= span(start, len)` for every placement), so edge widgets are not prematurely culled. |
-| Blit destinations — SPLIT BY TARGET | compositor layer→window: `snap` · cell-texture→layer: `origin` | per the target's frame | A cell blitted INTO a layer must land on the render path's slot origin (same `origin` arithmetic) or it jumps 1px between blit-frames and render-frames; the whole-layer composite to the window snaps (half-up) like every draw position. |
-| Vector shapes: fills, lines, borders, circles | RAW (no snapping) | — | Sub-pixel BY DESIGN: the GPU rasterizes them by center coverage (the headless backend models the same rule). Snapping them would cause fill seams. Only glyph-atlas text and texture-blit destinations snap. |
-| Fill edges in a backend that rasterizes itself (the web flavour's canvas) | `PixelSnap.fill_edge` (`ceil(v - 0.5)`); on a y-flipped target's y axis `fill_edge_y_flipped` (`floor(v + 0.5)`) | `pixel_snap.cr`; callers in `src/web/web_backend.cr`, the same rule for polygons in `web/crymble.js` | The rule SFML's GPU applies to a raw float fill: pixel i is painted when its centre i + 0.5 is inside, a centre exactly on an edge by the top-left rule. An SFML RenderTexture is y-flipped, which makes it left-and-bottom there in device coordinates; the window is not flipped (both measured: tools/wasm/conformance). Not a snapping of the shape: it names the pixels the raw shape covers, so the canvas paints exactly the pixels the desktop paints. (TestRenderBackend's `fill_rect` uses `ceil(v - 0.5)` on both axes - the window's rule; on a RenderTexture it differs from the GPU only for a centre exactly on a top or bottom edge.) |
-| Sizes (font size, zoom-scaled metrics like grid spacing) | RAW | their single owner | One producer, all consumers see the same value — no cross-frame invariant at stake. Migrating them would CHANGE layout at tie values (e.g. a zoom-scaled spacing hitting exactly .5). |
-| CONTENT-SPACE values (scroll grids, scroll-into-view targets, visible cell ranges) | RAW, or content-quantized via the `x.to_i.to_f64` round-trip | matrix scroll sites | Content pixels, not device pixels: the round-trip RETURNS to `Float64`, so it is never a device conversion (the lint recognizes the idiom and leaves it in scope-exempt content space). LAW: every consumer of the same content-space predicate must use the SAME quantized value — the sticky park predicates in `sticky_reposition` and `blit_plan` both read `VirtualMatrix#painted_scroll` (the floor of the scroll, what the content layer composites at), so the reposition pass and the blit plan can never disagree about whether a header is parked. |
+| Blit destinations (the layer→window composite) | `snap` | the compositors | The whole-layer composite to the window snaps (half-up) like every draw position. Nothing is blitted into a layer: a widget's primitives are drawn into it at `paint_span`'s origin. |
+| Vector shapes: fills, lines, borders, circles | RAW (no snapping) | — | Sub-pixel BY DESIGN: the GPU rasterizes them by center coverage (the headless backend models the same rule). Snapping them would cause fill seams. Only glyph-atlas text and texture-blit destinations snap - and the one shape crymbleui draws on the window itself, a chrome border (next row but one). |
+| Fill edges in a backend that rasterizes itself (the web flavour's canvas) | `PixelSnap.fill_edge` (`ceil(v - 0.5)`); on a y-flipped target's y axis `fill_edge_y_flipped` (`floor(v + 0.5)`) | `pixel_snap.cr`; callers in `src/web/web_backend.cr`, the same rule for polygons in `web/crymble.js` | The rule SFML's GPU applies to a raw float fill: pixel i is painted when its centre i + 0.5 is inside, a centre exactly on an edge by a tie rule, left-and-top. An SFML RenderTexture is y-flipped, which makes it left-and-bottom there in device coordinates (measured: tools/wasm/conformance, "fill_rect fractional"). Not a snapping of the shape: it names the pixels the raw shape covers, so the canvas paints exactly the pixels the desktop paints. (TestRenderBackend's `fill_rect` uses `ceil(v - 0.5)` on both axes, on every buffer; on a RenderTexture it differs from the GPU only for a centre exactly on a top or bottom edge.) |
+| Edges on the WINDOW | whole pixels: crymbleui draws no edge exactly through a pixel centre there | `LayerRenderer#composite_region` (a composite), `LayerRenderer#chrome_border_of` (a chrome border: the layer's composite frame, `composite_frame`); the clear covers the window | On the window a centre exactly on an edge is decided by the GL implementation: OpenGL leaves that tie open, and drivers disagree (one puts it on the other row than the web canvas, which takes `fill_edge` there). So what crymbleui draws on the window itself is whole by construction, and a WindowPanel's border frames exactly the pixels its layer was composited to, wherever the panel's float rect lies. An app's overlay primitives (`App#overlay_primitives`) are drawn as handed, raw like every primitive: the app places their edges on whole pixels (a centred splash: `PixelSnap.snap` its position). The window conformance cases draw off ties. Asserted: `spec/rendering/window_direct_edges_spec.cr` (the rects the window is handed, and its pixels) and the conformance case "window-direct panel border fractional". |
+| Sizes (font size, zoom-scaled metrics like grid spacing) | RAW (as INPUTS; a laid-out extent they produce is on the layout grid, row 1) | their single owner | One producer, all consumers see the same value — no cross-frame invariant at stake. Migrating them would CHANGE layout at tie values (e.g. a zoom-scaled spacing hitting exactly .5). The layout code reads them through one checked `Fixed.from` each; the metric itself is not quantised. |
+| CONTENT-SPACE values (scroll grids, scroll-into-view targets, visible cell ranges) | RAW, or content-quantized via the `x.to_i.to_f64` round-trip | matrix scroll sites | Content pixels, not device pixels: the round-trip RETURNS to `Float64`, so it is never a device conversion (the lint recognizes the idiom and leaves it in scope-exempt content space). LAW: every consumer of the same content-space predicate must use the SAME quantized value — the sticky park predicates in `sticky_reposition` read `VirtualMatrix#painted_scroll` (the floor of the scroll, what the content layer composites at), so the sticky pass and every check of it agree about whether a header is parked. |
 
-**FBO surface orientation (the Y-flip convention):** owned by `src/rendering/fbo_math.cr` —
-its header carries the full convention table (RenderTexture.texture is bottom-up; the window and
-copy_to_image are top-down; full-sprite blits need NO flip) and the pure flip algebra
-(`blit_region_flip`), property-spec'd in `spec/rendering/fbo_math_spec.cr`. Clipping is NOT in that
-table — see "Clipping" below: SFML performs the scissor's flip itself. Those
-specs prove self-consistency with the convention; the real FBO orientation axiom is witnessed only
+**FBO surface orientation (the Y-flip convention):** a RenderTexture's texture is bottom-up; the
+window and copy_to_image are top-down; a FULL-sprite blit needs NO flip (SFML orients it). Only a
+partial `texture_rect` sample of the FBO texture would need a manual flip - and none is made:
+`RenderBackend#blit_region`, the one that did (and mis-positioned copies, 7e79842), is removed, and
+`copy_within` moves through full-texture blits. Clipping is NOT a flip of ours either — see
+"Clipping" below: SFML performs the scissor's flip itself. The real FBO orientation is witnessed
 by the SFML parity sweep (`tools/sfml-parity.sh`).
 
 ### Clipping (who owns the scissor)
@@ -1271,9 +1298,9 @@ fixes were built and refuted against it:
   SFML's reset happens after ours, inside the draw.
 - **The clip is per-TARGET, not global.** Measured: with a clip live on one backend, a draw on
   another comes back completely unclipped. The old "OpenGL scissor is global state" comments were
-  folklore. `suspend_clip`/`resume_clip` survive for a different and real reason: SFML applies the
-  view scissor to `clear` as well as to draws, so a clear issued while that backend's own clip is
-  live would be confined to it.
+  folklore. SFML applies the view scissor to `clear` as well as to draws, so a clear issued while
+  that backend's own clip is live is confined to it - on both backends (`TestRenderBackend` clamps a
+  clear to its `writable_box`).
 - **A view carries ONE scissor**, so `apply_clip` collapses the stack to its INTERSECTION (it used
   to apply only the top, i.e. inner-replaces-outer). It intersects in float and converts once at the
   end — origin floors, extents `PixelSnap.cover` — because rounding each rect first and intersecting
@@ -1309,14 +1336,15 @@ That parity now covers EVERY primitive, not just the per-pixel path. `fill_rect`
 same blit clipped or not depending on its blend mode, and a widget overhanging its layer clip left
 content in the headless buffer that production scissors away. They now clamp their destination once
 against `writable_box` (the clip box intersected with the buffer, normalised so it can never invert),
-which is also what the GPU does: a scissor is a rect intersection, not a per-pixel predicate.
+which is also what the GPU does: a scissor is a rect intersection, not a per-pixel predicate. Every
+blend mode and opacity now composites through one kernel, `composite_rows`, clamped the same way; the
+per-pixel blend loops that remained for Additive, Subtractive, Multiply and partial opacity are gone,
+and `spec/rendering/blit_region_fast_path_spec.cr` holds the kernels to a per-pixel reference.
 
-Two consequences worth knowing. A blit is governed by the **target's** clip and the target's
-suspension — the source's clip is irrelevant, because production draws a blit as a sprite onto the
-target's render surface. And a push or a pop **cancels** a suspension, because production's
-`push_clip`/`pop_clip` call `apply_clip` unconditionally and that re-installs the stack's box over
-the full-target scissor `suspend_clip` left; modelling suspension as a sticky flag let the instrument
-stay unclipped for a backend's whole life after an unbalanced suspend.
+Two consequences worth knowing. A blit is governed by the **target's** clip — the source's clip is
+irrelevant, because production draws a blit as a sprite onto the target's render surface. And a pop
+re-installs the OUTER stack's box, because production's `push_clip`/`pop_clip` call `apply_clip`
+unconditionally, so a cached box cannot go stale.
 
 Guards: `spec/testing/clip_parity_spec.cr` (behaviour, including exact-area assertions in BOTH
 directions so an over-clip is caught too), tripwire (h) in
@@ -1325,8 +1353,8 @@ directions so an over-clip is caught too), tripwire (h) in
 
 **Cache-validation instrument (`render_layer_immediate`):**
 The `render_layer_immediate` method (the ground-truth pass used by the cache-validation harness,
-`-Dcache_validation`) also sizes widget backends via `device_pixel_span`, matching production
-`render_single_widget` exactly (`layer_renderer.cr:840-841`). Using `.ceil.to_i` in the instrument while
+`-Dcache_validation`) places and sizes each widget's span via `paint_span` (`device_pixel_span`),
+matching production's damage walk (`damage_span`) exactly. Using `.ceil.to_i` in the instrument while
 production uses `device_pixel_span` caused false ~1px "stale cache" seam failures at every
 fractional-width widget edge — the instrument painted one extra column the cache had never written.
 Aligning the instrument to `device_pixel_span` was the fix; production code was unchanged. This
@@ -1352,12 +1380,12 @@ class WindowPanel
   end
 end
 
-# Problem during selective rendering:
-# - Button changes, marks panel layer dirty
-# - Selective render: only re-render changed button
-# - Button renders on top of OLD background FillRect
-# - Background FillRect overwrites button!
-# - Content appears blank/corrupt during drag
+# Problem during a damage pass:
+# - Button changes: its rect is the damage
+# - The rect is cleared to the layer background, THEN the panel's FillRect is repainted over it
+#   (clipped to the rect), then the button
+# - Every damage rect paints the background twice, and the colour has two owners
+#   (the layer's and the primitive's) that a theme switch can set apart
 ```
 
 **Approach B (GOOD):** Background is layer property
@@ -1366,17 +1394,17 @@ class Layer
   property background_color : Color
 end
 
-def render_layer(layer)
-  if full_render
-    backend.clear(layer.background_color)  # Clear once
+def render_damage(layer, backend)
+  merged.each do |rect|
+    backend.clear_region(rect, layer.background_color)  # The background IS the clear
+    paint_damage(entries, rect, layer, backend)          # widgets on top, parent-first
   end
-  # Selective render: don't clear, just render dirty widgets
 end
 
-# During selective rendering:
-# - Layer buffer already has correct background (from previous full render)
-# - Dirty widget renders on top of cached content
-# - Background doesn't overwrite anything
+# During a damage pass:
+# - Each damage rect is cleared to the layer background
+# - Only the widgets meeting it paint over it
+# - The background is painted once, by its one owner
 ```
 
 ### Implementation
@@ -1407,474 +1435,95 @@ class WindowPanel < Widget
 end
 ```
 
-## Per-Widget Texture Architecture
-
-Beyond layer-level caching, each widget can own small GPU textures for ultra-fine-grained selective rendering. This enables O(1) updates when a single button changes in a panel with 400 buttons.
-
-### Two-Level Caching Strategy
-
-```
-┌─────────────────────────────────────────────┐
-│  Layer Cache (Coarse-Grained)               │
-│  - One RenderTexture per layer              │
-│  - Size: full layer bounds (e.g., 300×400)  │
-│  - Purpose: O(1) panel drag/position        │
-│  - Composite to window                      │
-│                                              │
-│  ┌──────────────────────────────────────┐  │
-│  │  Widget Cache (Fine-Grained)         │  │
-│  │  - Two RenderTextures per widget:    │  │
-│  │    • widget_backend (render target)  │  │
-│  │    • background_backend (memorized)  │  │
-│  │  - Size: widget bounds (e.g., 100×30)│  │
-│  │  - Purpose: O(1) selective rendering │  │
-│  │  - Blit to layer backend             │  │
-│  └──────────────────────────────────────┘  │
-└─────────────────────────────────────────────┘
-```
-
-**How they work together:**
-- **Layer cache**: Panel drag updates `layer.bounds`, compositor blits cached layer → O(1)
-- **Widget cache**: Button hover renders only that button to layer → O(1)
-
-### What is Per-Widget Texture?
-
-Each widget (button, text, panel chrome, etc.) can own two small GPU textures:
-
-```crystal
-class Widget
-  # Widget's rendering target (widget-local coordinates)
-  property widget_backend : RenderBackend?
-
-  # Memorized background (captured BEFORE widget first renders)
-  property background_backend : RenderBackend?
-end
-```
-
-**Example sizes** (for 400-button panel):
-```
-Button: 100×30 pixels × 4 bytes (RGBA) = 12KB
-  × 2 textures = 24KB per button
-  × 400 buttons = 9.6MB total
-
-Panel chrome: 300×400 pixels × 2 textures = ~1MB
-Total: ~10-15MB GPU memory (acceptable on modern GPUs)
-```
-
-### Background Memorization - The Key Insight
-
-**Critical timing**: Background must be captured BEFORE widget renders, AFTER parent renders.
-
-#### Wrong Timing (Causes Double-Rendering Bug)
-```crystal
-# DON'T: Capture after widget renders
-parent.render()  # Panel renders background
-child.render()   # Button renders
-child.capture_background()  # ✗ Captures button's own content!
-# Result: Next render shows old button + new button = BOLD TEXT
-```
-
-#### Correct Timing
-```crystal
-# DO: Capture before widget renders
-parent.render()              # Panel renders background to layer
-child.capture_background()   # ✓ Captures parent's background only
-child.render()               # Button renders on top
-# Result: background_backend contains only parent, no double-rendering
-```
-
-### The Rendering Flow
-
-#### Full Render (First Time or After Layout)
-```crystal
-def render_layer(layer : Layer)
-  # Clear layer to background_color
-  backend.clear(layer.background_color)
-
-  # Collect widgets in parent-first order (CRITICAL!)
-  widgets = collect_widgets_parent_first(layer.widgets)
-
-  widgets.each do |widget|
-    render_single_widget(widget, backend, layer)
-  end
-end
-
-def render_single_widget(widget, layer_backend, layer)
-  # Ensure widget has rendering target
-  widget.widget_backend ||= create_widget_backend(width, height)
-
-  # CAPTURE BACKGROUND (before widget renders!)
-  if widget.background_backend.nil?
-    widget.background_backend = create_widget_backend(width, height)
-    # Capture parent's content from layer (parent already rendered)
-    widget.background_backend.blit_region(
-      layer_backend,                    # Source: layer texture
-      widget.layer_local_x,             # Position within layer
-      widget.layer_local_y,
-      widget.width,
-      widget.height,
-      0, 0                              # Destination: (0,0) in background
-    )
-  end
-
-  # RESTORE BACKGROUND (to widget's render target)
-  widget.widget_backend.blit(widget.background_backend, 0, 0)
-
-  # RENDER WIDGET (primitives on top of restored background)
-  primitives = widget.get_primitives(widget.bounds)
-  primitives.each do |prim|
-    execute_primitive_on_widget_backend(prim, widget.widget_backend)
-  end
-
-  widget.widget_backend.display
-
-  # BLIT TO LAYER (composite widget + background to layer)
-  layer_backend.blit(widget.widget_backend, widget.layer_local_x, widget.layer_local_y)
-end
-```
-
-**Why this works:**
-1. Parent renders its background to layer first (parent-first order)
-2. Child captures that background (parent's content, not child's)
-3. Child restores background, renders on top, blits to layer
-4. Layer now contains: parent background + child content (no double-rendering!)
-
-#### Selective Render (Only Dirty Widgets)
-```crystal
-def render_layer(layer : Layer)
-  # Only render dirty widgets (O(dirty), not O(n)!)
-  layer.dirty_widgets.each do |widget|
-    render_single_widget(widget, backend, layer)  # Same as above
-  end
-end
-```
-
-**Performance:**
-- Button hover: only that button re-renders (O(1))
-- 1 widget out of 400 → 0.2ms instead of 154ms
-
-### Parent Invalidation Cascade
-
-**The Challenge**: When parent changes appearance, children's memorized backgrounds become stale.
-
-**Example Scenario**:
-```
-Panel background color changes: gray → blue
-├─ Panel marked dirty, re-renders blue background to layer ✓
-└─ Button (not dirty) restores OLD gray background ✗
-Result: Button shows gray background, rest of panel shows blue
-```
-
-**Solution: Chrome/content split makes cascade unnecessary**
-
-```crystal
-class Widget
-  def mark_needs_render
-    # Don't downgrade from NeedsLayout to NeedsRender
-    @state = WidgetState::NeedsRender if @state == WidgetState::Clean
-
-    # Chrome/content split eliminates need for invalidate_children_backgrounds!
-    # Chrome and content have non-overlapping bounds, so chrome re-render
-    # cannot overwrite content. Content uses selective rendering (dirty widgets only).
-    # This achieves O(1) performance instead of O(children) cascade.
-
-    # Propagate to containing layer (replaces parent propagation for rendering)
-    propagate_to_layer
-  end
-end
-```
-
-**Performance implications:**
-```
-Common case (90-95%): Leaf widget changes (button hover, text update)
-  → Only that widget marked dirty
-  → O(1) selective rendering ✓
-
-Uncommon case (5-10%): Parent changes (panel background color)
-  → Parent marked dirty; chrome/content split means children are NOT
-     invalidated (their non-overlapping bounds are unaffected)
-  → O(1) — no cascade needed ✓
-
-Rare case (<1%): Layout changes (panel resize)
-  → Full re-layout + re-render
-  → O(n) - expected and acceptable ✓
-```
-
-**Key insight**: The chrome/content split architecture means `mark_needs_render` never needs to cascade to children. Each widget's `background_backend` captures only the layer region behind it (not the widget itself), and because siblings/chrome cannot overlap content, a parent re-render does not corrupt children's cached backgrounds. This keeps all selective-render paths at O(1).
-
-### Rendering Invariants (Enforced with Assertions)
-
-These invariants catch bugs and ensure correctness:
-
-#### Invariant (f): Rendering Precondition
-**Rule**: Widget can only render to `widget_backend` if:
-- First time (backend newly created), OR
-- Background was restored (backend cleared to memorized state)
-
-**Enforcement**:
-```crystal
-def render_single_widget(widget, ...)
-  # Assert: backend is either new or background was restored
-  # Uses always-on assert() macro (see src/core/assert.cr)
-  assert(background_restored, "(f - rendering precondition): Widget ... rendering without cleared buffer")
-
-  # ... render widget ...
-end
-```
-
-**Catches**: Rendering to stale/dirty buffer (causes double-rendering)
-
-#### Invariant (g): Memorization Precondition (Graceful Handling)
-**Rule**: Can only copy memorization (restore background) if:
-- Background was rendered before (layer has parent's content), AND
-- Background was memorized before (background_backend exists), AND
-- Background size matches widget size
-
-**Handling** (graceful, not assertion):
-```crystal
-def render_single_widget(widget, ...)
-  if background_backend = widget.background_backend
-    if background_backend.width == widget_width &&
-       background_backend.height == widget_height
-      # Size matches - restore background
-      widget_backend.blit(background_backend, 0, 0)
-    else
-      # Size mismatch! Fill with layer background instead
-      # (handles reconcile edge cases, text width changes, etc.)
-      widget_backend.clear(layer.background_color)
-      widget.background_backend = create_new_at_correct_size()
-    end
-  else
-    # First render: capture background (parent must have rendered first!)
-    # ...
-  end
-end
-```
-
-**Note**: Size mismatch is handled gracefully (not asserted) because it can occur
-legitimately during reconciliation, text content changes, and other edge cases.
-The graceful handling prevents transparent pixel artifacts.
-
-**Catches**: Size mismatches → fills with background color instead of crashing
-
-#### Invariant (h): Background Capture Purity
-**Rule**: Widget can only capture background if it has NEVER rendered to layer at current bounds.
-
-**Why critical**:
-- If widget already rendered to layer at this position, the layer contains its own old content
-- Capturing this as "background" would memorize own content → garbage accumulation
-- Must only capture from layer when widget hasn't rendered there yet
-
-**Enforcement** (always on, not just DEBUG):
-```crystal
-assert(!widget.rendered_to_layer_at_current_bounds?,
-  "(h - background capture purity): Widget cannot capture background - " +
-  "already rendered to layer at current position!")
-```
-
-**Catches**: Capturing widget's own old content as "background" (causes double-rendering artifacts)
-
-#### Invariant (h2): A Capture Needs Something Painted Beneath It
-
-**Rule**: a widget may only capture its background where the widget that paints beneath it has
-actually painted into the buffer this pass. Where that does not hold, the widget renders
-**direct-to-layer** for that pass — no texture, nothing memorized — and returns to the texture path
-next frame, when the buffer beneath it is whole.
-
-**Enforcement**: `render_single_widget` walks the ancestors' per-pass dispositions before capturing
-(`LayerRenderer.pass_painted?`) and falls through to the existing direct-to-layer branch.
-
-**Why critical**: (h) protects a capture from the widget's *own* stale content. This protects it
-from *nothing at all*. Parent-first ordering (below) is necessary but **not sufficient**, because
-painting is conditional — an ancestor can be culled, slot-skipped, or return early — while
-capturing was unconditional. A widget that captures where its parent has not yet painted stores
-transparency, keeps it, and RESTORES it over the parent's content on every later re-render. The
-damage is permanent until a full repaint, because the capture is memorized.
-
-**How it presents**: rectangles of the layer background sitting inside painted content — a widget's
-exact box, blanked. In the field (2026-09-20, embrace's Config tab): scroll a `ScrollView`
-containing nested `RecursiveGrid`s down, back up, and down again; the third leg leaves the grid's
-coloured cells punched through with panel background, and only Ctrl+0 restores them. Traced:
-
-```
-capture Text#- at buf(124,643) 58x53 captured_transparent=100% cleared=false origin=(-100,0)
-   ancestors: DropZoneBox=NOT-PAINTED <- Expanded=NOT-PAINTED <- VStack=rendered
-              <- RecursiveGrid=NOT-PAINTED(431x114) <- ...
-render-blit Text#- -> buf(124,643) 58x53 texture_transparent=100%   # erases the cell colour
-```
-
-**Why it needs the third leg**: the first descent paints the band and the widget blits a good
-texture; the return leg recenters and leaves the band unpainted; the second descent is where the
-newly-exposed widget captures the emptiness.
-
-**Not visible headless**: the whole chain is per-widget texture blits into a `viewport_cache`
-buffer under a real recenter. Regression coverage is the SFML autotest
-`core/spec/autotest/config_tab_scroll_garble_autotest.cr`, whose oracle counts layer-background
-pixels ENCLOSED by cell colours in a captured frame: 3043 before the guard, 0 after, deterministic
-across runs.
-
-**Refuted on the way there** (each measured, none is the cause — do not re-try them): the
-widget-texture fast-path blit; dropping captured backgrounds on a blit-shift; the per-slot skip;
-and the blit-shift geometry itself. All four assume the paint is MISSING; it is being ERASED.
-
-**WHY NOT SIMPLY DEFER.** The obvious repair — leave the widget dirty and capture next frame —
-removes the holes (3043 -> 0 on the SFML oracle) and **breaks seven existing specs**, because
-deferring means not painting:
-
-| spec | what it catches |
-|------|-----------------|
-| `scroll_view_viewport_cache_spec` "all rows in viewport range are visible (no gaps)" | the deferred widget simply is not there |
-| …"newly entering widgets are rendered to correct screen position" | same, on entry |
-| …"buttons appear in sequential order — no skipped indices" | gaps mid-run |
-| …"viewport shows NEWLY visible content, not old wrapped pixels" | stale content |
-| …"renders widgets at buffer positions beyond viewport size" | margin cells |
-| `scroll_view_buffer_recenter_spec` "renders correctly after scroll down and up (no garbling)" | the sibling case of this very defect |
-| `scroll_view_performance_spec` "continuous scroll renders O(1) widgets per frame" | re-dirtying breaks the O(1) budget |
-
-Hence the direct-to-layer fallback above: the widget PAINTS (no gaps, no skipped indices, budget
-intact) and memorizes nothing (no erasure later). Note also that the pixel oracle alone does not
-catch the deferral regression — it counts background ENCLOSED by cell colour, and a missing row is
-enclosed by nothing. Run the suite.
-
-#### Invariant (siblings): No Overlap Constraint
-**Rule**: Sibling widgets cannot have overlapping bounds.
-
-**Why critical**:
-- If siblings overlap, they can overwrite each other's content
-- Background memorization becomes ambiguous (which sibling's content?)
-- Rendering order between siblings would matter (breaks declarative model)
+## The Repaint's Rules
+
+A layer holds ONE buffer and one record of it; widgets hold primitives, never a surface. Painting a damage rect
+clears it to the layer background and draws, parent-first, every recorded widget meeting it, each within the part
+its ancestors show. The rules this rests on, each with what asserts it (the contract: RENDERING_LAWS.md, "The rules
+the repaint rests on"):
+
+#### Record trust
+**Rule**: a record is diffed only against the buffer it describes - the same surface, the same background, no
+requested clear (`LayerRenderer#record_trusted?`). Otherwise the WHOLE layer is damage. A realloc that blits the old
+pixels into the new surface carries the record with them; `Layer#backend=` drops it with the surface it described.
+
+**Asserted by**: the cv oracle's whole-layer check on every pass (`-Dcache_validation`, `tools/cv-coherency.sh`) and
+`spec/rendering/theme_switch_background_spec.cr` (a theme switch + rebuild repaints whole: a widget that paints
+nothing shows the new background).
+
+#### Clip, one seed
+**Rule**: a child never shows outside its parent (`Widget#clip_in(child, own)`, by default the parent's own rect;
+`Widget#layer_clip` walks it up). The damage walk seeds ONCE, at the layer's top-level widget, with what that
+widget's parent shows it within (`LayerRenderer#record_damage_entries`), and carries the clip down - never walking
+up for it. Only the clips below the layer's owner apply in the buffer; the owner's and those above are the
+compositor's.
+
+**Asserted by**: the cv oracle's independent clip (`oracle_clip`: `layer_clip` walked up the chain, not the walk's
+carried one) and `spec/rendering/layer_damage_repaint_spec.cr` (the "shows nothing of an overflowing child outside
+its parent ..." examples: window content, StatusBar, MenuBar, LayerBox).
+
+#### Primitives are local, or their position reads are captured
+**Rule**: a widget's primitives depend on its size and the Sources it reads, not on where it sits. A POSITION-ONLY
+move marks the layer, never the widget's primitives node (the record repaints both places from the same
+primitives); only a node that captured a position read (`absolute_bounds`, `layer_clip` inside its compute:
+`CacheNode#reads_position?`) is re-derived - the moved widget's and its same-layer descendants'
+(`Widget#note_position_change`).
+
+**Asserted by**: `spec/widgets/virtual_matrix/band_damage_widgets_spec.cr` (the "moved position-only" TextInput
+examples) and cv (a fresh `to_primitives` against what the pass painted).
+
+#### A Never widget repaints its part on every pass
+**Rule**: no version follows a `CachePolicy::Never` widget's output, so `damage_between` damages its shown part on
+every pass that runs (and only that part).
+
+**Asserted by**: `spec/rendering/panel_damage_repaint_spec.cr` ("repaints a Never widget on a pass, over its own
+span only").
+
+#### (siblings) No overlap
+**Rule**: sibling widgets cannot have overlapping bounds. An overlap is a layout defect: siblings paint in order, so
+the overlap shows whichever painted last, and hit order and paint order would no longer agree.
 
 **Relaxation today**: boundaries (a WindowPanel, a LayerBox) may overlap their siblings - they composite in their own
 layers, ordered by z (The Composite Order). Plain siblings may not.
 
-**Enforcement**:
-```crystal
-# During rendering, validate sibling bounds (uses always-on assert):
-def validate_sibling_bounds(widgets)
-  widgets_by_parent.each do |parent, siblings|
-    if parent.is_a?(VStack) || parent.is_a?(HStack)
-      # O(n): Ordered containers - only adjacent siblings can overlap
-      siblings.each_cons(2) { |(a, b)| check_overlap(a, b) }
-    else
-      # O(n²): General case - check all pairs
-      siblings.each_combination(2) { |pair| check_overlap(pair[0], pair[1]) }
-    end
-  end
-end
-```
+**Enforcement**: over every widget the damage walk visits (`LayerRenderer#validate_sibling_bounds`; O(n) adjacent
+pairs under a VStack/HStack, O(n²) pairs elsewhere). In a release build the raising check runs only on a pass with no
+record (a layer's first), not on scroll frames. An overlap introduced by a LATER layout change used to escape
+entirely - that is how a stale-skip overlap reached a beta tester - so under `-Dverify_bounds` every pass whose walk finds a
+widget moved, resized or new against the record (what a re-layout does: `spans_changed?`) re-checks it as a **warn +
+`Widget::Counters.sibling_overlap_warnings`** (`warn_sibling_overlaps`) rather than a raise; a pass that moved nothing
+re-checks nothing.
 
-**Performance optimization**: in a release build the raising validation runs only on `first_render?`, not during scroll frames (scroll doesn't change widget structure, so re-validating would be wasted O(n²) work). An overlap introduced by a LATER layout change used to escape entirely — that is how a stale-skip overlap reached a beta tester — so under `-Dverify_bounds` every re-**LAYOUT** re-checks it as a **warn + `Widget.sibling_overlap_warnings`** rather than a raise (self-tested by `spec/rendering/sibling_overlap_guard_spec.cr`, run by `tools/cv-coherency.sh`). Deliberately keyed on `NeedsLayout`, not on the `full_render` flag: `mark_needs_clear_and_render` sets `NeedsRender`, and several call sites choose it *because* it does not imply sibling validation.
+**Asserted by**: `spec/rendering/sibling_overlap_guard_spec.cr` (run by the cache-coherency gate).
 
-**Known limit**: this checks siblings against each other, never a child against its parent. Stacks size themselves from `measure` but advance their cursor by each child's post-layout `bounds`, so a child whose laid-out extent exceeds its measured one escapes the PARENT instead of overlapping a sibling. That case is covered by the containment warning in `Widget#layout`'s own `-Dverify_bounds` block.
-
-**Catches**: Layout bugs where children overlap, background corruption
-
-### Parent-First Render Ordering
-
-**Critical requirement**: During full render, widgets MUST be processed in parent-before-children order.
-
-**Why**: Children capture backgrounds from layer. If child processes before parent, it captures empty/wrong background!
-
-> **Ordering is necessary but not sufficient** — see invariant (h2) below. Being earlier in the list is
-> not the same as having PAINTED: an ancestor can be culled, slot-skipped or return early, and the
-> child then captures emptiness from a spot its parent never filled. The capture site checks the
-> ancestors' per-pass dispositions and defers when any of them did not paint.
-
-```crystal
-# Collect widgets in depth-first order (parent before children)
-private def collect_widgets_parent_first(root_widgets : Array(Widget)) : Array(Widget)
-  result = [] of Widget
-  root_widgets.each do |widget|
-    collect_widget_tree_depth_first(widget, result)
-  end
-  result
-end
-
-private def collect_widget_tree_depth_first(widget : Widget, result : Array(Widget))
-  result << widget              # Parent first
-  widget.children.each do |child|
-    collect_widget_tree_depth_first(child, result)  # Then children
-  end
-end
-```
-
-**Example order for panel with buttons**:
-```
-1. Panel (renders background to layer)
-2. Button 1 (captures panel background, renders on top)
-3. Button 2 (captures panel background, renders on top)
-...
-400. Button 400
-```
-
-**NOT**:
-```
-✗ Button 1 (captures empty background - WRONG!)
-✗ Button 2 (captures empty background - WRONG!)
-✗ Panel (renders background - too late!)
-```
+**Known limit**: this checks siblings against each other, never a child against its parent. Stacks size themselves
+from `measure` but advance their cursor by each child's post-layout `bounds`, so a child whose laid-out extent
+exceeds its measured one escapes the PARENT instead of overlapping a sibling. That case is covered by the
+containment warning in `Widget#layout`'s own `-Dverify_bounds` block.
 
 ### Performance Characteristics
 
-**Memory** (for 400-button panel):
-```
-Layer cache:     300×400×4 = ~480KB (1 texture)
-Widget caches:   100×30×4×2×400 = ~9.6MB (800 textures)
-Total:           ~10MB GPU memory
-```
+**Memory** (for a 400-button panel): one layer buffer, 300×400×4 = ~480KB; no per-widget surface.
 
 **Render performance**:
 ```
-Full render:              O(n) widgets (first time or layout change)
-  - Panel + 400 buttons:  ~154ms (acceptable, rare)
+First pass / whole damage:  O(n) widgets painted
+  - Panel + 400 buttons:    ~154ms (rare: first render, theme switch, requested clear)
 
-Selective render (leaf):  O(1) - only dirty widget
-  - Button hover:         ~0.2ms (smooth 60fps)
+Leaf change (hover):        O(n) walk + the one button's rect painted
+  - Button hover:           ~0.2ms
 
-Selective render (parent): O(children) - parent + descendants
-  - Panel color change:   ~154ms (acceptable, rare)
+Parent change:              its rect, and every child meeting it, repainted
 
-Panel drag:              O(1) - only compositor
-  - Update layer.bounds:  <0.1ms (smooth 60fps)
+Panel drag:                 O(1) - only compositor
+  - Update layer.bounds:    <0.1ms
 ```
-
-**Composite performance**:
-```
-Compositor: O(layers)
-  - 2-5 layers:  ~0.1ms (always fast)
-```
-
-### When Per-Widget Textures Are Used
-
-**Always**: Current implementation uses per-widget textures for ALL widgets within a layer.
-
-**Benefits**:
-- True O(1) selective rendering for leaf changes
-- Handles transparent overlays correctly (background memorization)
-- No parent→child overwrites during selective render
-
-**Trade-offs**:
-- Higher memory (2 textures per widget)
-- Parent invalidation cascade (O(children), but rare and correct)
-- More complex implementation (invariants needed)
-
-**Alternative** (not currently implemented):
-- Layer-level only: widgets render directly to layer
-- Lower memory, simpler
-- But: parent primitives can overwrite children during selective render
-- Solution: layer.background_color for solid backgrounds only (no gradients/patterns)
-
-### Summary: Per-Widget Texture Architecture
-
-**Key points:**
-1. **Two-level caching**: Layer cache (coarse) + widget cache (fine)
-2. **Background memorization**: Captured BEFORE widget renders, AFTER parent renders
-3. **Parent-first ordering**: Critical for correct background capture
-4. **Parent invalidation**: O(children) cascade when parent changes (correct, rare)
-5. **Invariants enforce correctness**: (f) rendering, (g) memorization, (h) capture purity, (h2) a capture needs something painted beneath it, (siblings) no-overlap
-6. **Performance**: Optimized for common case (leaf changes = O(1)), accepts rare case (parent changes = O(children))
 
 ## The Drag Performance Bug (Case Study)
+
+> History (Nov 2025). Today a drag writes the panel's geometry and the panel lays itself out once a frame: a move at
+> the same size takes its children's skip path and moves its layer's composite (`WindowPanel#note_position_change`);
+> `layout_children` is gone. The lesson below - nothing O(content) per mouse event - stands.
 
 ### What We Discovered (Nov 2025)
 
@@ -1974,7 +1623,7 @@ mark_needs_layout  # ← Full layout needed!
 - When parent moves, relative positions don't change
 - Only absolute positions change, but those aren't used during rendering
 - Primitives are widget-local (0,0 origin), so they don't change
-- Compositor uses layer.bounds to position cached texture
+- Compositor uses layer.bounds to position the layer's buffer
 
 ## Instrumentation Gaps (Lessons Learned)
 
@@ -1985,22 +1634,21 @@ class TestRenderer
   getter primitive_count : Int32         # ✅ Counts rendering
   getter compositor_call_count : Int32   # ✅ Counts composites
   getter backend_clear_count : Int32     # ✅ Counts buffer clears
-  getter backend_blit_count : Int32      # ✅ Counts widget-backend blits to layer
-  def layout_count : Int32               # ✅ Delegates to Widget.layout_count
+  getter backend_blit_count : Int32      # ✅ Counts layer-to-window composite blits
+  def layout_count : Int32               # ✅ Delegates to Widget::Counters.layout_count
 end
 ```
 
 ### Viewport-Cache Recenter Counters
 
-Three module-level class properties on `LayerRenderer` (reset by `LayerRenderer.reset_frame_counters`,
-`layer_renderer.cr:41-43`) track how each `viewport_cache` recenter was resolved. Use these in
+Module-level class properties on `LayerRenderer` (reset by `LayerRenderer.reset_frame_counters`) track how each `viewport_cache` recenter was resolved. Use these in
 perf-budget specs to measure the delta across a scroll session, not an absolute duration:
 
 | Counter | What it counts |
 |---------|----------------|
-| `LayerRenderer.frame_full_recenter_count` | Recenters with no usable overlap — buffer cleared and fully re-rendered |
-| `LayerRenderer.frame_blit_shift_count` | Recenters via blit-shift — existing buffer content shifted, only newly exposed edges re-rendered |
-| `LayerRenderer.frame_realloc_count` | Backend buffer reallocations (a grow event; the "allocation storm" these counters guard against) |
+| `LayerRenderer::FrameCounters.frame_full_recenter_count` | Recenters with no usable overlap — buffer cleared and fully re-rendered |
+| `LayerRenderer::FrameCounters.frame_blit_shift_count` | Recenters by a move — the buffer's pixels moved by one `copy_within` (`GpuWork.moves`), the record with them, and the uncovered strips repainted as damage |
+| `LayerRenderer::FrameCounters.frame_realloc_count` | Backend buffer reallocations (a grow event; the "allocation storm" these counters guard against) |
 
 A healthy scroll session shows `frame_blit_shift_count >> frame_full_recenter_count` and
 `frame_realloc_count == 0`, confirming the sliding-window cache is working correctly.
@@ -2017,8 +1665,8 @@ At the time of the drag bug discovery, layout was not instrumented:
 **Lesson**: Instrument what's expensive (layout!), not just what's visible (primitives)
 
 **Current state**: `layout_count` is implemented. `TestRenderer#layout_count` (`test_renderer.cr:39`)
-delegates to `Widget.layout_count` (a class-variable counter incremented inside `Widget#layout`).
-`backend_blit_count` is also present; layers rendered per frame are `LayerRenderer.frame_layer_count`. Do not re-add hand-rolled versions of these counters.
+delegates to `Widget::Counters.layout_count` (a class-variable counter incremented inside `Widget#layout`).
+`backend_blit_count` is also present; layers rendered per frame are `LayerRenderer::FrameCounters.frame_layer_count`. Do not re-add hand-rolled versions of these counters.
 
 ### Using the Instrumentation in Tests
 
@@ -2191,18 +1839,18 @@ def to_primitives(bounds)
   primitives { fill_rect(bounds, color) }   # reading `color` auto-captures it as a dependency
 end
 # Setting `self.color = ...` bumps the version → node stale → widget re-renders.
-  → Triggers: Render (selective) + Composite
-  → Cost: O(1) - one widget
+  → Triggers: Render (the widget's rect is the damage) + Composite
+  → Cost: O(1) paint - one widget
   → Example: Button hover
 
 # Structural state changed (visible/enabled/focus highlight, drag/reflow)
 widget.mark_needs_render
   → For state that ISN'T paint content backed by a Source. The escape hatch, not the default.
-  → Triggers: Render (selective) + Composite
-  → Cost: O(1) - one widget
+  → Triggers: a pass of the layer + Composite - repaints only output that changed
+  → Cost: O(walk), O(1) paint
 
 # Size changed (widget resized)
-widget.mark_needs_layout         # or a reactive_property declared `layout: true`
+widget.mark_needs_layout         # structure; a field its measure reads re-lays out by itself
   → Triggers: Layout (full) + Render (full) + Composite
   → Cost: O(n) - entire tree
   → Example: Panel resize
@@ -2269,11 +1917,11 @@ mark_needs_layout  # ← Unnecessary full layout!
 layer.bounds = @bounds
 ```
 
-❌ **DON'T: Render background as primitive in selective rendering**
+❌ **DON'T: Render a layer owner's background as a primitive**
 ```crystal
 def get_primitives(bounds)
   primitives do
-    fill_rect(bounds, background_color)  # ← Overwrites children!
+    fill_rect(bounds, background_color)  # ← painted again over every damage rect, after the clear did
     # children rendered after this
   end
 end
@@ -2363,16 +2011,16 @@ Widget State Machine:
 **Key Architectural Points:**
 
 1. **Two Trees**: Widget tree (UI structure) and Layer tree (render caching)
-2. **Three Phases**: Layout (O(n)) → Render (O(dirty)) → Composite (O(layers))
+2. **Three Phases**: Layout (O(n)) → Render (O(damage)) → Composite (O(layers))
 3. **Critical Invariant**: Position changes don't need layout - only compositor update
-4. **Selective Rendering**: Only re-render dirty widgets, not entire tree
+4. **Damage Repaint**: each layer diffs its record and repaints only what changed - the one render path
 5. **Widget-Local Coords**: Primitives at (0,0) origin enable caching across moves
-6. **Layer Background**: Background is layer property, not primitive (prevents overwrites)
+6. **Layer Background**: Background is layer property, not primitive (the damage clear paints it)
 7. **Incremental Layout**: Template method pattern skips layout for clean widgets with unchanged constraints
 
 **Performance Model:**
 - Layout: O(path) for dirty widget, O(n) only for window resize
-- Render: O(dirty) - selective rendering
+- Render: O(walk) + O(damage) painted
 - Composite: O(layers) - always runs, very fast
 
 **Layout Optimization (Template Method):**
@@ -2380,7 +2028,7 @@ Widget State Machine:
 - Subclasses implement `perform_layout()` instead
 - Skip check: `!needs_layout? && constraints == @last_constraints`
 - When skipping: just update `@bounds.position`, no recursion
-- Layer-owning widgets (Popup, MenuBar) override `can_skip_layout?` to never skip
+- Layer-owning widgets (Popup, MenuBar, ...: `LayerOwner#can_skip_layout?`) never skip while they hold their layer
 
 **Instrumentation:**
 - MUST track layout calls (would have caught the bug!)
@@ -2390,7 +2038,7 @@ Widget State Machine:
 **Critical for Understanding:**
 - Position change ≠ layout needed
 - Layer caching = O(1) drag performance
-- Background color architecture prevents selective render bugs
+- Background color architecture: the background is painted once, by the clear
 - Constraint caching = O(path) layout for single dirty widget
 
 ## Keyboard and panels
@@ -2419,16 +2067,25 @@ no panel at all (a widget of the window body, a popup, or nobody).
   marks the widget for render, so on any other widget it would cost a frame that paints nothing new: a
   VirtualMatrix shows its cursor by its own overlay flash, a TextInput its focus by its border and caret.
   `spec/input/focus_flash_painters_spec.cr` holds every focusable widget class to its answer.
-- **Tab stops.** A Tab stop is focusable, enabled and shown (`Widget#shown_children`: a collapsed TreeNode shows
-  only its header, Tabs only its active page). Tab, Shift+Tab and the arrows move among the Tab stops of the
-  keyboard's panel.
+- **Tab stops.** A Tab stop takes the keyboard (`Widget#takes_keyboard?`: focusable and it acts - enabled and shown
+  along its chain; `Widget#shows?`: a collapsed TreeNode shows only its header, Tabs only its active page). Tab,
+  Shift+Tab and the arrows move among the Tab stops of the keyboard's panel; from a holder that is no stop (disabled
+  while it held the keyboard) Tab moves on from where it sits (`FocusCycler#find_next`).
+- **A disabled widget never takes the keyboard.** `FocusManager#focus` refuses a widget that does not
+  `takes_keyboard?`, whoever asks: a click on a disabled field leaves the keyboard where it was. A widget disabled
+  while it holds the keyboard (a rebuild greyed it) keeps it and hears nothing - keys, text, Tab's first dibs and
+  Enter / Space go to `FocusManager#listener`, the holder only while it takes the keyboard - so nothing jumps
+  elsewhere and no on_blur runs mid-build. Enter / Space on such a button is still that button's (KeyboardDispatch
+  reads the holder): it does nothing and never falls through to a dialog's Enter = Ok. Its focus flash runs on.
   - A WindowPanel is a wall for every walk but its own. From a panel, Tab never leaves it; from the window body,
     Tab never enters one.
   - From nobody, Tab and the arrows enter the front panel.
   - The focused widget still gets the key first: a VirtualMatrix keeps Tab for its cursor. F6 / Shift+F6 walk the
     same Tab stops without asking it - the way from a grid to its panel's other parts.
 - **Keys go to the keyboard's panel.** Every panel shortcut goes to the keyboard's panel: the front one when
-  nobody holds the keyboard, none for a widget of the window body or a popup. Enter and Space first press a
+  nobody holds the keyboard, a popup's anchor's for a widget in a popup (a combo list's field: its box's panel - the
+  list takes Escape and Enter first), none for a widget of the window body. Another panel's shortcuts never get a
+  press; among one context's, the first that acts in tree order takes it. Enter and Space first press a
   focused widget that `takes_activation_keys?` (Button, Checkbox, tab header, section header). A dialog's Enter
   shortcut (Ok) therefore acts from its text field, not from a focused Cancel.
 - **Ctrl+Tab rotates.** Ctrl+Tab closes open popups and menus, then rotates the open panels in z-order; this is a
@@ -2452,18 +2109,23 @@ Proxy focus is the mechanism by which a container widget (currently VirtualMatri
 
 ```
 VirtualMatrix (real focus, owns grid nav)
-  └── @proxy_focused_widget → TextInput cell
+  └── @proxy_edit (ProxyEdit: widget, rc, commit baseline) → TextInput cell
         @proxy_focused = true
         effectively_focused? = true → renders cursor, handles text
 ```
 
-VirtualMatrix manages `@proxy_focused_widget`. When the cursor moves to a new cell, it calls `deactivate_proxy_focus` on the old cell and `activate_proxy_focus` on the new one (if the cell is `focusable?`).
+VirtualMatrix manages `@proxy_edit` (read as `proxy_focused_widget`). When the cursor moves to a new cell, it
+commits the old cell's edit (a value moved from the record's commit baseline), calls `deactivate_proxy_focus` on it
+and `activate_proxy_focus` on the new one (if the cell `takes_keyboard?`: focusable and enabled). A cell instance disabled
+while it holds the proxy keeps it and hears nothing: the grid forwards clicks, keys and text only to a proxy that takes
+the keyboard. A cell its adapter repaints disabled (an invalidation) is a new cell: the invalidation ends the open edit,
+as every invalidation does (committed), and the repainted cell takes no proxy.
 
 ### Widget Contract
 
 | Method | Purpose |
 |--------|---------|
-| `focusable?` | Container checks this to decide if a cell can receive proxy focus |
+| `takes_keyboard?` | Container checks this to decide if a cell can receive proxy focus (`focusable?` and enabled) |
 | `activate_proxy_focus` | Called on cell when it gains proxy focus (setup: start cursor blink, etc.) |
 | `deactivate_proxy_focus` | Called on cell when it loses proxy focus (teardown) |
 | `effectively_focused?` | Returns true if real-focused OR proxy-focused — use for render decisions |
@@ -2474,7 +2136,7 @@ VirtualMatrix manages `@proxy_focused_widget`. When the cursor moves to a new ce
 
 VirtualMatrix's `on_key_down` dispatches events in two phases:
 
-1. **Proxy forwarding** (if `@proxy_focused_widget` exists):
+1. **Proxy forwarding** (if `proxy_focused_widget` exists):
    - Arrow keys → forwarded only if `wants_arrow_keys?` (TextInput FullEdit mode)
    - Tab → not forwarded; falls through to grid navigation below
    - Everything else (Enter, Escape, Backspace, Delete, etc.) → forwarded to cell
@@ -2514,10 +2176,10 @@ they live outside the DSL tree, so reconciliation cannot touch them.
 
 ```crystal
 # Add a popup or modal that persists across rebuilds
-window.add_overlay(popup)   # Sets popup.parent = window, calls mark_needs_layout
+window.add_overlay(popup)   # Takes it from any parent's list, links it to the window (not into @children)
 
 # Remove it when dismissed
-window.remove_overlay(popup)  # Clears popup.parent, calls mark_needs_layout
+window.remove_overlay(popup)  # Drops it from @overlays; if still the window's, it leaves the tree for good
 ```
 
 Both methods are defined in `src/widgets/window.cr`.
@@ -2534,14 +2196,15 @@ def copy_state_from(old : Widget)
   return if old_window.same?(self)
 
   old_window.overlays.each do |overlay|
-    overlay.parent = self
+    link_unlisted(overlay)
     @overlays << overlay
   end
   old_window.overlays.clear
 end
 ```
 
-This ensures that an open popup is not lost when the DSL app rebuilds.
+This ensures that an open popup is not lost when the DSL app rebuilds - unless the rebuild gave a combo other items:
+then its list closes (a pick there would name an index into the old list), and the user opens it again.
 
 ### Hit Testing and Click-Outside Behavior
 

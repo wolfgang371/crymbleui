@@ -13,9 +13,30 @@ require "../../src/testing/test_renderer"
 # 0×0; update_visible_cells' creation loop skipped re-laying-out already-active cells, so the zeroed
 # top rows never regained bounds and collect_all_widgets_recursive (correctly) dropped them.
 #
-# Guarded via the RENDER-DISPOSITION oracle (TestRenderer#widget_disposition), NOT pixels: a dropped
-# cell never reaches a paint point, so its disposition is nil (absent). The fix gives the top cells
-# a real disposition (:rendered fresh into the grown buffer).
+# Guarded two ways, because headless retains a buffer's pixels where SFML may not (pixels alone cannot see a
+# cell the frame dropped on a layer that repaints everything it holds):
+#   - the window shows each top cell as a fresh render of the same state does (the user-visible claim);
+#   - a forced fresh render reaches each top cell (a disposition: a DROPPED cell - zeroed bounds, out of the
+#     walk - never reaches a paint point, whichever way the layer paints);
+#   (a third way, that the frame itself painted each top cell, was asked only of the texture path, since removed: a
+#     layer that repaints damage keeps its pixels with its record, so an unchanged cell is rightly not painted again.)
+# `from`: the first row and column judged (1 with a pinned row and column: their sticky cells stand on the bands)
+private def gg_top_cells(matrix : CrymbleUI::VirtualMatrix, from : Int32 = 0) : Array(CrymbleUI::Widget)
+  (from..from + 4).flat_map { |r| (from...5).map { |c| matrix.active_cells[{r, c}]? } }.compact
+end
+
+# The claims above, after the frame under test has been rendered
+private def gg_judge(renderer, app, matrix : CrymbleUI::VirtualMatrix, from : Int32 = 0) : Nil
+  top_cells = gg_top_cells(matrix, from)
+  top_cells.should_not be_empty
+  layer = matrix.content_layer.not_nil!
+  top_cells.each { |cell| painted_ink?(cell).should be_true, "#{cell.path_id} shows no ink" }
+  shown = top_cells.map { |cell| shown_pixels(cell) }
+  layer.mark_needs_clear_and_render # the oracle: the same state painted from scratch
+  renderer.render_frame(app)
+  top_cells.count { |cell| !renderer.widget_disposition(cell).nil? }.should eq(top_cells.size)
+  top_cells.map { |cell| shown_pixels(cell) }.should eq(shown)
+end
 
 private class CellAdapter
   include CrymbleUI::Widgets::VirtualMatrix::HeaderlessMatrixAdapter
@@ -33,7 +54,48 @@ private class CellAdapter
   end
 end
 
+# The same cells with the first row and column PINNED (sticky): the collapsed frame's flush re-places the sticky cells
+# (its sticky pass) while the content cells stay zeroed - so no single cell can stand for "the cells were zeroed"
+private class PinnedCellAdapter < CellAdapter
+  def get_scrollorder : {Array(Int32), Array(Int32)}
+    {(1...row_count).to_a + [0], (1...col_count).to_a + [0]}
+  end
+end
+
+private def gg_reexpand(adapter, from : Int32) : Nil
+  CrymbleUI::Theme.set(:dark)
+  renderer = CrymbleUI::Testing::TestRenderer.new(700, 950)
+  app = TestApp.new
+  window = CrymbleUI::Window.new("T", 700, 950)
+  panel = CrymbleUI::WindowPanel.new("Shape", 20.0, 20.0, 520.0, 720.0)
+  vstack = CrymbleUI::VStack.new(spacing: 4.0)
+  vstack.add_child(CrymbleUI::Button.new("Header") { })
+  tree = CrymbleUI::TreeNode.new("Perspective", expanded: true)
+  matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "m")
+  inner_exp = CrymbleUI::Expanded.new
+  inner_exp.add_child(matrix)
+  tree.add_child(inner_exp)
+  outer_exp = CrymbleUI::Expanded.new
+  outer_exp.add_child(tree)
+  vstack.add_child(outer_exp)
+  panel.add_child(vstack)
+  window.add_child(panel)
+  app.root_widget = window
+  renderer.settle_rendering(app)
+  tree.toggle # collapse (matrix + its cells → 0×0)
+  renderer.render_frame(app)
+  matrix.bounds.height.should eq(0.0) # instrument: the matrix really collapsed
+  tree.toggle # re-expand back to the SAME size
+  renderer.render_frame(app)
+  gg_judge(renderer, app, matrix, from)
+end
+
 describe "VirtualMatrix grow-ghost: top rows survive collapse → expand → re-grow" do
+  # Pinned first row and column: the content cells must come back too, not only the sticky ones
+  it "paints the body after a plain collapse → re-expand with a pinned row and column" do
+    gg_reexpand(PinnedCellAdapter.new, 1)
+  end
+
   it "paints the top rows after a collapse zeros their cell bounds and the panel re-grows" do
     CrymbleUI::Theme.set(:dark)
     renderer = CrymbleUI::Testing::TestRenderer.new(700, 950)
@@ -60,9 +122,9 @@ describe "VirtualMatrix grow-ghost: top rows survive collapse → expand → re-
     ex = panel.x + panel.width / 2.0
     tree.toggle # collapse — zeros the matrix cells' bounds
     renderer.render_frame(app)
+    gg_top_cells(matrix).all? { |cell| cell.bounds.width == 0.0 }.should be_true # instrument: zeroed
     panel.on_mouse_down(CrymbleUI::Vec2.new(ex, panel.y + panel.height - 3.0))
     panel.on_mouse_move(CrymbleUI::Vec2.new(ex, panel.y + 40.0)) # shrink small
-    panel.pre_render_flush
     renderer.render_frame(app)
     panel.on_mouse_up(CrymbleUI::Vec2.new(ex, panel.y + 40.0))
     renderer.render_frame(app)
@@ -70,23 +132,18 @@ describe "VirtualMatrix grow-ghost: top rows survive collapse → expand → re-
     renderer.render_frame(app)
     panel.on_mouse_down(CrymbleUI::Vec2.new(ex, panel.y + panel.height - 3.0))
     panel.on_mouse_move(CrymbleUI::Vec2.new(ex, panel.y + 760.0)) # resize taller (the grow frame)
-    panel.pre_render_flush
     renderer.render_frame(app)
 
-    # The top rows (0..4) must have been PAINTED in the grow frame, not dropped. A culled cell has no
-    # disposition (nil); the fix gives each a real one. Before the fix these were all nil (blank top).
-    top_cells = (0..4).flat_map { |r| (0...5).map { |c| matrix.active_cells[{r, c}]? } }.compact
-    top_cells.should_not be_empty
-    painted = top_cells.count { |cell| !renderer.widget_disposition(cell).nil? }
-    painted.should eq(top_cells.size)
+    # The top rows (0..4) must show in the grow frame, not be dropped (before the fix: blank top).
+    gg_judge(renderer, app, matrix)
   end
 
   # The uncovered scenario: a PLAIN collapse → expand (no intervening shrink/resize). The matrix goes
   # 0 → full directly; the zero size is never rendered (a culled layer early-bails without stamping
-  # @last_rendered_bounds), so size_changed?/grew? read false on the way back and the grow-repaint path
+  # @last_rendered_bounds), so size_changed? reads false on the way back and the grow-repaint path
   # never fires → the whole viewport body is dropped (only a sticky Rank column would survive in the
-  # app). On SFML the RenderTexture shows this as blank; headless retains its pixel array, so this MUST
-  # be guarded via the disposition oracle (a dropped cell has a nil disposition), never pixels.
+  # app). On SFML the RenderTexture shows this as blank; headless retains its pixel array, so pixels alone
+  # cannot guard it on a texture layer: gg_judge asks that layer's frame disposition too (see the header).
   it "paints the body after a plain collapse → re-expand (no resize in between)" do
     CrymbleUI::Theme.set(:dark)
     renderer = CrymbleUI::Testing::TestRenderer.new(700, 950)
@@ -110,12 +167,10 @@ describe "VirtualMatrix grow-ghost: top rows survive collapse → expand → re-
 
     tree.toggle # collapse (matrix + its cells → 0×0)
     renderer.render_frame(app)
+    matrix.bounds.height.should eq(0.0) # instrument: the matrix really collapsed
     tree.toggle # re-expand back to the SAME size — no resize
     renderer.render_frame(app)
 
-    top_cells = (0..4).flat_map { |r| (0...5).map { |c| matrix.active_cells[{r, c}]? } }.compact
-    top_cells.should_not be_empty
-    painted = top_cells.count { |cell| !renderer.widget_disposition(cell).nil? }
-    painted.should eq(top_cells.size)
+    gg_judge(renderer, app, matrix)
   end
 end

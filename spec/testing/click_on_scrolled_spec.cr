@@ -10,7 +10,7 @@ class ClickSpy < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(c : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(c : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(c.max_width, 40.0)
   end
 
@@ -52,7 +52,7 @@ describe "GUITestHelpers#click_on inside a scrolled ScrollView" do
     app.root_widget = window
     renderer.render_frame(app)
 
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 120.0))
+    sv.scroll_offset = CrymbleUI::Vec2.new(0.0, 120.0)
     renderer.render_frame(app)
     target.viewport_bounds.y.should_not eq(target.absolute_bounds.y) # instrument: really scrolled
 

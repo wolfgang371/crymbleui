@@ -8,12 +8,17 @@ require "../../src/layout/vstack"
 # reach THAT box - one that still reaches the old box acts on a discarded tree. Each case names the mutation
 # that turns it red.
 
-# A focus scope (as a grid is) that records the keys handed back to it.
+# A focus scope (as a grid is) that records the keys handed back to it; its box is its cell.
 class KeyScope < CrymbleUI::VStack
   getter keys = [] of SF::Keyboard::Key
 
   def is_focus_scope? : Bool
     true
+  end
+
+  # Its boxes are its cells, as a grid's are: the keyboard reaches them through it (FocusManager#popup_return)
+  def holds_cell?(widget : CrymbleUI::Widget) : Bool
+    widget.parent.same?(self)
   end
 
   def on_key_down(key : SF::Keyboard::Key, control : Bool, shift : Bool, alt : Bool = false) : Bool

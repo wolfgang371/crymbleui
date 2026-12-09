@@ -21,7 +21,7 @@ require "../../src/dsl/builder"
 private class UnpublishedLayerWidget < CrymbleUI::Widget
   getter my_layer : CrymbleUI::Layer?
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(10.0, 10.0)
   end
 

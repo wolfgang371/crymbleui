@@ -6,6 +6,7 @@ describe "WindowPanel performance optimizations" do
             panel = CrymbleUI::WindowPanel.new("Test", 100.0, 100.0, 200.0, 150.0)
 
             panel.move_to(200.0, 200.0)
+            panel.layout(CrymbleUI::BoxConstraints.loose(CrymbleUI::Size.new(1000.0, 1000.0)), CrymbleUI::Vec2.zero) # the panel lays itself out where it was moved
 
             panel.x.should eq(200.0)
             panel.y.should eq(200.0)
@@ -44,6 +45,7 @@ describe "WindowPanel performance optimizations" do
 
             # Move panel programmatically
             panel.move_by(50.0, 50.0)
+            window.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0)) # the frame's layout: the panel lays itself out where it was moved
 
             # Button's relative position unchanged
             button.bounds.x.should be_close(initial_btn_rel_x, 0.1)
@@ -61,7 +63,7 @@ describe "WindowPanel performance optimizations" do
     # Goals:
     #   - Panel moves (move_to/move_by) should not trigger cache re-render
     #   - Only content changes should trigger re-render
-    #   - Expected: cache_render_count == 0 after position changes
+    #   - Expected: no widget re-rendered after position changes
 
     describe "render count optimization" do
         it "re-renders cache when panel content actually changes" do
@@ -76,7 +78,7 @@ describe "WindowPanel performance optimizations" do
             constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
             window.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0))
 
-            CrymbleUI::Widget.reset_render_counts
+            CrymbleUI::Widget::Counters.render_count = 0
 
             # Changing button appearance should trigger cache re-render
             button.mark_needs_render
@@ -117,6 +119,7 @@ describe "WindowPanel performance optimizations" do
                 point = CrymbleUI::Vec2.new(point.x + 10.0, point.y)
                 panel.on_mouse_move(point)
             end
+            window.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0)) # the frame's layout: the panel lays itself out where it was moved
 
             # During drag, panel position changes but children NOT re-laid out
             panel.x.should be_close(200.0, 1.0)  # Moved by ~100px

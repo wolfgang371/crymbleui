@@ -28,7 +28,7 @@ describe "Focusable Widgets" do
         # Layout first to set state to Clean
         constraints = CrymbleUI::BoxConstraints.loose(CrymbleUI::Size.new(200.0, 100.0))
         button.layout(constraints, CrymbleUI::Vec2.zero)
-        button.clear_state_for_test
+        button.state = CrymbleUI::WidgetState::Clean
 
         button.focus_highlighted = true
 

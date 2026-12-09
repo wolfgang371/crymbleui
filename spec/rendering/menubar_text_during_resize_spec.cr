@@ -1,12 +1,11 @@
 require "../spec_helper"
 require "../../src/testing/test_renderer"
 
-# BUG: Menu text (labels like "File", "Edit") is invisible during panel resize.
-# Text only appears after resize stops (on mouse_up).
+# Menu text (labels like "File", "Edit") must stay visible during a panel resize, not only after it stops (a bug
+# once).
 #
-# Root cause: During selective rendering, only MenuBar is marked dirty.
-# Menu children (which render the text) are NOT marked, so they're skipped.
-# When resize stops, full layout triggers full render → text appears.
+# The resize repaints the menubar's damage; every widget the damage meets repaints in it, parent first, so the
+# Menu's label is painted over the strip in the same pass.
 
 describe "MenuBar text during resize" do
   it "Menu text should be rendered during panel resize (not just after)" do
@@ -35,7 +34,7 @@ describe "MenuBar text during resize" do
     renderer.settle_rendering(app)
 
     # Start resize on right edge
-    panel_right_edge = 100.0 + 300.0
+    panel_right_edge = 100.0 + 300.0 - 1.0 # the panel's last column: it paints 100 .. 100 + width - 1
     renderer.mouse_down(panel_right_edge, 150.0)
     renderer.render_frame(app)
 
@@ -47,16 +46,15 @@ describe "MenuBar text during resize" do
     panel.width.should eq(350.0)
 
     # The menu text must be VISIBLE during the resize — the original bug blanked it until mouse-up.
-    # renders it via the full-content layout during resize (the Content layer re-renders the
-    # whole menubar; no per-Menu dirty-marking needed). Behaviour check: sample the menu's composited
-    # region for glyph pixels (non-background) — the honest signal, not dirty-set membership.
+    # Behaviour check: sample the menu's composited region for glyph pixels.
+    # The strip's own colour, read at the menu's corner (no glyph there): a text pixel is one that differs from it.
     mb = menu.absolute_bounds
-    bg = CrymbleUI::Theme.current.menubar_background
+    strip = renderer.backend.get_pixel(mb.x.to_i + 1, mb.y.to_i + 1)
     text_px = 0
     ((mb.x.to_i + 2)...(mb.x + mb.width).to_i - 2).each do |px|
       ((mb.y.to_i + 2)...(mb.y + mb.height).to_i - 2).each do |py|
         c = renderer.backend.get_pixel(px, py)
-        text_px += 1 if c && c != bg
+        text_px += 1 if c && c != strip
       end
     end
     text_px.should be > 0

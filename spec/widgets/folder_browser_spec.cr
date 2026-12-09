@@ -101,6 +101,24 @@ describe CrymbleUI::FolderBrowser do
     b.items.map(&.name).should contain "c.log"
   end
 
+  {% unless flag?(:win32) %} # a symlink needs a privilege there
+    it "lists every entry but those whose stat fails (a symlink loop): an error costs its entry only" do
+      root = File.tempname("folder_browser_loop")
+      Dir.mkdir_p(root)
+      # A link to itself: stat says ELOOP, which File.info? raises (a dangling link it answers nil). One made first, one
+      # in the middle, one last, so a loop comes early in the listing whatever order the filesystem lists in.
+      folders = (0...20).map { |i| "d%02d" % i }
+      folders.each_with_index do |f, i|
+        File.symlink("loop#{i}", "#{root}/loop#{i}") if i % 10 == 0
+        Dir.mkdir("#{root}/#{f}")
+      end
+      File.symlink("loop20", "#{root}/loop20")
+      File.symlink("nowhere", "#{root}/dangling")
+      ui = CrymbleUI::Testing::Driver.new(BrowserApp.new(root), 800, 600)
+      names(ui).should eq ["../"] + folders.map { |f| "#{f}/" }
+    end
+  {% end %}
+
   it "re-sorts and re-filters in memory: only walking and refresh read the disk" do
     root = tree
     b = OpenFile.new(root)

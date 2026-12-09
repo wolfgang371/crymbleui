@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Live demo](https://img.shields.io/badge/demo-try%20it%20in%20your%20browser-2ea44f)](https://wolfgang371.github.io/crymbleui/)
 
-**Version 1.11.0**
+**Version 1.12.0**
 
 A nice and fast GUI framework for Crystal.
 Declarative and reactive.
@@ -15,7 +15,8 @@ Declarative and reactive.
 Its name is a pun of Crystal and nimble :smiley:
 
 Desktop apps with an SFML 3.0 backend, for Linux and Windows (Windows needed slight patching of SFML, included
-here) - and the same app, unchanged, as a web page running in the browser (WebAssembly; see [Building for the browser](#building-for-the-browser)).
+here; macOS is not a supported platform - no CI runner builds it, and of it only the shortcut mapping, Cmd for `^`, is
+tested) - and the same app, unchanged, as a web page running in the browser (WebAssembly; see [Building for the browser](#building-for-the-browser)).
 
 **Try it in your browser** - nothing to install (a desktop browser with mouse and keyboard; tested in Chromium and Firefox):
 
@@ -27,9 +28,9 @@ CrymbleUI is fully AI generated.
 
 Its first line of code emerged 2.11.2025, 19:46.
 
-Currently is has:
-- src/: ~42213 LOC
-- spec/: ~88461 LOC
+Currently it has:
+- src/: ~46208 LOC
+- spec/: ~129914 LOC
 
 ## Used by
 
@@ -44,11 +45,17 @@ blit-shift scrolling path were all built against a real application under real l
 that shaped them -- stale pixels after a fast scroll, a column that would not narrow again, a
 ghosted logo behind a resized panel -- were found by using it, not by testing it.
 
+## Also for Rust
+
+[**crymbleui-rs**](https://github.com/wolfgang371/crymbleui-rs) is this library for Rust: a typed Rust builder
+generated from this library's own builder signatures, with this engine linked in as a static library. Every
+tutorial and example of this repository is ported there and compared with its original here, pixel for pixel.
+
 ## Features
 
 - **Declarative DSL** - Build UIs with a clean, SwiftUI-inspired syntax
 - **Reactive State** - Pull-based, auto-capturing: widgets re-render whenever a value they read changes
-- **Performant** - Uses several internal caching techniques
+- **Performant** - damage repaint (each layer repaints only what changed) and layer compositing; performance is gated by counted instructions, not by timing
 - **Rich Widget Set** - Buttons, text inputs, checkboxes, single- and multi-select combo boxes, scroll views, menus, panels, and more
 - **Drag & Drop** - Type-safe drag and drop with accept filtering
 - **Keyboard Navigation** - Tab focus, shortcuts, and accessibility support
@@ -93,6 +100,8 @@ Then run:
 shards install
 ```
 
+Shipping an optimized (`--release`) build on x86_64? Read the [build note](#build-note-optimized-x86_64-builds-and-a-known-llvm-bug) first.
+
 ## Quick Start
 
 In `src/hello.cr`:
@@ -127,6 +136,25 @@ crystal run src/hello.cr
 and many more in examples/
 
 ## New Features
+
+### v1.12.0
+
+The engine, overhauled - some 1,360 commits since v1.11.0. What an app notices:
+
+1. **One render path** - damage repaint per layer, and layout arithmetic on a 1/256 px grid.
+2. **Actions follow the tree** - a widget acts only while it is shown and enabled, a shortcut is a click, and two actions on one chord are reported.
+3. **The hover follows what is under the pointer** - also when the content moves under a resting pointer (a scroll, a popup that closes, a resize).
+4. **A stricter DSL** - every builder declares what it returns, options are typed (`expanded(fit:)`, `split(direction)`), and a grid's block builds each cell once.
+5. **WindowPanel** - borders on whole pixels, resize handles per axis, and the cursor is what the widget under the point prefers.
+6. **Narrower surface** - 19 setters only their own class writes are private; the checkbox builders take `background_color:`. See [Migration](docs/MIGRATION.md).
+7. **Reproducible performance** - widgets hash by a creation serial instead of their address, so instruction counts repeat run to run.
+
+---
+
+#### For Rust
+[crymbleui-rs](https://github.com/wolfgang371/crymbleui-rs) brings this library to Rust: a typed builder generated from this library's builder signatures, this engine linked in as a static library, and all tutorials and examples ported and compared with their originals. It needs this release or later.
+
+---
 
 ### v1.9.0
 
@@ -300,7 +328,7 @@ The first stable release. What defines CrymbleUI:
 1. **Declarative & reactive** — a clean, SwiftUI-inspired DSL over pull-based, auto-capturing state: widgets re-render when a value they read changes.
 2. **VirtualMatrix** — a flagship virtual grid of arbitrary size, with automatic sticky headers (rows *and* columns, arbitrarily nested), automatic cell merging, in-cell editing, keyboard cut/paste/insert/delete, and cell drag-and-drop.
 3. **RecursiveGrid** — a 2D layout grid with automatic cell spanning; any cell can nest another grid, and its neighbours span to match.
-4. **Fast by construction** — per-widget texture caching, layer compositing, and a viewport-cache blit-shift make scrolling *and* column/row resizing translate cached pixels instead of re-rendering the grid.
+4. **Fast by construction** — damage repaint (each layer repaints only what changed), layer compositing, and moving a scrolled buffer's pixels in place make scrolling *and* column/row resizing translate cached pixels instead of re-rendering the grid.
 5. **Batteries included** — buttons, text inputs, checkboxes, single- and multi-select combo boxes, scroll views, menus, panels, trees and images; type-safe drag & drop, keyboard navigation, and right-click context menus.
 6. **Themeable & portable** — runtime light/dark theming (JSON-configurable) on an SFML 3.0 backend for Linux and Windows, with a headless test renderer for pixel-level testing.
 
@@ -1759,7 +1787,7 @@ class ColoredCircle < CrymbleUI::Widget
     super()
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@radius * 2, @radius * 2)
   end
 
@@ -1852,6 +1880,17 @@ CrymbleUI.run(CustomWidgetDemo.new)
 ```
 
 </details>
+
+**Layout arithmetic in a custom widget.** The library lays its own widgets out on a grid of 1/256 px (bounds
+stay `Float64`; a widget laid out at 20.3 reads 20.30078125 - see docs/RENDERING_LAWS.md, "The layout grid"). A
+custom widget keeps computing in floats and needs no new type; three rules keep it on good terms with the grid:
+
+- **R1 - compare on the grid.** A float measurement compared with laid-out bounds can differ from them by up to
+  1/512 px without meaning anything; compare `CrymbleUI::Layout.on_grid(measured) > CrymbleUI::Layout.on_grid(bounds.width)`.
+- **R2 - write on the grid.** A widget that sets bounds outside `layout` (a drag, an overlay placement) writes
+  `CrymbleUI::Layout.on_grid(v)`; otherwise the next layout snaps it, at the cost of a re-render.
+- **R3 - unbounded is `Float64::INFINITY`.** Derive a child constraint with `{x - padding * 2, 0.0}.max`, never a
+  clamp to `Float64::MAX`: MAX is a finite number, and a widget handed it as a bound is skipped and reported.
 
 ---
 ### Tutorial 22: VirtualMatrix with Sticky Headers
@@ -2475,7 +2514,7 @@ end
 
 ---
 ### Tutorial 30: Fitted - a clock that follows the window
-A clock whose digits grow and shrink with the window: `fitted { }` shows its one child scaled to the space it is given, and no widget inside knows about it. The text is rasterised at its final size (crisp at any size), and a click lands where it is drawn.
+A clock whose digits grow and shrink with the window: `fitted { }` shows its one child scaled to the space it is given, and no widget inside knows about it. The text is rasterised at a whole size (crisp at any size; the largest at which it stays within its box), and a click lands where it is drawn.
 
 
 
@@ -2527,6 +2566,7 @@ The spec that drives it, headless - `spec/tutorials/tutorial_30_spec.cr`, part o
 require "../spec_helper"
 require "../../src/testing/driver"
 require "../../tutorials/tutorial-30"
+require "../support/scaled_text_fonts"
 
 describe ClockApp do
   it "shows the time and ticks every second" do
@@ -2554,6 +2594,27 @@ describe ClockApp do
       box.width.should be_close(width - CrymbleUI::Window::CONTENT_PADDING * 2, 0.5)
     end
   end
+
+  # A real font's advances are not linear in the size: the clock, measured at 14 px and drawn at round(14 * f),
+  # ran past its box and was clipped at the right edge. Under a font whose advances round per size (as a hinted
+  # real font's do) its ink - measured with that font at the size the layer drew it - lies within the clock's box.
+  it "draws the clock within its box at every window size, under a font whose advances round per size" do
+    font = RoundedAdvanceFont.new
+    stx_with_font(font) do
+      ui = CrymbleUI::Testing::Driver.new(ClockApp.new(-> { Time.local(2026, 10, 10, 20, 41, 16) }), 360, 160)
+      {
+        {360, 160}, {590, 160}, {590, 400}, {800, 400}, {1200, 300}, {1400, 900},
+      }.each do |(width, height)|
+        ui.renderer.resize(width, height)
+        ui.app.root.not_nil!.mark_needs_layout
+        ui.settle
+        fitted = ui.find("clock_box")
+        drawn = stx_repaint(ui.app, ui.renderer, fitted)
+        drawn.map(&.text).should eq(["20:41:16"])
+        stx_assert_within_image(fitted, drawn, font)
+      end
+    end
+  end
 end
 ```
 
@@ -2576,6 +2637,45 @@ Run a specific tutorial:
 ./bin/tutorial-05
 # etc.
 ```
+
+## Build note: optimized x86_64 builds and a known LLVM bug
+
+An optimized build (`-O1` and up, or `--release`) on x86_64 may hit a known LLVM miscompile: a function returning
+a large struct is turned into a tail jump that leaves part of the struct on the x87 FPU stack, and float values go
+wrong (NaN) a few calls later, somewhere unrelated. It affects Linux, Windows and macOS on x86_64 alike (not
+aarch64 or wasm32); debug builds do not do it.
+
+crymble-ui detects it at runtime: every frame checks that the x87 stack is empty, as the ABI promises. On a fault
+it resets the stack, rebuilds its caches, writes one `[X87_FAULT] ...` line to STDERR with the details, and tells
+your app once through `App#report_display_error` - kind `DisplayErrorKind::Defect`, the message "Display error:
+this build has a known defect - please report it", and the details (the fault in hex, Crystal and LLVM versions,
+the build) as the third argument of `App#on_display_error`. Set `on_display_error` to show the details where a
+user can copy them: a Windows `-Dgui` build has no console. With only `on_event_exception` set your app gets the
+message alone, and with neither handler only the STDERR line remains.
+
+The message means the binary was miscompiled, not that the app misbehaved: values computed before the reset are
+not trusted. Rebuild in debug to confirm, and see `docs/BUGFIXING.md`, "Reading an x87 fault", for finding the
+function.
+
+The runtime check sees a leak only once the leaking code runs. Scan the binary before you ship it: add
+`--emit llvm-ir` to your SHIPPING build - that very call, so the IR is the one that binary was made from - and run
+`bin/crymble-x87-scan <binary> <its .ll>` (installed by `shards install`; on Windows, run it under Git Bash):
+
+```bash
+shards build my_app --release --no-debug --emit=llvm-ir    # shards takes the `=` form; the .ll lands beside the binary
+bin/crymble-x87-scan bin/my_app bin/my_app.ll
+```
+
+It exits 0 when the build is clean (or its target has no x87 stack), 1 when it finds a tail jump into a function
+that returns part of its result on the x87 stack - it names each caller - and 2 when it cannot judge: the .ll is
+missing or from another build, it meets a tail call whose callee or type it cannot read, the program is too small
+for a clean verdict to mean much (`--min N` lowers that floor), or the target is 32-bit x86, where every float
+returns on the x87 stack and the rule does not hold. To check that the scan sees what your compiler does, build its
+repro the same way and run `bin/crymble-x87-scan --control <repro> <its .ll>`: it exits 2 when the scan is blind.
+`bin/crymble-x87-scan --control-source` prints where the repro is.
+
+When it hits, break the tail call: return the whole struct and take the field where it is used, or keep the field
+in a local and use it before returning - or build with another compiler version. Then scan again.
 ## Building for the browser
 
 Since crymble-ui v1.9.0, any crymble-ui app also builds, unchanged, as a static web page: the same Crystal,

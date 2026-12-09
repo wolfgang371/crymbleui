@@ -1,4 +1,20 @@
 require "../spec_helper"
+require "../../src/testing/driver"
+
+# A View menu whose one checkable item is the app's state
+private class MbViewApp < CrymbleUI::App
+    include CrymbleUI::DSL::BuilderMethods
+
+    property dark = false
+
+    def build : CrymbleUI::Widget
+        window("W", 400, 300) do
+            menubar(id: "bar") do
+                menu("View", id: "view") { menu_item("Dark Mode", checked: @dark, id: "dark") { } }
+            end
+        end
+    end
+end
 
 describe CrymbleUI::MenuBar do
     describe ".new" do
@@ -269,13 +285,13 @@ describe CrymbleUI::MenuItem do
             clicked = false
             item = CrymbleUI::MenuItem.new("Dark Mode", checked: false) { clicked = true }
 
-            # Set up hierarchy: Menu -> Popup -> MenuItem
-            popup = CrymbleUI::Popup.new(width: 150.0, height: 100.0)
-            popup.add_child(item)
-            menu.add_child(popup)
+            # The menu takes the item, as the DSL does, in a Window
+            menu.add_child(item)
+            CrymbleUI::Window.new("W", 400, 300).add_child(menu)
+            menu.layout(CrymbleUI::BoxConstraints.new(max_height: 28.0), CrymbleUI::Vec2.zero)
 
             # Open menu
-            menu.on_click
+            menu.trigger_click
             menu.open?.should be_true
 
             # Click checkable item (using trigger_click, which is what the UI calls)
@@ -289,22 +305,21 @@ describe CrymbleUI::MenuItem do
         end
 
         it "closes menu when clicking non-checkable item (via trigger_click)" do
-            # Create Menu -> Popup -> MenuItem hierarchy
             menu = CrymbleUI::Menu.new("File")
 
             # Create non-checkable action item
             clicked = false
             item = CrymbleUI::MenuItem.new("New") { clicked = true }
 
-            # Set up hierarchy: Menu -> Popup -> MenuItem
-            popup = CrymbleUI::Popup.new(width: 150.0, height: 100.0)
-            popup.owner = menu  # Required for menu closing
-            popup.add_child(item)
-            menu.add_child(popup)
+            # The menu takes the item, as the DSL does (the item is the menu's: the one it closes), in a Window
+            menu.add_child(item)
+            CrymbleUI::Window.new("W", 400, 300).add_child(menu)
+            menu.layout(CrymbleUI::BoxConstraints.new(max_height: 28.0), CrymbleUI::Vec2.zero)
 
-            # Open menu
-            menu.on_click
+            # Open menu: the item is in its dropdown
+            menu.trigger_click
             menu.open?.should be_true
+            item.parent.should be_a(CrymbleUI::Popup)
 
             # Click non-checkable item (using trigger_click, which is what the UI calls)
             item.trigger_click
@@ -320,47 +335,44 @@ describe CrymbleUI::MenuItem do
     describe "menu click behavior" do
         it "clicking an open menu closes it" do
             menu = CrymbleUI::Menu.new("File")
+            menu.add_child(CrymbleUI::MenuItem.new("New") { }) # a menu opens only with items to show, in a window
+            CrymbleUI::Window.new("W", 400, 300).add_child(menu)
 
             # First click opens the menu
-            menu.on_click
+            menu.trigger_click
             menu.open?.should be_true
 
             # Second click on same menu closes it
-            menu.on_click
+            menu.trigger_click
             menu.open?.should be_false
         end
     end
 
     describe "reconciliation preserves menu state" do
-        it "keeps menu open across rebuilds when clicking checkable item" do
-            # Create old menu hierarchy (as it would be in first build)
-            old_menu = CrymbleUI::Menu.new("View")
-            old_item = CrymbleUI::MenuItem.new("Dark Mode", checked: false) { }
-            old_popup = CrymbleUI::Popup.new(width: 150.0, height: 100.0)
-            old_popup.add_child(old_item)
-            old_menu.add_child(old_popup)
-
-            # Open the menu
-            old_menu.on_click
+        # Mutation: Menu#popup_carried leaving the old items in the dropdown (it shows the old, unchecked item)
+        it "keeps menu open across rebuilds when clicking checkable item, showing the build's item" do
+            app = MbViewApp.new
+            ui = CrymbleUI::Testing::Driver.new(app, 400, 300)
+            ui.find("view").as(CrymbleUI::Menu).trigger_click
+            old_menu = ui.find("view").as(CrymbleUI::Menu)
             old_menu.open?.should be_true
 
-            # Create new menu hierarchy (as it would be created in rebuild after state change)
-            new_menu = CrymbleUI::Menu.new("View")
-            new_item = CrymbleUI::MenuItem.new("Dark Mode", checked: true) { }  # State changed
-            new_popup = CrymbleUI::Popup.new(width: 150.0, height: 100.0)
-            new_popup.add_child(new_item)
-            new_menu.add_child(new_popup)
+            app.dark = true # the item's state changed: the rebuild makes new instances
+            app.request_rebuild
+            ui.settle
 
-            # Simulate reconciliation (copy state from old to new)
-            new_menu.copy_state_from(old_menu)
-
-            # Menu should still be open after reconciliation
+            new_menu = ui.find("view").as(CrymbleUI::Menu)
+            new_menu.should_not be(old_menu)
             new_menu.open?.should be_true
+            dropdown = ui.app.root.not_nil!.as(CrymbleUI::Window).overlays.compact_map(&.as?(CrymbleUI::Popup)).find!(&.anchor.same?(new_menu))
+            dropdown.children.map(&.as(CrymbleUI::MenuItem).checked).should eq([true])
         end
     end
 
     describe "shortcut alignment" do
-        it "sets max_label_width on all menu items for consistent shortcut positioning" do
+        it "sets max_label_width on all menu items for consistent shortcut positioning (the open dropdown's column)" do
+            window = CrymbleUI::Window.new("w", 800, 600)
+            menubar = CrymbleUI::MenuBar.new
             menu = CrymbleUI::Menu.new("File")
 
             # Create menu items with different label lengths but all with shortcuts
@@ -372,13 +384,17 @@ describe CrymbleUI::MenuItem do
             menu.add_child(item1)
             menu.add_child(item2)
             menu.add_child(item3)
+            # In a Window, as every app's tree is: a menu with no window above it raises when it opens
+            CrymbleUI::Window.new("W", 400, 300).add_child(menu)
 
-            # Layout menu to trigger measurement
-            constraints = CrymbleUI::BoxConstraints.new(max_height: 28.0)
-            menu.layout(constraints, CrymbleUI::Vec2.zero)
+            menubar.add_child(menu)
+            window.add_child(menubar)
+            window_size = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
+            window.layout(window_size, CrymbleUI::Vec2.zero)
 
-            # Open menu (this should calculate and set max_label_width)
-            menu.on_click
+            # Open menu: its dropdown's layout calculates and sets max_label_width
+            menu.trigger_click
+            window.layout(window_size, CrymbleUI::Vec2.zero)
 
             # All items should have the same max_label_width
             item1.max_label_width.should be > 0
@@ -394,16 +410,14 @@ end
 
 describe CrymbleUI::Separator do
     describe "#measure" do
-        it "returns fixed height and minimal natural width" do
+        it "returns its fixed height and the width it is given: a bounded width whole, 0 when unbounded" do
+            # A menu sizing itself from its items' natural size asks unbounded: the separator claims no width
+            # there and never dominates the list; laid out at the list's bounded width, it measures that width.
             sep = CrymbleUI::Separator.new
-            constraints = CrymbleUI::BoxConstraints.new(max_width: 200.0)
-            size = sep.measure(constraints)
-
+            size = sep.measure(CrymbleUI::BoxConstraints.new(max_width: 200.0))
             size.height.should eq(CrymbleUI::Separator::SEPARATOR_HEIGHT)
-            # Separator returns 0 natural width so it doesn't dominate its
-            # column in auto-sizing layouts (see separator.cr for details).
-            # Visual stretching happens in #perform_layout, not #measure.
-            size.width.should eq(0.0)
+            size.width.should eq(200.0)
+            sep.measure(CrymbleUI::BoxConstraints.new).width.should eq(0.0)
         end
     end
 end

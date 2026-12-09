@@ -3,6 +3,59 @@ require "../../../src/widgets/virtual_matrix/sticky_math"
 
 include CrymbleUI::Widgets::VirtualMatrix
 
+# The linear sticky algorithm: the ground truth sticky_fast is checked against below (the matrix runs only
+# sticky_fast; this spec is the one user of the reference, so it lives here).
+module CrymbleUI::Widgets::VirtualMatrix::StickyMath
+  # Main sticky algorithm that computes visible indices given scroll state.
+  # This has linear runtime.
+  #
+  # Arguments:
+  # - sizes_pixel: size per element (column/row) in pixels, includes spacing
+  # - scroll_order: indices in order they scroll out (first = scrolls out first)
+  # - min_pos_pixel: left/top position of the viewport
+  # - max_pos_pixel: right/bottom position of the viewport
+  #
+  # Returns:
+  # - offset: total pixel offset of shifted-out elements
+  # - positions: Hash mapping visible index → pixel position
+  # - shifting_index: the (global) index of the currently shifting element
+  # - indices: which rows/cols are visible (paint order)
+  # - indices_with_beyond: visible indices including those just beyond viewport
+  def self.sticky(sizes_pixel : Array(Int32), scroll_order : Array(Int32), min_pos_pixel : Int32, max_pos_pixel : Int32) : {Int32, Hash(Int32, Int32), Int32, Array(Int32), Set(Int32)}
+    raise ArgumentError.new("sizes_pixel and scroll_order must have same size") unless sizes_pixel.size == scroll_order.size
+
+    num_shifted_2_scrolled_pixel = scroll_order.map { |el| sizes_pixel[el] }.accumulate { |x, y| x + y }
+
+    # How many elements are already fully shifted out
+    num_shifted = num_shifted_2_scrolled_pixel.bsearch_index { |p| p >= min_pos_pixel } || scroll_order.size
+
+    indices = (0...sizes_pixel.size).to_set
+    offset = 0
+    shifting_index = scroll_order[num_shifted]? || scroll_order.last
+
+    num_shifted.times do |i|
+      el = scroll_order[i]
+      indices.delete(el) # All those are already fully shifted out
+      offset += sizes_pixel[el]
+    end
+
+    indices_with_beyond = indices.dup
+
+    indices_array = indices.to_a.sort
+
+    # Build positions hash: index -> accumulated pixel position
+    positions = Hash(Int32, Int32).new
+    accumulated = 0
+    indices_array.each do |idx|
+      positions[idx] = accumulated
+      accumulated += sizes_pixel[idx]
+    end
+    positions[-1] = accumulated # Dummy element at end
+
+    {offset, positions, shifting_index, indices_array, indices_with_beyond}
+  end
+end
+
 # Inverse permutation of a scroll_order: inv[physical_index] = its position in scroll order.
 # This is what the matrix caches per resize and what sticky_fast/visible_indices_in_range now
 # take for O(1) shifted-membership.
@@ -13,109 +66,6 @@ private def inverse_perm(order : Array(Int32)) : Array(Int32)
 end
 
 describe StickyMath do
-  describe ".visibility_range_min" do
-    it "returns 0 for first element" do
-      # With uniform sizes, first element should be visible at position 0
-      result = StickyMath.visibility_range_min(0, [10, 10, 10, 10], [0, 1, 2, 3])
-      result.should eq(0)
-    end
-
-    it "returns cumulative offset for later elements" do
-      # Element 1 becomes visible after scrolling past element 0 (10 pixels)
-      result = StickyMath.visibility_range_min(1, [10, 10, 10, 10], [0, 1, 2, 3])
-      result.should eq(10)
-
-      result = StickyMath.visibility_range_min(2, [10, 10, 10, 10], [0, 1, 2, 3])
-      result.should eq(20)
-
-      result = StickyMath.visibility_range_min(3, [10, 10, 10, 10], [0, 1, 2, 3])
-      result.should eq(30)
-    end
-
-    it "respects scroll_order" do
-      # scroll_order [3,1,4,2,0] means:
-      # - element 3 scrolls out first (at position 0-10)
-      # - element 1 scrolls out second (at position 10-20)
-      # - element 4 scrolls out third (at position 20-30)
-      # - element 2 scrolls out fourth (at position 30-40)
-      # - element 0 scrolls out last (at position 40-50)
-      sizes = [10, 10, 10, 10, 10]
-      scroll_order = [3, 1, 4, 2, 0]
-
-      StickyMath.visibility_range_min(0, sizes, scroll_order).should eq(40) # Last to scroll out
-      StickyMath.visibility_range_min(1, sizes, scroll_order).should eq(10) # Second to scroll out
-      StickyMath.visibility_range_min(2, sizes, scroll_order).should eq(30) # Fourth to scroll out
-      StickyMath.visibility_range_min(3, sizes, scroll_order).should eq(0)  # First to scroll out
-      StickyMath.visibility_range_min(4, sizes, scroll_order).should eq(20) # Third to scroll out
-    end
-  end
-
-  describe ".visibility_range_max" do
-    it "returns 0 when element fits in window" do
-      # Window 25 pixels, elements 10 pixels each
-      # Elements 0 and 1 can be fully visible without scrolling
-      StickyMath.visibility_range_max(0, [10, 10, 10, 10], [0, 1, 2, 3], 25).should eq(0)
-      StickyMath.visibility_range_max(1, [10, 10, 10, 10], [0, 1, 2, 3], 25).should eq(0)
-    end
-
-    it "returns scroll offset needed for later elements" do
-      # Element 2 at position 20, size 10, ends at 30
-      # Window is 25 pixels, so need to scroll to 30 - 25 = 5
-      StickyMath.visibility_range_max(2, [10, 10, 10, 10], [0, 1, 2, 3], 25).should eq(5)
-
-      # Element 3 at position 30, size 10, ends at 40
-      # Need to scroll to 40 - 25 = 15
-      StickyMath.visibility_range_max(3, [10, 10, 10, 10], [0, 1, 2, 3], 25).should eq(15)
-    end
-
-    it "respects scroll_order for max calculation" do
-      sizes = [10, 10, 10, 10, 10]
-      scroll_order = [3, 1, 4, 2, 0]
-
-      # max uses sizes directly (accumulates by index order)
-      # element 0: ends at 10, window 25 -> max(10-25, 0) = 0
-      # element 1: ends at 20, window 25 -> max(20-25, 0) = 0
-      # element 2: ends at 30, window 25 -> max(30-25, 0) = 5
-      # element 3: ends at 40, window 25 -> max(40-25, 0) = 15
-      # element 4: ends at 50, window 25 -> max(50-25, 0) = 25
-      StickyMath.visibility_range_max(0, sizes, scroll_order, 25).should eq(0)
-      StickyMath.visibility_range_max(1, sizes, scroll_order, 25).should eq(0)
-      StickyMath.visibility_range_max(2, sizes, scroll_order, 25).should eq(5)
-      StickyMath.visibility_range_max(3, sizes, scroll_order, 25).should eq(15)
-      StickyMath.visibility_range_max(4, sizes, scroll_order, 25).should eq(25)
-    end
-  end
-
-  describe ".calc_visibles" do
-    it "returns correct firsts and nums for full visibility" do
-      # All elements visible
-      nums, firsts = StickyMath.calc_visibles(5, Set{0, 1, 2, 3, 4})
-
-      # nums[i] = count of visible elements <= i
-      # with extra leading 0, so nums has length n+1
-      nums.should eq([0, 1, 2, 3, 4, 5])
-
-      # firsts[i] = first visible element >= i
-      firsts.should eq([0, 1, 2, 3, 4])
-    end
-
-    it "handles gaps in visibility" do
-      # Only elements 2, 4, 5, 6, 8 visible (10 total elements)
-      nums, firsts = StickyMath.calc_visibles(10, Set{2, 4, 5, 6, 8})
-
-      # nums: count of visible elements <= index
-      # index:       0,1,2,3,4,5,6,7,8,9
-      # is_visible:  0,0,1,0,1,1,1,0,1,0
-      # nums:       [0,0,0,1,1,2,3,4,4,5,5]
-      nums.should eq([0, 0, 0, 1, 1, 2, 3, 4, 4, 5, 5])
-
-      # firsts: first visible element at or after index
-      # index:       0,1,2,3,4,5,6,7,8,9
-      # firsts:      2,2,2,4,4,5,6,8,8,-1
-      firsts.should eq([2, 2, 2, 4, 4, 5, 6, 8, 8, -1])
-    end
-  end
-
   describe ".sticky" do
     it "returns all elements visible when viewport covers everything" do
       sizes = [10, 10, 10]

@@ -14,7 +14,7 @@ private class PlainFocusable < CrymbleUI::Widget
     true
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(80, 20)
   end
 

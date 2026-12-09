@@ -13,7 +13,7 @@ require "../../src/widgets/text_input"
 #      field separator, so dropping it would silently weld fields)
 #   4. remove what remains of what the typing path refuses (`< 32`, and 127) — the
 #      same character filter the renderer applies to typed input
-#   5. guard on the SANITISED-empty result, BEFORE delete_selection
+#   5. guard on the SANITISED-empty result, BEFORE it replaces the selection
 #
 # Step 4 cannot come first: `\r` and `\n` are themselves C0, so removing before
 # mapping would weld two lines into an unreadable run-on.

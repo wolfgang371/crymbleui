@@ -289,7 +289,7 @@ describe "Layer Rendering Pipeline" do
       root_layer = window.root_layer.not_nil!
       panel_layer = panel.layer.not_nil!
 
-      # Layers start with NeedsLayout state, should need rendering
+      # Layers start marked (never rendered): they need a pass
       root_layer.needs_render?.should be_true
       panel_layer.needs_render?.should be_true
     end

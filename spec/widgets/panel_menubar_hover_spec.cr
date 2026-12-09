@@ -5,6 +5,31 @@ require "../../src/testing/test_renderer"
 # Issue: Panel menubar menus don't show hover highlighting (window menubar does)
 # Root cause: Menu.mark_needs_render should propagate to MenuBar layer
 
+# A window holding a panel with a menubar and one menu, settled; the menu hovered BEFORE the first frame when
+# `hovered` (a fresh render of the hovered state)
+private def panel_hover_app(hovered : Bool = false)
+  renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
+  app = TestApp.new
+  window = CrymbleUI::Window.new("Test", 800, 600)
+  panel = CrymbleUI::WindowPanel.new("Panel", 100.0, 100.0, 300.0, 200.0)
+  menubar = CrymbleUI::MenuBar.new
+  menu = CrymbleUI::Menu.new("File")
+  menubar.add_child(menu)
+  panel.add_child(menubar)
+  window.add_child(panel)
+  app.root_widget = window
+  menu.on_mouse_enter if hovered
+  renderer.settle_rendering(app)
+  {renderer, app, panel, menu}
+end
+
+# The window's pixels over a widget's rect (nothing scrolls it)
+private def panel_hover_pixels(renderer, widget : CrymbleUI::Widget) : Array(UInt32)
+  b = widget.absolute_bounds
+  b.width.should be > 0 # instrument
+  renderer.backend.capture_region_pixels(b.x.to_i, b.y.to_i, b.width.to_i, b.height.to_i)
+end
+
 describe "Panel MenuBar Hover Highlighting" do
   it "panel menu renders with hover color when hovered (pixel test)" do
     renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
@@ -103,33 +128,23 @@ describe "Panel MenuBar Hover Highlighting" do
     pixel_after.should eq(menu_hover)
   end
 
-  it "marks panel layer when panel menu is hovered" do
-    window = CrymbleUI::Window.new("Test", 800, 600)
-    panel = CrymbleUI::WindowPanel.new("Panel", 100.0, 100.0, 300.0, 200.0)
-    menubar = CrymbleUI::MenuBar.new
-    menu = CrymbleUI::Menu.new("File")
-
-    menubar.add_child(menu)
-    panel.add_child(menubar)
-    window.add_child(panel)
-
-    constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
-    window.layout(constraints, CrymbleUI::Vec2.zero)
-
-    # Panel menubar uses panel layer (no separate layer)
-    menubar.layer.should be_nil
-
+  it "repaints the panel layer when the panel menu is hovered (pixels = a fresh hovered render)" do
+    renderer, app, panel, menu = panel_hover_app
+    menu.layer.should be_nil # instrument: the panel menubar paints on the panel layer
     panel_layer = panel.layer.not_nil!
-    menu.get_primitives(menu.bounds) # render so the reactive hover edge enqueues to the layer
-    panel_layer.clear_render_state
+    before = panel_hover_pixels(renderer, menu)
 
-    # Simulate hover (menu should mark itself and propagate to panel layer)
     menu.on_mouse_enter
+    CrymbleUI::LayerRenderer.reset_frame_counters
+    renderer.render_frame(app)
 
-    # Panel layer should be marked for re-render
-    panel_layer.needs_render?.should be_true
-    # Menu should be in dirty widgets list
-    panel_layer.dirty_widgets.should contain(menu)
+    CrymbleUI::LayerRenderer.rendered_layer_ids.should contain(panel_layer.id) # the panel layer's pass ran
+    after = panel_hover_pixels(renderer, menu)
+    after.should_not eq(before), "the menu's pixels did not change on hover"
+    fresh_renderer, _, _, fresh_menu = panel_hover_app(hovered: true)
+    fresh_menu.absolute_bounds.should eq(menu.absolute_bounds) # instrument: the same rect
+    diff = after.zip(panel_hover_pixels(fresh_renderer, fresh_menu)).count { |(a, b)| a != b }
+    diff.should eq(0), "hovered panel menu: #{diff} px differ from a fresh hovered render"
   end
 
   it "panel menubar is in panel layer (no separate layer)" do

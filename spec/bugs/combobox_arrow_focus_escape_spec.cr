@@ -8,7 +8,7 @@ require "../../src/input/focus_cycler"
 # Reproduction: leaving a ComboBox cell with cursor-Up also leaves the VirtualMatrix.
 #
 # When a ComboBox cell's dropdown is open in type-to-filter mode, Up/Down are
-# intercepted (combo_box.cr expand(): popup.text_input.on_vertical_arrow) to commit
+# intercepted (PopupHost#hand_back_key, the list field's TextInput#on_key) to commit
 # the highlight and re-dispatch the arrow to the grid (move the cell cursor). That
 # part works. BUT TextInput returns FALSE for a consumed arrow ("false-on-consume",
 # on the assumption that handle_key_down's return is discarded), while the real
@@ -54,18 +54,20 @@ private def setup_with_sibling_above
   root = CrymbleUI::VStack.new(spacing: 0.0, padding: 0.0)
   root.add_child(sibling)
   root.add_child(matrix)
+  # In a Window, as every app's tree is: a combo with no window over it does not open
+  window = CrymbleUI::Window.new("combo", 600, 400)
+  window.add_child(root)
   renderer = CrymbleUI::Testing::TestRenderer.new(600, 400)
   app = TestApp.new
-  app.root_widget = root
+  app.root_widget = window
   app.build_tree
-  root.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(600.0, 400.0)), CrymbleUI::Vec2.zero)
   renderer.render_frame(app)
   {renderer, app, matrix, sibling}
 end
 
 # Mirror KeyboardDispatch's key dispatch: send to focus manager; if NOT handled,
 # do a spatial focus navigate in the arrow's direction.
-private def press_arrow(fm, app, renderer, key : SF::Keyboard::Key, dir : Symbol)
+private def press_arrow(fm, app, renderer, key : SF::Keyboard::Key, dir : CrymbleUI::Direction)
   handled = fm.handle_key_down(key, false, false)
   if !handled && (root = app.root)
     fm.navigate(dir, root)

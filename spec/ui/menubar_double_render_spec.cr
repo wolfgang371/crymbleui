@@ -49,6 +49,7 @@ describe "Menu Dropdown Double Rendering Detection" do
     menu_center_y = menu.absolute_bounds.y + menu.absolute_bounds.height / 2
     renderer.mouse_down(menu_center_x, menu_center_y)
     renderer.mouse_up(menu_center_x, menu_center_y)
+    renderer.render_frame(app) # the window lays its new overlay out
 
     # Find the popup that was created (now in overlays, not children)
     popup = window.overlays.find { |c| c.is_a?(CrymbleUI::Popup) }

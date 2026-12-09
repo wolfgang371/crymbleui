@@ -20,7 +20,7 @@ class FixedLeaf < CrymbleUI::Widget
     super()
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@fw, @fh)
   end
 
@@ -50,6 +50,13 @@ describe "min_intrinsic_width (the width half of the floor protocol)" do
     root.add_child(exp)
     # The sliver reaches the top — the passthroughs don't revert to the greedy fill width.
     root.min_intrinsic_width(400.0).should be_close(vm.min_intrinsic_width(400.0), 30.0)
+  end
+
+  it "a draggable floors its WIDTH to its child's, as a drop zone does" do
+    vm = CrymbleUI::VirtualMatrix.new(rows: 60, cols: 8, id: "vm_drag")
+    box = CrymbleUI::DraggableBox.new(nil)
+    box.add_child(vm)
+    box.min_intrinsic_width(400.0).should eq(vm.min_intrinsic_width(400.0))
   end
 
   it "an HStack floors WIDTH to Σ children (stacking axis) and HEIGHT to MAX child (cross-axis twin)" do

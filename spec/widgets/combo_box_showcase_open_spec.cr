@@ -42,17 +42,14 @@ private def pump(app, renderer, frames = 5)
   end
 end
 
+# Dark (label) pixels in the item's text area, widget-local x 5..40, y 5..25, read off what it shows on its layer
+# whatever that layer's model (shown_pixels raises on a layer with no buffer)
 private def item_has_dark_pixels?(item) : Bool
-  wb = item.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-  return false unless wb
-  (5..40).each do |x|
-    (5..25).each do |y|
-      if (p = wb.get_pixel(x, y)) && p.r < 50 && p.g < 50 && p.b < 50
-        return true
-      end
-    end
+  shown = shown_pixels(item)
+  (5..25).any? do |y|
+    next false unless row = shown[y]?
+    (5..40).any? { |x| (p = row[x]?) && p.r < 50 && p.g < 50 && p.b < 50 }
   end
-  false
 end
 
 describe "showcase ComboBox opens and STAYS open (fta_combo_showcase)" do

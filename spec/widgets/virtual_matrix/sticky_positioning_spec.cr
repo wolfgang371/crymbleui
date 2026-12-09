@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../../src/widgets/virtual_matrix"
+require "../../../src/testing/test_renderer"
 
 # Test adapter with configurable scroll_order for sticky positioning tests
 class StickyPositioningAdapter
@@ -25,6 +26,17 @@ class StickyPositioningAdapter
 
   # No sticky_row_count / sticky_col_count overrides!
   # Stickiness derived from scroll_order.
+end
+
+# Column 1 paints red, column 2 blue, every other column green.
+class StickyPosColorAdapter < StickyPositioningAdapter
+  COL1  = CrymbleUI::Color.new(220_u8, 0_u8, 0_u8, 255_u8)
+  COL2  = CrymbleUI::Color.new(0_u8, 0_u8, 220_u8, 255_u8)
+  OTHER = CrymbleUI::Color.new(0_u8, 200_u8, 0_u8, 255_u8)
+
+  def cell_paint(row : Int32, col : Int32) : CrymbleUI::Widget
+    SolidColorCell.new(col == 1 ? COL1 : (col == 2 ? COL2 : OTHER))
+  end
 end
 
 # Helper to set up a matrix with adapter and layout it
@@ -60,13 +72,13 @@ describe CrymbleUI::VirtualMatrix do
 
       # Cell (0,1) should be at ruler_offset + col_width_pixels(0)
       if cell = matrix.active_cells[{0, 1}]?
-        expected_x = ruler_x + matrix.get_col_width(0) * 20.0 + CrymbleUI::VirtualMatrix::GRID_SPACING
+        expected_x = ruler_x + matrix.get_col_width(0) * 20.0 + CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i
         cell.bounds.x.should eq(expected_x)
       end
 
       # Cell (1,0) should be at ruler_offset + row_height_pixels(0)
       if cell = matrix.active_cells[{1, 0}]?
-        expected_y = ruler_y + matrix.get_row_height(0) * 20.0 + CrymbleUI::VirtualMatrix::GRID_SPACING
+        expected_y = ruler_y + matrix.get_row_height(0) * 20.0 + CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i
         cell.bounds.y.should eq(expected_y)
       end
     end
@@ -87,7 +99,7 @@ describe CrymbleUI::VirtualMatrix do
       end
 
       # Now scroll to shift col 2 out (first in scroll_order)
-      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
+      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
       scroll_x = col_w + 5.0  # Scroll past one column width
 
       matrix.scroll_offset = CrymbleUI::Vec2.new(scroll_x, 0.0)
@@ -117,7 +129,7 @@ describe CrymbleUI::VirtualMatrix do
       end
 
       # After scrolling, sticky col 0 should still be visible
-      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
+      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
       matrix.scroll_offset = CrymbleUI::Vec2.new(col_w * 2, 0.0)
       constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(600.0, 300.0))
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
@@ -126,71 +138,60 @@ describe CrymbleUI::VirtualMatrix do
       matrix.visible_cell_indices[:cols].should contain(0)
     end
 
-    it "cell positions use offset + positions[index] for absolute content-space position" do
-      # This test verifies the core StickyMath integration:
-      # cell position = offset + positions[index] from StickyMath.sticky()
+    it "places each unscrolled cell at the sum of the pitches before it" do
+      # Sequential scroll order, no scroll: no line is sticky, every cell sits at its absolute
+      # content-space position, the sum of the pitches before it.
       adapter = StickyPositioningAdapter.new(5, 5)
-      matrix = setup_sticky_matrix(adapter, 600.0, 300.0)
+      matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "sticky_pos_abs")
+      app = TestApp.new
+      app.root_widget = matrix
+      app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(600, 300)
+      renderer.settle_rendering(app)
 
-      # Verify positions match StickyMath output
-      col_sizes = (0...5).map { |c|
-        (CrymbleUI::VirtualMatrix::GRID_SPACING + matrix.get_col_width(c) * 20.0).to_i32
-      }
-      row_sizes = (0...5).map { |r|
-        (CrymbleUI::VirtualMatrix::GRID_SPACING + matrix.get_row_height(r) * 20.0).to_i32
-      }
-
-      # StickyMath with no scroll should give same positions
-      col_offset, col_positions, _, _, _ = CrymbleUI::Widgets::VirtualMatrix::StickyMath.sticky(
-        col_sizes, (0...5).to_a, 0, 600)
-      row_offset, row_positions, _, _, _ = CrymbleUI::Widgets::VirtualMatrix::StickyMath.sticky(
-        row_sizes, (0...5).to_a, 0, 300)
-
-      # Check that cell positions match ruler_offset + offset + positions[index]
-      ruler_x = matrix.ruler_col_width_pixels
-      ruler_y = matrix.ruler_row_height_pixels
-      if cell_11 = matrix.active_cells[{1, 1}]?
-        expected_x = ruler_x + (col_offset + col_positions[1]).to_f64
-        expected_y = ruler_y + (row_offset + row_positions[1]).to_f64
-        cell_11.bounds.x.should eq(expected_x)
-        cell_11.bounds.y.should eq(expected_y)
-      end
-
-      if cell_22 = matrix.active_cells[{2, 2}]?
-        expected_x = ruler_x + (col_offset + col_positions[2]).to_f64
-        expected_y = ruler_y + (row_offset + row_positions[2]).to_f64
-        cell_22.bounds.x.should eq(expected_x)
-        cell_22.bounds.y.should eq(expected_y)
+      # Layout arithmetic at frame height 20: rulers 40px (left) and 20px (top); a column's pitch is
+      # 3 + 5.0*20 = 103px, a row's 3 + 1.0*20 = 23px; a box is its pitch less the 3px gutter.
+      [{0, 0}, {1, 1}, {2, 2}, {4, 3}].each do |(row, col)|
+        cell = matrix.active_cells[{row, col}].viewport_bounds
+        cell.x.should be_close(40.0 + col * 103.0, 0.5), "cell (#{row},#{col}) x: #{cell}"
+        cell.y.should be_close(20.0 + row * 23.0, 0.5), "cell (#{row},#{col}) y: #{cell}"
+        cell.width.should be_close(100.0, 0.5), "cell (#{row},#{col}) width: #{cell}"
+        cell.height.should be_close(20.0, 0.5), "cell (#{row},#{col}) height: #{cell}"
       end
     end
 
     it "shifting col content-space position accounts for offset" do
-      # When scrolled, the shifting element's position = offset + positions[shifting_index]
-      adapter = StickyPositioningAdapter.new(5, 5,
-        col_scroll_order: [0, 1, 2, 3, 4])
-      matrix = setup_sticky_matrix(adapter, 600.0, 300.0)
+      # Sequential scroll order: col 0 scrolls out first. Ten columns, so the 600px view can scroll.
+      adapter = StickyPosColorAdapter.new(5, 10, col_scroll_order: (0...10).to_a)
+      matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "sticky_pos_shift")
+      app = TestApp.new
+      app.root_widget = matrix
+      app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(600, 300)
+      renderer.settle_rendering(app)
 
-      col_sizes = (0...5).map { |c|
-        (CrymbleUI::VirtualMatrix::GRID_SPACING + matrix.get_col_width(c) * 20.0).to_i32
-      }
-
-      # Scroll to fully shift col 0 out
-      scroll_x = col_sizes[0].to_f64 + 5.0
-      matrix.scroll_offset = CrymbleUI::Vec2.new(scroll_x, 0.0)
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(600.0, 300.0))
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Col 0 should be shifted out, col 1 is shifting element
-      # Cell (0,1) should be at offset + positions[1]
-      min_x = scroll_x.floor.to_i32
-      max_x = (scroll_x + 600.0).ceil.to_i32
-      col_offset, col_positions, shifting_idx, _, _ = CrymbleUI::Widgets::VirtualMatrix::StickyMath.sticky(
-        col_sizes, (0...5).to_a, min_x, max_x)
-
-      if cell_01 = matrix.active_cells[{0, 1}]?
-        expected_x = matrix.ruler_col_width_pixels + (col_offset + col_positions[1]).to_f64
-        cell_01.bounds.x.should eq(expected_x)
+      # The fixture's column colours must differ from what shows between and behind cells.
+      {CrymbleUI::Theme.current.app_background, CrymbleUI::Theme.current.grid_content_background}.each do |bg|
+        bg.should_not eq StickyPosColorAdapter::COL1
+        bg.should_not eq StickyPosColorAdapter::COL2
       end
+
+      # Scroll 108px right with the wheel, as a user does: col 0 (pitch 103)
+      # is fully out and col 1 is the shifting column, 5px under the left edge of the data area.
+      wheel_by_px(app, renderer, CrymbleUI::Vec2.new(300.0, 150.0), dx: 108.0)
+      matrix.scroll_offset.x.should be_close(108.0, 0.5)
+
+      # Layout arithmetic at frame height 20: rulers 40px (left) and 20px (top); column c's box starts at
+      # 40 + 103*c in content space and is 100px wide; row 1 spans y 43..63. On screen everything moves
+      # left by the whole scroll: col 1's box is x 35..135 (its first 5px under the row ruler), col 2's 138..238.
+      backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
+      y = 53
+      reds = (40...600).select { |x| backend.get_pixel(x, y) == StickyPosColorAdapter::COL1 }
+      blues = (40...600).select { |x| backend.get_pixel(x, y) == StickyPosColorAdapter::COL2 }
+      reds.should_not be_empty, "the shifting column 1 is not painted on row 1 (y=#{y})"
+      blues.should_not be_empty, "column 2 is not painted on row 1 (y=#{y})"
+      {reds.first, reds.last}.should eq({40, 134}), "column 1 painted at x #{reds.first}..#{reds.last}"
+      {blues.first, blues.last}.should eq({138, 237}), "column 2 painted at x #{blues.first}..#{blues.last}"
     end
   end
 end

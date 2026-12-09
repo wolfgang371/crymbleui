@@ -313,14 +313,17 @@ describe CrymbleUI::RecursiveGrid do
       )
       grid.layout(large_constraints, CrymbleUI::Vec2.new(0.0, 0.0))
 
-      # Nested grid should expand to fill allocated space
-      nested.bounds.width.should eq(natural_size.width + 50.0)
-      nested.bounds.height.should eq(natural_size.height + 50.0)
+      # Nested grid should expand to fill allocated space: all of the outer grid, whose only cell it is. Compared
+      # with the bounds the outer grid was laid out at, not with the float the constraint was computed from (a
+      # laid-out size lies on the 1/256 layout grid).
+      grid.bounds.width.should be > natural_size.width + 49.0 # instrument: the outer grid took the larger size
+      grid.bounds.height.should be > natural_size.height + 49.0
+      nested.bounds.should eq(CrymbleUI::Rect.new(0.0, 0.0, grid.bounds.width, grid.bounds.height))
     end
 
     it "sub-grid content fills content area when parent uses all-nested column alignment" do
       # Regression: when the outer grid has no direct leaves (all cells are sub-grids),
-      # it uses the all-nested measurement path which passes parent_col_widths to sub-grids.
+      # it uses the all-nested measurement path which passes parent_sizes to sub-grids.
       # Sub-grids with border_color have border_padding that reduces the content area.
       # The child widget must fill the content area (bounds minus border_padding on each side),
       # not the full bounds.
@@ -411,7 +414,7 @@ describe CrymbleUI::RecursiveGrid do
       cell_1.bounds.height.should be >= (btn_3.bounds.height + btn_4.bounds.height)
 
       # Now render and check pixels
-      backend = CrymbleUI::Testing::TestRenderBackend.new(
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(
         cell_1.bounds.width.to_i + 10,
         cell_1.bounds.height.to_i + 10,
         CrymbleUI::Color.new(255, 255, 255, 255)  # White background
@@ -479,7 +482,7 @@ describe CrymbleUI::RecursiveGrid do
 
       # Verify RENDERING fills the full height
       white = CrymbleUI::Color.new(255, 255, 255, 255)
-      backend = CrymbleUI::Testing::TestRenderBackend.new(
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(
         cell_2.bounds.width.to_i + 10,
         cell_2.bounds.height.to_i + 10,
         white
@@ -575,7 +578,7 @@ describe CrymbleUI::RecursiveGrid do
       cell_1.bounds.height.should be >= (btn_3.bounds.height + btn_4.bounds.height)
 
       white = CrymbleUI::Color.new(255, 255, 255, 255)
-      backend = CrymbleUI::Testing::TestRenderBackend.new(
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(
         cell_1.bounds.width.to_i + 10,
         cell_1.bounds.height.to_i + 10,
         white

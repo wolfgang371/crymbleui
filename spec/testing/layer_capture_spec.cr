@@ -1,13 +1,14 @@
 require "spec"
 require "../../src/testing/layer_capture"
+require "../../src/testing/test_render_backend"
 
 # Minimal direct spec for the BACKEND-GENERIC signatures of LayerCapture — the ones
 # that touch no SFML and need no display: the black-pixel predicate/count and the
 # tolerance compare (plus rgba_string formatting). The SFML capture paths
 # (capture_layer_region / capture_layer_visible_region / capture_window_composite /
-# save_layer_image) sample a real FBO and are exercised on hardware by the SFML
-# parity sweep — a headless spec cannot fake a GPU texture, so they are intentionally
-# NOT unit-tested here.
+# save_layer_image) are exercised on hardware by the SFML parity sweep; a layer's region
+# is read through the backend's counted readback (capture_region_pixels), so it reads a
+# headless layer as it reads an SFML one - checked below.
 #
 # RGBA packing: R in the high byte, (r<<24)|(g<<16)|(b<<8)|a.
 
@@ -76,6 +77,28 @@ describe CrymbleUI::Testing::LayerCapture do
   describe ".rgba_string" do
     it "formats R in the high byte" do
       CrymbleUI::Testing::LayerCapture.rgba_string(rgba(45, 50, 55, 255)).should eq("RGBA(45,50,55,255)")
+    end
+  end
+
+  describe ".capture_layer_region" do
+    # A diagnostic readback is the backend's one counted read (RenderBackend#capture_region_pixels): it reads any
+    # backend, and the GPU ledger counts it as a GPU-to-CPU transfer like every other
+    it "reads a layer's buffer through its backend's counted readback, headless as on SFML" do
+      layer = CrymbleUI::Layer.new("capture", CrymbleUI::Rect.new(0.0, 0.0, 8.0, 6.0))
+      backend = CrymbleUI::Testing::TestRenderBackend.new(8, 6, CrymbleUI::Color.new(10, 20, 30, 255))
+      backend.fill_rect(CrymbleUI::Rect.new(4.0, 0.0, 4.0, 6.0), CrymbleUI::Color.new(200, 100, 50, 255))
+      layer.backend = backend
+      begin
+        readbacks = CrymbleUI::GpuWork.readbacks
+        samples = CrymbleUI::Testing::LayerCapture.capture_layer_region(layer, 0, 0, 7, 5, step: 2)
+        samples.should eq([{0, 0, rgba(10, 20, 30, 255)}, {2, 0, rgba(10, 20, 30, 255)}, {4, 0, rgba(200, 100, 50, 255)},
+                           {6, 0, rgba(200, 100, 50, 255)}, {0, 2, rgba(10, 20, 30, 255)}, {2, 2, rgba(10, 20, 30, 255)},
+                           {4, 2, rgba(200, 100, 50, 255)}, {6, 2, rgba(200, 100, 50, 255)}, {0, 4, rgba(10, 20, 30, 255)},
+                           {2, 4, rgba(10, 20, 30, 255)}, {4, 4, rgba(200, 100, 50, 255)}, {6, 4, rgba(200, 100, 50, 255)}])
+        (CrymbleUI::GpuWork.readbacks &- readbacks).should eq(1)
+      ensure
+        layer.release(nil)
+      end
     end
   end
 end

@@ -36,14 +36,14 @@ describe "live-resize perf budget (400-button stress panel)" do
     max_marks = 0
     max_measures = 0
     m.times do |i|
-      CrymbleUI::Widget.reset_mark_render_count
-      CrymbleUI::Widget.reset_measure_count
+      CrymbleUI::Widget::Counters.mark_render_count = 0
+      CrymbleUI::Widget::Counters.measure_count = 0
       renderer.reset_counters
       panel.on_mouse_move(CrymbleUI::Vec2.new(right + (3 + i + 1) * 4.0, 400.0))
       renderer.render_frame(app)
       max_prims = Math.max(max_prims, renderer.primitive_count)
-      max_marks = Math.max(max_marks, CrymbleUI::Widget.mark_render_count)
-      max_measures = Math.max(max_measures, CrymbleUI::Widget.measure_count)
+      max_marks = Math.max(max_marks, CrymbleUI::Widget::Counters.mark_render_count)
+      max_measures = Math.max(max_measures, CrymbleUI::Widget::Counters.measure_count)
     end
 
     puts "\n[perf] over #{m} resize frames: max prims/frame=#{max_prims}  max marks/frame=#{max_marks}  max measures/frame=#{max_measures}"
@@ -83,11 +83,11 @@ describe "live-resize perf budget (400-button stress panel)" do
     panel.on_mouse_down(CrymbleUI::Vec2.new(400.0, bottom - 3.0))
 
     # 12 mouse-moves WITHOUT rendering (the event loop coalesces them), then ONE render.
-    CrymbleUI::Widget.reset_measure_count
+    CrymbleUI::Widget::Counters.measure_count = 0
     12.times { |i| panel.on_mouse_move(CrymbleUI::Vec2.new(400.0, bottom + (i + 1) * 8.0)) }
-    moves_measures = CrymbleUI::Widget.measure_count
+    moves_measures = CrymbleUI::Widget::Counters.measure_count
     renderer.render_frame(app)
-    total_measures = CrymbleUI::Widget.measure_count
+    total_measures = CrymbleUI::Widget::Counters.measure_count
 
     # The 12 moves must NOT each lay out (they only mark) — and the single render lays out ONCE.
     moves_measures.should eq 0

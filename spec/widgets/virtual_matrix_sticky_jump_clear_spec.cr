@@ -4,11 +4,11 @@ require "../../src/testing/test_renderer"
 
 # A LAYER IS PAINTED BY ITS CELLS PLUS ITS CLEAR, AND THE GRID LINES ARE THE CLEAR'S SHARE.
 #
-# row_height_pixels is `grid_spacing + content` (virtual_matrix.cr:2851) while the cell is laid out
-# at `row_sizes[row] - grid_spacing` (sticky_reposition.cr:145, blit_plan.cr:217). So between every
+# row_height_pixels is `grid_spacing + content` while the cell is laid out at
+# `row_sizes[row] - grid_spacing` (the sticky placement, sticky_reposition.cr). So between every
 # pair of rows there is a grid_spacing strip that NO cell ever paints. It is the layer's clear that
-# keeps those strips clean, which makes "was the layer cleared?" a question with visible consequences
-# rather than a bookkeeping detail.
+# keeps those strips clean, which makes "was the layer cleared there?" a question with visible
+# consequences rather than a bookkeeping detail.
 #
 # THE FAULT (Wolfgang, 2026-09-16, screenshot and then his own -Dprobe log): drag the scrollbar thumb
 # quickly to the bottom and quickly back to the very top, and the rank column shows each number with
@@ -16,17 +16,20 @@ require "../../src/testing/test_renderer"
 # one frame, and twenty frames later the strips between the new cells still held the old rows' glyph
 # pixels (grey 85,85,85 and text 204,204,204 where the clear colour is 26,26,26).
 #
-# WHY NOTHING CLEARED. A jump that large does not MOVE sticky cells, it destroys and recreates them:
-#   - reposition_sticky_cells only clears `if any_changed`, and nothing moved, so any_changed is
+# WHY NOTHING CLEARED (then, on the bands' texture path). A jump that large does not MOVE sticky
+# cells, it destroys and recreates them:
+#   - reposition_sticky_cells only cleared `if any_changed`, and nothing moved, so any_changed was
 #     false (his log: "reposition pass ran, any_changed=false");
-#   - the blit path DOES clear the buffer, but sticky_cells_can_use_blit_plan? requires at least one
-#     sticky cell with a cached widget_backend, and every cell is brand new, so it bails;
-#   - update_visible_cells then calls sync_cells_to_layers(new_cells), which marks only the NEW cells
-#     for render (virtual_matrix.cr:2714).
-# Each new cell paints its own box. Nothing paints the strips. The old ink stays.
+#   - the bands' fast path (a blit plan of cached cell textures) DID clear the buffer, but it needed
+#     at least one sticky cell with a cached texture, and every cell was brand new, so it bailed;
+#   - update_visible_cells then called sync_cells_to_layers(new_cells), which marked only the NEW
+#     cells for render.
+# Each new cell painted its own box. Nothing painted the strips. The old ink stayed.
 #
-# This is NOT specific to headers or clusters: grid_spacing sits between every row and every column.
-# It shows on the STICKY layers because they are the ones whose repaint can skip the clear.
+# The claim holds whatever paints the band: on a band that repaints damage, the cells that LEFT are
+# damage too (their old boxes, strips included, are repainted from the record). This is NOT specific
+# to headers or clusters: grid_spacing sits between every row and every column. It shows on the
+# STICKY layers because they are the ones whose repaint could skip the clear.
 class StickyJumpAdapter
   include CrymbleUI::Widgets::VirtualMatrix::MatrixAdapter
 
@@ -59,8 +62,8 @@ private def sticky_col_ink_outside_cells(matrix, renderer) : Array(Tuple(Int32, 
   dx = vm_abs.x - layer.bounds.x
   dy = vm_abs.y - layer.bounds.y
 
-  # Where each widget on the layer lands in buffer coordinates, by the arithmetic the blit uses
-  # (blit_plan.cr:177-178): dest = PixelSnap.origin(vm_abs + widget.bounds - layer.bounds).
+  # Where each widget on the layer lands in buffer coordinates (the band's buffer at (0, 0) of its
+  # bounds): dest = PixelSnap.origin(vm_abs + widget.bounds - layer.bounds).
   boxes = layer.widgets.map do |w|
     b = w.bounds
     ox = CrymbleUI::PixelSnap.origin(dx + b.x)
@@ -89,6 +92,18 @@ private def sticky_col_ink_outside_cells(matrix, renderer) : Array(Tuple(Int32, 
     y += 1
   end
   found
+end
+
+# How many pixels of the sticky column's displayed buffer show CELL_INK at all: the positive control that the
+# band was painted (a band left blank holds no stale ink either)
+private def sticky_col_ink(matrix) : Int32
+  layer = matrix.content_scroll_view.not_nil!.sticky_col_layer.not_nil!
+  backend = layer.backend.as(CrymbleUI::Testing::TestRenderBackend)
+  w = {backend.width, CrymbleUI::PixelSnap.origin(layer.bounds.width)}.min
+  h = {backend.height, CrymbleUI::PixelSnap.origin(layer.bounds.height)}.min
+  n = 0
+  (0...h).each { |y| (0...w).each { |x| (px = backend.get_pixel(x, y)) && px.r == CELL_INK.r && px.g == CELL_INK.g && px.b == CELL_INK.b && (n += 1) } }
+  n
 end
 
 describe "VirtualMatrix sticky column, jumped in one frame" do
@@ -133,5 +148,6 @@ describe "VirtualMatrix sticky column, jumped in one frame" do
 
     stale = sticky_col_ink_outside_cells(matrix, renderer)
     stale.should be_empty
+    sticky_col_ink(matrix).should be > 0 # positive control: the band shows the cells it was recreated with
   end
 end

@@ -1,7 +1,6 @@
 require "../core/types"
 require "../rendering/render_backend"
 require "../rendering/pixel_snap"
-require "../rendering/clip_math"
 require "../rendering/draw_primitive"
 require "../core/widget"
 require "./js"
@@ -21,13 +20,13 @@ module CrymbleUI
     getter canvas : Int32
     @width : Int32
     @height : Int32
-    @clip_stack = [] of Rect
 
     def initialize(@width : Int32, @height : Int32)
       @canvas = LibCrymbleWeb.canvas_new(@width, @height)
+      made_surface
     end
 
-    # The page's own canvas (id 0), sized by the page.
+    # The page's own canvas (id 0), sized by the page: the window - no surface (RenderBackend#made_surface).
     def self.window : WebBackend
       new(0)
     end
@@ -53,19 +52,17 @@ module CrymbleUI
       @height
     end
 
-    def clear(color : Color)
-      assert_live("clear")
+    # The canvas's clip limits a clear too (crymble.js): clear_region's default clear is scissored by its rect
+    protected def paint_clear(color : Color) : Nil
       LibCrymbleWeb.clear(@canvas, rgba(color))
     end
 
-    def fill_rect(bounds : Rect, color : Color)
-      assert_live("fill_rect")
+    protected def paint_fill_rect(bounds : Rect, color : Color) : Nil
       fill_box(bounds.x, bounds.y, bounds.width, bounds.height, color)
     end
 
     # Four filled rects INSIDE bounds - CrSFMLBackend's outline.
-    def draw_rect(bounds : Rect, color : Color, width : Float64 = 1.0)
-      assert_live("draw_rect")
+    protected def paint_rect(bounds : Rect, color : Color, width : Float64) : Nil
       x, y, w, h, t = bounds.x, bounds.y, bounds.width, bounds.height, width
       fill_box(x, y, w, t, color)
       fill_box(x, y + h - t, w, t, color)
@@ -75,8 +72,8 @@ module CrymbleUI
 
     # A rect of the line's length and width, rotated by the line's angle about its own top-left corner placed at
     # (x1, y1 - width/2) - CrSFMLBackend's SFML RectangleShape, corner for corner.
-    def draw_line(x1 : Float64, y1 : Float64, x2 : Float64, y2 : Float64, color : Color, width : Float64 = 1.0)
-      assert_live("draw_line")
+    protected def paint_line(x1 : Float64, y1 : Float64, x2 : Float64, y2 : Float64, color : Color,
+                             width : Float64) : Nil
       dx = x2 - x1
       dy = y2 - y1
       length = Math.sqrt(dx * dx + dy * dy)
@@ -92,21 +89,19 @@ module CrymbleUI
       LibCrymbleWeb.fill_polygon(@canvas, xy.to_unsafe, 4, rgba(color))
     end
 
-    def draw_circle(center_x : Float64, center_y : Float64, radius : Float64, color : Color, fill : Bool = true)
-      assert_live("draw_circle")
+    protected def paint_circle(center_x : Float64, center_y : Float64, radius : Float64, color : Color,
+                               fill : Bool) : Nil
       LibCrymbleWeb.circle(@canvas, center_x, center_y, radius, fill, rgba(color))
     end
 
-    def fill_triangle(p1 : Vec2, p2 : Vec2, p3 : Vec2, color : Color)
-      assert_live("fill_triangle")
+    protected def paint_triangle(p1 : Vec2, p2 : Vec2, p3 : Vec2, color : Color) : Nil
       xy = StaticArray[p1.x, p1.y, p2.x, p2.y, p3.x, p3.y]
       LibCrymbleWeb.fill_polygon(@canvas, xy.to_unsafe, 3, rgba(color))
     end
 
     # Line by line, as sf::Text lays a multi-line string out: each line's baseline one line spacing (the font's)
-    # below the previous one.
-    def draw_text(text : String, position : Vec2, color : Color, size : Float64)
-      assert_live("draw_text")
+    # below the previous one. Its box: an estimate (the page measures no text back) - 0.6 em a glyph, one size high.
+    protected def paint_text(text : String, position : Vec2, color : Color, size : Float64) : Nil
       x = PixelSnap.snap(position.x)
       y = PixelSnap.snap(position.y)
       step = Widget.font.as(WebFont).line_spacing(size)
@@ -123,89 +118,69 @@ module CrymbleUI
     # the renderer renders again.
     @@handed_over = Set(String).new
 
-    def draw_image(source : ImageSource, bounds : Rect, color : Color)
-      assert_live("draw_image")
+    protected def paint_image(source : ImageSource, bounds : Rect, color : Color) : Bool
       bytes = if @@handed_over.includes?(source.key)
                 Bytes.empty
               else
                 source.bytes || begin
                   File.read(source.key).to_slice
                 rescue
-                  return
+                  return false
                 end
               end
       @@handed_over << source.key
       LibCrymbleWeb.image(@canvas, source.key.to_unsafe, source.key.bytesize, bytes.to_unsafe, bytes.size,
         bounds.x, bounds.y, bounds.width, bounds.height, rgba(color))
+      true
     end
 
-    def display
-      assert_live("display")
+    protected def paint_display : Nil
     end
 
-    def blit(source : RenderBackend, dest_x : Int32, dest_y : Int32)
-      assert_live("blit")
-      assert_live_other(source, "blit", "source")
+    protected def paint_blit(source : RenderBackend, dest_x : Int32, dest_y : Int32) : Nil
       src = same_kind(source)
       LibCrymbleWeb.copy(@canvas, src.canvas, 0, 0, src.width, src.height, dest_x, dest_y)
     end
 
-    def blit_region(source : RenderBackend, src_x : Int32, src_y : Int32, width : Int32, height : Int32, dest_x : Int32, dest_y : Int32)
-      assert_live("blit_region")
-      assert_live_other(source, "blit_region", "source")
-      LibCrymbleWeb.copy(@canvas, same_kind(source).canvas, src_x, src_y, width, height, dest_x, dest_y)
-    end
-
-    # Composite a region of `source` onto this backend (the window) with the layer's opacity and blend mode.
-    def composite(source : WebBackend, src_x : Int32, src_y : Int32, width : Int32, height : Int32,
-                  dest_x : Int32, dest_y : Int32, opacity : Float64, blend_mode : BlendMode) : Nil
-      assert_live("composite")
-      assert_live_other(source, "composite", "source")
-      LibCrymbleWeb.composite(@canvas, source.canvas, src_x, src_y, width, height, dest_x, dest_y, opacity, blend_mode.value)
-    end
-
-    def push_clip(rect : Rect)
-      assert_live("push_clip")
-      @clip_stack << rect
-      apply_clip
-    end
-
-    def pop_clip
-      assert_live("pop_clip")
-      @clip_stack.pop
-      apply_clip
-    end
-
-    def clip_depth : Int32
-      @clip_stack.size
-    end
-
-    # A canvas clip also limits clears, as SFML's scissor does: the same suspension around a full-target clear.
-    def suspend_clip
-      assert_live("suspend_clip")
+    # An in-place move (RenderBackend#copy_within): crymble.js copies a canvas onto itself through its one scratch
+    # canvas (grown, never shrunk). The clip does not apply - lifted for the copy, then put back.
+    protected def paint_move(rect : Rect, dx : Int32, dy : Int32, sx : Int32, sy : Int32, w : Int32, h : Int32,
+                             tx : Int32, ty : Int32) : Nil
       LibCrymbleWeb.unclip(@canvas)
+      LibCrymbleWeb.copy(@canvas, @canvas, sx, sy, w, h, tx, ty)
+      paint_clip(@clip_box)
     end
 
-    def resume_clip
-      assert_live("resume_clip")
-      apply_clip
+    # A layer's region composited here (the window) with the layer's opacity and blend mode.
+    protected def paint_composite(source : RenderBackend, src_x : Int32, src_y : Int32, w : Int32, h : Int32,
+                                  dest_x : Int32, dest_y : Int32, opacity : Float64, blend_mode : BlendMode) : Nil
+      LibCrymbleWeb.composite(@canvas, same_kind(source).canvas, src_x, src_y, w, h, dest_x, dest_y, opacity,
+        blend_mode.value)
     end
 
-    def capture_region_pixels(x : Int32, y : Int32, w : Int32, h : Int32) : Array(UInt32)
-      assert_live("capture_region_pixels")
-      buf = Bytes.new(w * h * 4)
-      LibCrymbleWeb.read_pixels(@canvas, x, y, w, h, buf.to_unsafe)
+    protected def read_region_pixels(x : Int32, y : Int32, w : Int32, h : Int32) : Array(UInt32)
+      bytes = read_bytes(x, y, w, h)
       Array(UInt32).new(w * h) do |i|
-        (buf[i * 4].to_u32 << 24) | (buf[i * 4 + 1].to_u32 << 16) | (buf[i * 4 + 2].to_u32 << 8) | buf[i * 4 + 3].to_u32
+        (bytes[i * 4].to_u32 << 24) | (bytes[i * 4 + 1].to_u32 << 16) | (bytes[i * 4 + 2].to_u32 << 8) | bytes[i * 4 + 3].to_u32
       end
+    end
+
+    protected def read_pixels(x : Int32, y : Int32, w : Int32, h : Int32) : Array(Color)
+      bytes = read_bytes(x, y, w, h)
+      Array(Color).new(w * h) { |i| Color.new(bytes[i * 4], bytes[i * 4 + 1], bytes[i * 4 + 2], bytes[i * 4 + 3]) }
+    end
+
+    private def read_bytes(x : Int32, y : Int32, w : Int32, h : Int32) : Bytes
+      Bytes.new(w * h * 4).tap { |buf| LibCrymbleWeb.read_pixels(@canvas, x, y, w, h, buf.to_unsafe) }
     end
 
     protected def release_payload : Nil
       LibCrymbleWeb.canvas_free(@canvas) unless @canvas == 0
     end
 
-    private def apply_clip : Nil
-      if box = ClipMath.device_box(@clip_stack)
+    # The clip's device box (RenderBackend's, ClipMath.device_box) as the canvas's clip
+    protected def paint_clip(box : {Int32, Int32, Int32, Int32}?) : Nil
+      if box
         x0, y0, x1, y1 = box
         LibCrymbleWeb.clip(@canvas, x0, y0, x1, y1)
       else

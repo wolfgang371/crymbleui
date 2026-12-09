@@ -7,7 +7,7 @@ require "../../src/testing/gui_test_helpers"
 # pixel coverage: the core ComboBox flow — clicking an item must change the COLLAPSED
 # combo's DISPLAYED TEXT in pixels, not merely the internal selected_index. An internal-state
 # test (selected_index == 2) passes even if the collapsed combo never re-renders the new label.
-# This drives the real App dispatch and compares the combo's own backend pixels before/after.
+# This drives the real App dispatch and compares the combo's shown pixels on its layer before/after.
 class SelectPixelComboApp < CrymbleUI::App
   def build : CrymbleUI::Widget
     window("SelectPixel", 400, 300) do
@@ -25,16 +25,14 @@ private def pump_frames(app, renderer, frames = 4)
   end
 end
 
-# All dark (text) pixels in a widget's own backend, as a comparable set.
+# The combo's TEXT ink (Theme combo_text, its own glyph colour) in the pixels it shows on its layer, as a
+# comparable set of span-local positions. shown_pixels raises when the layer has no buffer: never an empty
+# set read off a missing texture.
 private def text_pixels(widget) : Array(Tuple(Int32, Int32))
+  ink = CrymbleUI::Theme.current.combo_text
   result = [] of Tuple(Int32, Int32)
-  return result unless wb = widget.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-  (0...wb.width).each do |x|
-    (0...wb.height).each do |y|
-      if (p = wb.get_pixel(x, y)) && p.r < 50 && p.g < 50 && p.b < 50
-        result << {x, y}
-      end
-    end
+  shown_pixels(widget).each_with_index do |row, y|
+    row.each_with_index { |p, x| result << {x, y} if p == ink }
   end
   result
 end

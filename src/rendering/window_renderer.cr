@@ -23,9 +23,10 @@ module CrymbleUI
   # flavour) supplies the hooks below - the window, its events, presenting a frame, the cursor and title, and
   # drawing a layer region or a border onto the window - so both platforms run the SAME decisions, not copies.
   #
-  # Driving the loop. Natively SFMLRenderer#run blocks (it waits for events or the next timer). A host that owns
-  # the frame clock (a browser's requestAnimationFrame) calls `start` once and then `tick` per frame: one
-  # iteration with the waits taken out, built from the same pieces run is built from.
+  # Driving the loop. Natively SFMLRenderer#run blocks: `start`, then BlockingLoop#run_loop (below), which waits for
+  # events or the next timer through two hooks only a blocking platform has. A host that owns the frame clock (a
+  # browser's requestAnimationFrame) calls `start` once and then `tick` per frame: one iteration with the waits taken
+  # out, built from the same pieces run_loop is built from.
   abstract class WindowRenderer
     include LayerRenderer # Shared layer rendering logic
 
@@ -109,14 +110,35 @@ module CrymbleUI
     protected abstract def apply_cursor(cursor : CursorType) : Nil
     # The window was resized to width x height (the platform keeps its drawing 1:1 with it).
     protected abstract def on_window_resized(width : Int32, height : Int32) : Nil
+    # The window as a RenderBackend (a window backend: no surface - CrSFMLBackend.window, WebBackend.window): the
+    # compositor, the chrome borders, the background clear and the window-direct overlays draw into it through the
+    # public ops every backend draws and counts with, so the window is drawn and counted by one definition. Asked
+    # only while has_window?.
+    protected abstract def window_backend : RenderBackend
+
     # Draw one layer region onto the window (the region composite_region computed), with the layer's opacity
     # and blend mode.
-    protected abstract def draw_layer_region(backend : RenderBackend, region : CompositeRegion, opacity : Float64,
-                                             blend_mode : BlendMode) : Nil
-    # Draw a 1px chrome border directly on the window (not cached in any layer).
-    protected abstract def draw_border_rect(bounds : Rect, color : Color) : Nil
-    # Draw window-direct primitives (already checked: no PushClip/PopClip among them).
-    protected abstract def draw_primitives(primitives : Array(DrawPrimitive)) : Nil
+    protected def draw_layer_region(backend : RenderBackend, region : CompositeRegion, opacity : Float64,
+                                    blend_mode : BlendMode) : Nil
+      window_backend.composite(backend, region.src_x, region.src_y, region.width, region.height, region.dest_x,
+        region.dest_y, opacity, blend_mode)
+    end
+
+    # Draw a 1px chrome border directly on the window (not cached in any layer): four edge rects, as every outline, on
+    # whole pixels (chrome_border_of).
+    protected def draw_border_rect(bounds : Rect, color : Color) : Nil
+      window_backend.draw_rect(bounds, color, 1.0)
+    end
+
+    # Draw window-direct primitives (already checked: no PushClip/PopClip among them) through the one dispatcher.
+    protected def draw_primitives(primitives : Array(DrawPrimitive)) : Nil
+      window_backend.execute_primitives(primitives)
+    end
+
+    # Clear the window to the background colour
+    def clear_window_background
+      window_backend.clear(@background_color) if has_window?
+    end
 
     # Called at the top of every loop iteration (run's and tick's), before anything else: platform work that
     # has to land before this iteration's input and frame (the web: an image decode or a restored canvas
@@ -135,10 +157,8 @@ module CrymbleUI
       # Set up quit callback so app can request window close
       app.quit_callback = -> { close_window }
 
-      # NOTE: Scheduler callback removed - it was marking root which invalidated ALL backgrounds!
-      # Individual widgets (CPUMonitor, etc.) already call mark_needs_render themselves
-      # Marking root caused invalidate_children_backgrounds to cascade to entire tree
-      # Result: all widgets re-captured backgrounds every timer tick → garbage accumulation
+      # NOTE: no scheduler callback marks the root: individual widgets (CPUMonitor, etc.) call
+      # mark_needs_render themselves, and a root mark every timer tick would ask every layer for a pass
 
       # Build initial widget tree (or rebuild if already built to register shortcuts)
       # First build happens in CrymbleUI.run before renderer exists (to get window dimensions)
@@ -209,10 +229,6 @@ module CrymbleUI
           size = window_size
           needs_redraw = !app.overlay_primitives(size.width, size.height).nil?
         end
-      end
-      # Composite-only request (e.g., cursor flash opacity toggle)
-      if !needs_redraw
-        needs_redraw = app.needs_composite_only?
       end
       needs_redraw
     end
@@ -288,9 +304,13 @@ module CrymbleUI
 
     private def handle_event_impl(event : LibCSFML::Event, app : App) : Bool
       case event.type
-      when LibCSFML::EventType::TextEntered, LibCSFML::EventType::KeyPressed, LibCSFML::EventType::KeyReleased,
-           LibCSFML::EventType::FocusLost
+      when LibCSFML::EventType::TextEntered, LibCSFML::EventType::KeyPressed, LibCSFML::EventType::KeyReleased
         @keyboard.handle(event, app)
+      when LibCSFML::EventType::FocusLost
+        # What was held is released where the app never hears it: the mouse's gesture and the keyboard's modifiers.
+        # Its end may owe the hover a derivation: the mouse asks for the frame then.
+        owed = @mouse.handle(event, app)
+        @keyboard.handle(event, app) || owed
       when LibCSFML::EventType::MouseWheelScrolled
         # Everything below is read from the event and the keyboard's event-stream state, never from
         # the live devices: a queued wheel event belongs where and how it happened (KeyboardDispatch).
@@ -313,9 +333,7 @@ module CrymbleUI
                   Vec2.new(0.0, wheel.delta.to_f64) # Vertical scroll → Y
                 end
         # Shift turns the wheel horizontal
-        app.handle_mouse_wheel(delta, mouse_pos, @keyboard.shift?)
-        # Update hover after scroll - content under mouse has changed
-        app.update_hover(mouse_pos)
+        app.handle_mouse_wheel(delta, mouse_pos, @keyboard.shift?) # the frame derives the hover at its point
         true # Redraw after scroll
       when LibCSFML::EventType::Closed
         # Let app handle close request (can save data, show dialogs, etc.)
@@ -370,33 +388,17 @@ module CrymbleUI
       return unless has_window?
       return unless backend = layer.backend
 
-      # Skip compositing if owner widget should not render (e.g., closed panels)
-      if owner = layer.owner_widget
-        return if owner.skip_render?
-      end
+      LayerRenderer::FrameCounters.frame_composite_count &+= 1 # Instrumentation
+      LayerRenderer::FrameCounters.frame_viewport_cache_count &+= 1 if layer.viewport_cache # Instrumentation
 
-      LayerRenderer.frame_composite_count += 1 # Instrumentation
-      LayerRenderer.frame_viewport_cache_count += 1 if layer.viewport_cache # Instrumentation
-
-      if region = composite_region(layer, clip, backend.width, backend.height)
-        # TRACE: Log compositor state for debugging ScrollView-in-Panel issues
-        if ENV["CRYMBLE_TRACE"]? == "1"
-          File.open("/tmp/compositor_trace.log", "a") do |f|
-            f.puts "COMPOSITE layer=#{layer.id} bounds=#{layer.bounds} viewport_cache=#{layer.viewport_cache} " \
-                   "SAMPLE src=(#{region.src_x},#{region.src_y}) size=(#{region.width},#{region.height}) -> dest=(#{region.dest_x},#{region.dest_y})"
-          end
-        end
+      bounds = layer.bounds # once, for the composite and its border
+      if region = composite_region(layer, bounds, clip, backend.width, backend.height)
         draw_layer_region(backend, region, layer.opacity, layer.blend_mode)
       end
 
-      # Draw the chrome border (e.g. a WindowPanel's) fresh each frame — NOT cached, so a
-      # resize leaves no ghost border. Asked polymorphically (responds_to? :chrome_border),
-      # not by sniffing the layer id + downcasting. A layer's owner_widget is the widget that
-      # owns it, so this fires once for the panel's own layer and never for its children's.
-      # (Popup borders are drawn by Popup#foreground_primitives, after its children.)
-      if (owner = layer.owner_widget) && owner.responds_to?(:chrome_border)
-        border = owner.chrome_border
-        draw_border_rect(border[:bounds], border[:color])
+      # A chrome border (a WindowPanel's) around the layer's composite frame (LayerRenderer#chrome_border_of)
+      if border = chrome_border_of(layer, bounds)
+        draw_border_rect(*border)
       end
     end
 
@@ -412,6 +414,7 @@ module CrymbleUI
 
     # Render a single frame
     def render_frame(app : App)
+      start_frame_checks
       return unless has_window? # Headless mode - no window to render to
       unless root = app.root
         end_frame(app) # nothing to paint, but the frame ends as every frame does
@@ -427,8 +430,10 @@ module CrymbleUI
       # NOTE: Tried reset_gl_states here for texture pooling fix - didn't help.
       # See docs/TEXTURE_POOLING_INVESTIGATION.md
 
-      frame_start = LayerRenderer.profile_enabled ? Time.instant : nil
       did_layout = false # hoisted so the work-log record below (outside begin/rescue) can read it
+
+      # An x87 fault a frame start found (this one's, or a headless one's before it): reset before the layout
+      recover_from_x87_fault(app)
 
       begin
         # Perform layout if needed (timed)
@@ -436,25 +441,18 @@ module CrymbleUI
         window_size = self.window_size
         did_layout = app.prepare_layout(window_size)
         LayerRenderer.phase_layout_ms = (Time.instant - layout_start).total_milliseconds
-        if frame_start
-          LayerRenderer.record_profile("layout", LayerRenderer.phase_layout_ms)
-        end
 
         # Invalidate layer cache after layout (layer set may have changed)
         invalidate_layer_cache if did_layout
 
-        # Cheap-rebuild staleness: after a rebuild + layout (layer.widgets now repopulated), mark only
-        # the layers whose content actually changed (replaces the old unconditional post-rebuild clear).
-        # Guarded on did_layout: a rebuild always forces a full root re-layout (fresh ⇒ NeedsLayout).
+        # After a rebuild + layout (layer.widgets now repopulated): every layer gets a pass, whose record diff repaints
+        # only what changed. Guarded on did_layout: a rebuild always forces a full root re-layout (fresh ⇒ NeedsLayout).
         if app.rebuild_needs_assessment
           if did_layout && (r = app.root)
-            assess_rebuild_staleness(r)
+            mark_active_layers(r)
           end
           app.rebuild_needs_assessment = false
         end
-
-        # Re-detect hover after layout (restores hover state after rebuild)
-        app.redetect_hover if did_layout
 
         # Render all layers using shared LayerRenderer logic (timed)
         # Include ghost and highlight layers if drag-and-drop is active
@@ -491,22 +489,6 @@ module CrymbleUI
             LayerRenderer.rendered_layer_ids.any?(&.starts_with?("matrix_content")))
           InputLog.batch_begin # events arriving after this frame form a new batch
         end
-
-        if ENV["CRYMBLE_PERF"]? == "1"
-          total = LayerRenderer.phase_layout_ms + LayerRenderer.phase_render_ms + LayerRenderer.phase_composite_ms + LayerRenderer.phase_display_ms
-          if total > 1.0  # Only log slow frames (>1ms)
-            STDERR.puts "[PERF] total=#{total.round(1)}ms layout=#{LayerRenderer.phase_layout_ms.round(1)} render=#{LayerRenderer.phase_render_ms.round(1)} composite=#{LayerRenderer.phase_composite_ms.round(1)} display=#{LayerRenderer.phase_display_ms.round(1)} layers_rendered=#{LayerRenderer.frame_layers_needing_render} widgets=#{LayerRenderer.frame_widget_count} composites=#{LayerRenderer.frame_composite_count} ids=#{LayerRenderer.rendered_layer_ids.join(",")}"
-          end
-        end
-
-
-        if frame_start
-          LayerRenderer.record_profile("display", LayerRenderer.phase_display_ms)
-        end
-
-        if frame_start
-          LayerRenderer.record_profile("render_frame", (Time.instant - frame_start).total_milliseconds)
-        end
       rescue exception
         # A post-release use is a DEFECT, never a transient frame hiccup, so it must not enter
         # graceful degradation: that path recovers by nil-ing every widget and layer backend, i.e.
@@ -522,15 +504,6 @@ module CrymbleUI
       report_frame_failure(app)
       apply_title(app) # a failure run marks it, the frame that ends one clears it
 
-      {% if flag?(:PERF_LOG) %}
-        frame_ms = frame_start ? (Time.instant - frame_start).total_milliseconds : 0.0
-        if frame_ms > 1.0 || LayerRenderer.frame_layers_needing_render > 0
-          File.open("/tmp/perf_log.txt", "a") do |f|
-            f.puts "FRAME: #{frame_ms.round(1)}ms layout=#{LayerRenderer.phase_layout_ms.round(1)}ms render=#{LayerRenderer.phase_render_ms.round(1)}ms composite=#{LayerRenderer.phase_composite_ms.round(1)}ms display=#{LayerRenderer.phase_display_ms.round(1)}ms layers_rendered=#{LayerRenderer.frame_layers_needing_render}/#{LayerRenderer.frame_layers_total} widgets=#{LayerRenderer.frame_widgets_iterated} prims=#{LayerRenderer.frame_primitive_count}"
-          end
-        end
-      {% end %}
-
       # Per-frame work ledger (no-op unless CRYMBLE_WORKLOG is set) — record BEFORE the counters reset.
       @work_log.record(
         LayerRenderer.phase_layout_ms, LayerRenderer.phase_render_ms,
@@ -539,9 +512,10 @@ module CrymbleUI
 
       # Reset frame counters for next frame (always, even after exception)
       LayerRenderer.reset_frame_counters
-      Widget.reset_layout_count
+      Widget::Counters.layout_count = 0
 
-      Widget.increment_render_count
+      Widget::Counters.render_count &+= 1
+      finish_frame_checks
     end
 
     # The frame's end, the same in both renderers and reached by every frame: stamp the aggregate it
@@ -565,8 +539,7 @@ module CrymbleUI
       STDERR.puts "[GRACEFUL_DEGRADATION] Frame exception: #{exception.message}"
       STDERR.puts "  #{exception.backtrace?.try(&.first(3).join("\n  "))}"
       note_frame_failure(exception)
-      app.reset_all_caches
-      app.root.try(&.mark_needs_layout)
+      reset_and_relayout(app)
       # CRITICAL: Always display the frame — a stale frame is better than a black hole
       present_after_failure
     end
@@ -577,6 +550,95 @@ module CrymbleUI
       return if title == @current_title
       apply_window_title(title)
       @current_title = title
+    end
+
+    # The blocking desktop loop, for a platform whose window system blocks (SFMLRenderer includes it; the web's host
+    # owns the frame clock and drives start + tick instead): it waits for events (no timers) or until the next timer,
+    # then runs the iteration WindowRenderer#tick runs too, until the window closes. Its two waits are the
+    # platform's hooks; everything else it decides is the shared half's.
+    module BlockingLoop
+      # Block until the window has an event, and return it (nil when the wait ended without one).
+      protected abstract def wait_event : LibCSFML::Event?
+      # Let `span` pass (the timer branch's wait between polls).
+      protected abstract def pause(span : Time::Span) : Nil
+
+      # The loop, after `start(app)`: until the window closes, then the ledgers close (finish_run).
+      protected def run_loop(app : App) : Nil
+        needs_redraw = true
+
+        # Main loop - event coalescing for smooth interaction
+        # Process the pending events first, then render once per frame. A batch ends early at an event
+        # that raises the input barrier, so the events behind it see the state it deferred (EventBatch).
+        while window_open?
+          before_iteration
+          # Check if there are scheduled timers
+          next_wake = @scheduler.next_wake_time
+          event_count = 0
+
+          if next_wake
+            # Timers scheduled - poll events with small sleeps until next timer
+            remaining = next_wake
+            while remaining > Time::Span.zero
+              # Poll all pending events (coalescing - don't render per event)
+              drained, asked = drain_events(app)
+              event_count += drained
+              needs_redraw = true if asked
+
+              # If redraw needed, break immediately to render (don't wait for timer)
+              # This makes clicks/resizes feel instant instead of delayed by up to 400ms
+              # Also check if event callbacks dirtied any layers (e.g., hover callback
+              # updating statusbar text via mark_needs_render → propagate_to_layer)
+              if !needs_redraw && event_count > 0
+                needs_redraw = any_layer_needs_render?(app)
+              end
+              # The input barrier also ends the wait: EventBatch stopped draining for it, and the events
+              # still queued must not sit until the next timer.
+              break if needs_redraw || app.input_waits_for_frame? || @flushed_after_frame
+
+              # During active drag, use short sleep to stay responsive without 100% CPU busy-wait
+              # Mouse events arrive at ~125Hz (8ms intervals), so 2ms sleep is responsive enough
+              # Without this sleep, we'd busy-poll at 100% CPU between mouse events
+              time_since_last_move = Time.instant - @last_mouse_move_time
+              drag_sleep = app.mouse_down? && time_since_last_move < 100.milliseconds
+
+              # Sleep in chunks (max 50ms) to stay responsive, or 2ms during drag
+              sleep_time = drag_sleep ? 2.milliseconds : (remaining < 50.milliseconds ? remaining : 50.milliseconds)
+              pause(sleep_time)
+
+              # Check remaining time
+              remaining = @scheduler.next_wake_time || Time::Span.zero
+            end
+
+            # Run expired timers; their verdict replaces what the events asked for
+            unless (verdict = fire_timers(app)).nil?
+              needs_redraw = verdict
+            end
+          else
+            # No timers - block until event (0% CPU when idle)
+            # NOTE: SFML/X11 event polling overhead is ~5-6% CPU during mouse movement
+            # (measured: event_wait + event_poll = ~1200ms CPU over 1900 mouse events in 20s)
+            # This is unavoidable SFML/X11 windowing system overhead, not our application code.
+            # Our actual event handling (cursor_update + event processing) is only ~1% CPU.
+            # Not while the input barrier is up: the frame it waits for comes first (below), then the queue.
+            unless app.input_waits_for_frame? || @flushed_after_frame
+              if event = wait_event
+                event_count += 1
+                needs_redraw = true if dispatch(event, app)
+              end
+
+              # After first event, poll any remaining queued events (event coalescing)
+              drained, asked = drain_events(app)
+              event_count += drained
+              needs_redraw = true if asked
+            end
+          end
+
+          finish_iteration(app, needs_redraw, event_count)
+          needs_redraw = false
+        end
+
+        finish_run
+      end
     end
   end
 end

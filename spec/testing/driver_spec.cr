@@ -4,6 +4,7 @@ require "../../src/testing/configurable_matrix_adapter"
 require "../../src/widgets/popup"
 require "../../src/widgets/draggable_box"
 require "../../src/widgets/drop_zone_box"
+require "../../src/widgets/multi_combo_box"
 
 # The test Driver: acting on widgets by id, the way a use case reads. Each case names the mutation
 # of the Driver (or of the machinery it shares with real input) that turns it red.
@@ -14,18 +15,43 @@ require "../../src/widgets/drop_zone_box"
 # shows up after the rebuild the handler requests.
 private class WindowApp < CrymbleUI::App
   property build_count = 0
-  getter window : CrymbleUI::Window
+  @window : CrymbleUI::Window? = nil # the last build's (a Window made here would be in no tree: a loose layer)
 
   def initialize(&@on_build : CrymbleUI::Window -> Nil)
     super()
-    @window = CrymbleUI::Window.new("W", 800, 600, id: "window")
+  end
+
+  def window : CrymbleUI::Window
+    @window.not_nil!
   end
 
   def build : CrymbleUI::Widget
     @build_count += 1
-    @window = CrymbleUI::Window.new("W", 800, 600, id: "window")
-    @on_build.call(@window)
-    @window
+    window = CrymbleUI::Window.new("W", 800, 600, id: "window")
+    @window = window
+    @on_build.call(window)
+    window
+  end
+end
+
+# Paints normally until armed; then its next paint raises - a frame exception the renderer recovers from.
+private class DrvPaintBomb < CrymbleUI::Widget
+  class_property armed = false
+
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    CrymbleUI::Size.new(40.0, 20.0)
+  end
+
+  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+    @bounds = CrymbleUI::Rect.new(position, measure(constraints))
+  end
+
+  def to_primitives(bounds : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
+    if DrvPaintBomb.armed
+      DrvPaintBomb.armed = false
+      raise "the bomb painted badly"
+    end
+    [] of CrymbleUI::DrawPrimitive
   end
 end
 
@@ -88,6 +114,17 @@ private class HookSource < CrymbleUI::DraggableBox
   end
 end
 
+# A target that would take the drop but is not shown itself (skip_render?, as a closed panel is)
+private class HiddenTarget < CrymbleUI::DropZoneBox
+  def initialize(@log : Array(String), id : String? = nil)
+    super(accept_types: ["text"], on_drop_handler: ->(_d : CrymbleUI::DragData, _p : CrymbleUI::Vec2) { @log << "drop"; nil }, id: id)
+  end
+
+  def skip_render? : Bool
+    true
+  end
+end
+
 private class HookTarget < CrymbleUI::DropZoneBox
   def initialize(@log : Array(String), accepts : Array(String) = ["text"], id : String? = nil)
     super(accept_types: accepts, on_drop_handler: ->(_d : CrymbleUI::DragData, _p : CrymbleUI::Vec2) { @log << "drop"; nil }, id: id)
@@ -118,7 +155,7 @@ private class KeyRecorder < CrymbleUI::Widget
     true
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(50, 20)
   end
 
@@ -137,7 +174,7 @@ private class Block < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     @size
   end
 
@@ -164,7 +201,7 @@ private class OpenThing < CrymbleUI::Widget
     was
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(10, 10)
   end
 
@@ -413,6 +450,23 @@ describe CrymbleUI::Testing::Driver do
       fired.should eq(0)
     end
 
+    # A widget a container keeps hidden (a collapsed section, a hidden page) does not act either - and the refusal
+    # says which of the two it is, so a spec knows to reveal it rather than to enable it. Mutation: one message for both.
+    it "refuses a button in a collapsed section as not shown, not as disabled, and acts once its header expands it" do
+      fired = 0
+      ui = driver do |w|
+        node = CrymbleUI::TreeNode.new("Section", expanded: false, id: "section")
+        node.add_child(CrymbleUI::Button.new("go", id: "go") { fired += 1 })
+        w.add_child(node)
+      end
+      ex = expect_raises(ArgumentError, /not shown/) { ui.click "go" }
+      ex.message.not_nil!.should_not contain("disabled")
+      fired.should eq(0)
+      ui.click "section_header" # the section's header, as a user opens it
+      ui.click "go"
+      fired.should eq(1)
+    end
+
     # A refused user action: real input hands the exception to the app's on_event_exception
     # (WindowRenderer#handle_event). Mutation: `reported` re-raising regardless.
     it "hands a refusal to the app's on_event_exception inside expect_reported" do
@@ -434,6 +488,29 @@ describe CrymbleUI::Testing::Driver do
       app.on_event_exception = ->(msg : String) { nil }
       ui = CrymbleUI::Testing::Driver.new(app, 800, 600)
       expect_raises(Exception, "an invariant broke") { ui.click "boom" }
+    end
+
+    # A frame that swallows an exception during the act is the frame's failure, not a report the act made: it
+    # must not be recorded, handed to the app, or matched. A close_panel delivers its click, and the frames it
+    # renders run INSIDE the act - the bomb the close arms goes off there. Mutation: `reported` not re-raising it.
+    it "lets a swallowed frame exception out of expect_reported instead of taking it as a report" do
+      reported = [] of String
+      bomb = DrvPaintBomb.new(id: "bomb")
+      app = WindowApp.new do |w|
+        panel = CrymbleUI::WindowPanel.new("P", 10.0, 10.0, 240.0, 120.0, id: "p")
+        panel.on_closed { DrvPaintBomb.armed = true; bomb.mark_needs_render }
+        w.add_child(panel)
+        w.add_child(bomb)
+      end
+      app.on_event_exception = ->(msg : String) { reported << msg; nil }
+      ui = CrymbleUI::Testing::Driver.new(app, 800, 600)
+      expect_raises(CrymbleUI::UndeclaredFrameException, /the bomb painted badly/) do
+        ui.expect_reported(/painted badly/) { ui.close_panel "p" }
+      end
+      # The frame's own recovery tells the app ("Display error: ..."); the Driver must not ALSO hand it the exception
+      reported.none?(&.includes?("a frame swallowed")).should be_true
+    ensure
+      DrvPaintBomb.armed = false
     end
 
     it "fails expect_reported when nothing, or something else, was reported" do
@@ -496,17 +573,16 @@ describe CrymbleUI::Testing::Driver do
       (ui.find("back").as(CrymbleUI::WindowPanel).z_index > ui.find("front").as(CrymbleUI::WindowPanel).z_index).should be_true
     end
 
-    # Mutations: skip dismiss_menus in the act (second half); drop the overlay-surface exemption
-    # (first half).
-    it "keeps an open menu on a click inside a popup, closes it on a click elsewhere" do
+    # Mutations: skip dismiss_menus in the act (second half); drop the inside rule for menus (Widget#within? in
+    # App#close_all_menus: the first half).
+    it "keeps an open menu on a click inside a popup dropped from it, closes it on a click elsewhere" do
       thing = OpenThing.new
       ui = driver do |w|
         w.add_child(thing)
         w.add_child(CrymbleUI::Button.new("elsewhere", id: "elsewhere") { })
       end
       popup = CrymbleUI::Popup.new(width: 100.0, height: 40.0, id: "pop")
-      popup.target_x = 500.0
-      popup.target_y = 400.0
+      popup.anchor = thing # dropped from it, as a menu's dropdown is
       popup.add_child(CrymbleUI::Button.new("inside", id: "inside") { })
       open_popup(ui, popup)
       ui.click "inside"
@@ -573,7 +649,7 @@ describe CrymbleUI::Testing::Driver do
     end
 
     # Two presses on one title bar within the double-click time maximize the panel; press_title never makes one.
-    # Mutation: press_title at a fixed point (the second press on "back" maximizes it).
+    # Mutation: drop the clock step before a press (and press at a fixed point - the second press on "back" maximizes it).
     it "press_title on the same panel twice, with no rebuild between, does not maximize it" do
       ui = driver { |w| two_panels.call(w) }
       ui.press_title "back"
@@ -581,6 +657,42 @@ describe CrymbleUI::Testing::Driver do
       ui.press_title "back"
       ui.find("back").as(CrymbleUI::WindowPanel).maximized.should be_false
       (ui.find("back").as(CrymbleUI::WindowPanel).z_index > ui.find("front").as(CrymbleUI::WindowPanel).z_index).should be_true
+    end
+
+    # Separate acts are separate in time: the Driver steps the clock past the double-click time before each press, so
+    # two presses on a title bar too narrow to press 10 px apart are still two presses. Red before the step (the clock
+    # held: both presses at one instant and within 10 px - a double-click, the panel maximized).
+    it "press_title twice on a title bar too narrow to press 10 px apart does not maximize the panel" do
+      ui = driver do |w|
+        panel = CrymbleUI::WindowPanel.new("N", 200.0, 200.0, 100.0, 120.0, id: "narrow")
+        panel.title_font_scale = 5 # with the leading button: free spots span 4 px (measured)
+        panel.title_bar_leading = CrymbleUI::Button.new("L", id: "lead") { }
+        w.add_child(panel)
+      end
+      panel = ui.find("narrow").as(CrymbleUI::WindowPanel)
+      # instrument: press_title's own geometry - the free spots of the bar span under 10 px
+      y = panel.y + panel.title_bar_height / 2.0
+      left = panel.x + CrymbleUI::WindowPanel::RESIZE_HANDLE_SIZE
+      right = panel.maximize_button_rect.x
+      free = (left.ceil.to_i...right.floor.to_i).step(2).map { |x| CrymbleUI::Vec2.new(x.to_f, y) }.select do |at|
+        hit = ui.app.root.not_nil!.hit_test(panel.parent.not_nil!.to_window(at))
+        hit.same?(panel) || (hit.is_a?(CrymbleUI::WindowPanel::Chrome) && hit.parent.same?(panel))
+      end.to_a
+      free.empty?.should be_false
+      (free.last.x - free.first.x).should be < 10.0
+      ui.press_title "narrow"
+      ui.press_title "narrow"
+      panel.maximized.should be_false
+    end
+
+    # The explicit double-click: two presses on one spot within the double-click time. Mutation: step the clock before
+    # its second press too (no maximize - and the act refuses, naming it).
+    it "double_click_title maximizes the panel, and a second one restores it" do
+      ui = driver { |w| two_panels.call(w) }
+      ui.double_click_title "back"
+      ui.find("back").as(CrymbleUI::WindowPanel).maximized.should be_true
+      ui.double_click_title "back"
+      ui.find("back").as(CrymbleUI::WindowPanel).maximized.should be_false
     end
 
     # Mutation: no covered check (the press lands on the panel on top).
@@ -651,6 +763,19 @@ describe CrymbleUI::Testing::Driver do
       expect_raises(ArgumentError, /refused: "shut" is/) { ui.drag "src", onto: "zone" }
       log.should_not contain("drop")
       log.should contain("end:false")
+    end
+
+    # The refusal's walk starts AT the target: a target hidden itself is named for it. Mutation: start at its parent
+    # (the refusal then blames the target's act - "is disabled" - not its hiding).
+    it "refuses a target that is not shown itself, naming why" do
+      log = [] of String
+      ui = driver do |w|
+        w.add_child(HookSource.new(log, id: "src").tap(&.add_child(CrymbleUI::Text.new("field"))))
+        w.add_child(HiddenTarget.new(log, id: "zone").tap(&.add_child(CrymbleUI::Text.new("zone"))))
+      end
+      ui.can_drop?("src", onto: "zone").should be_false
+      expect_raises(ArgumentError, /refused: "zone" is not shown/) { ui.drag "src", onto: "zone" }
+      log.should_not contain("drop")
     end
 
     # Mutations: ask accept_reason while pruning (a real drag misses the inner zone); apply it to
@@ -749,6 +874,41 @@ describe CrymbleUI::Testing::Driver do
       expect_raises(ArgumentError, /not focusable/) { ui.type "label", "x" }
     end
 
+    # A disabled widget never takes the keyboard (FocusManager#focus refuses it), so typing at it would type into
+    # whatever holds it. Mutation: skip the enabled check - the text lands in "other".
+    it "raises when typing into, or pressing a chord on, a disabled widget" do
+      ui = driver do |w|
+        w.add_child(CrymbleUI::TextInput.new(value: "", id: "other"))
+        name = CrymbleUI::TextInput.new(value: "", id: "name")
+        name.enabled = false
+        w.add_child(name)
+      end
+      ui.type "other", ""
+      expect_raises(ArgumentError, /"name" is disabled/) { ui.type "name", "x" }
+      expect_raises(ArgumentError, /"name" is disabled/) { ui.press "Enter", on: "name" }
+      ui.text("other").should eq("")
+    end
+
+    # A holder disabled while it holds the keyboard hears nothing: typing there would type into nothing.
+    it "raises when typing at a disabled holder of the keyboard" do
+      ui = driver { |w| w.add_child(CrymbleUI::TextInput.new(value: "", id: "name")) }
+      ui.type "name", ""
+      ui.find("name").enabled = false
+      expect_raises(ArgumentError, /"name" holds the keyboard but is disabled/) { ui.type "x" }
+    end
+
+    # Mutation: focus the grid regardless - FocusManager refuses it and the cell is read from a grid that has no keyboard.
+    it "raises on a keyboard or click act on a cell of a disabled grid, and still reads it" do
+      ui = driver do |w|
+        grid = CrymbleUI::VirtualMatrix.new(ConfigurableMatrixAdapter.new(0, 0, 1, 1, 4, 3), id: "grid")
+        grid.enabled = false
+        w.add_child(grid)
+      end
+      expect_raises(ArgumentError, /"grid" is disabled/) { ui.focus_cell("grid", 1, 1) }
+      expect_raises(ArgumentError, /"grid" is disabled/) { ui.click_cell("grid", 1, 1) }
+      ui.cell_text("grid", 1, 1).should_not be_empty # a read is no act: what a disabled grid shows is readable
+    end
+
     it "types into a text input" do
       ui = driver { |w| w.add_child(CrymbleUI::TextInput.new(value: "", id: "name")) }
       ui.type "name", "Area"
@@ -838,6 +998,20 @@ describe CrymbleUI::Testing::Driver do
     it "reads a combo box's selected value" do
       ui = driver { |w| w.add_child(CrymbleUI::ComboBox.new(["Graz", "Linz"], selected: 1, id: "city")) }
       ui.text("city").should eq("Linz")
+    end
+
+    # Mutation: drop the multi-select branch (it paints its summary, no Text child: it read ""). The string it paints,
+    # fitted to the box: a narrow box reads its shortened summary.
+    it "reads the summary a multi-select combo box paints, at its width" do
+      ui = driver do |w|
+        w.add_child(CrymbleUI::MultiComboBox.new(["Graz", "Linz", "Wien"], Set{2, 0}, id: "wide"))
+        w.add_child(CrymbleUI::MultiComboBox.new(["Graz", "Linz", "Wien"], Set{2, 0}, width: 130.0, id: "narrow"))
+      end
+      ui.text("wide").should eq("2 of 3 (Graz, Wien)")
+      narrow = ui.find("narrow")
+      painted = narrow.to_primitives(narrow.bounds).compact_map(&.as?(CrymbleUI::DrawText)).first.text
+      painted.should contain("…") # instrument: the narrow box shortens its summary
+      ui.text("narrow").should eq(painted.lchop("»"))
     end
 
     # Mutation: return a constant from each.
@@ -941,10 +1115,40 @@ describe CrymbleUI::Testing::Driver do
       opened.should eq(["inner.emb"])
     end
 
-    # Mutation: skip snap_to_cursor (the cell is never materialized).
-    it "reads what an off-screen cell displays" do
+    # A read moves nothing: the cursor, the keyboard and the scroll stay where the user left them.
+    # Mutation: read through the cursor move (focus, set_cursor_from_cell, snap_to_cursor).
+    it "reads what a cell in view displays without moving the cursor, the keyboard or the scroll" do
       ui = browser([] of String, [] of String)
+      vm = ui.find("files").as(CrymbleUI::VirtualMatrix)
+      start, scroll, holder = ui.cursor("files"), vm.scroll_offset, ui.focused_id
+      ui.cell_text("files", 3, 0).should eq("f02.emb")
+      ui.cursor("files").should eq(start)
+      ui.focused_id.should eq(holder)
+      vm.scroll_offset.should eq(scroll)
+    end
+
+    # Mutation: bring the cell into view first (a read that scrolls).
+    it "refuses to read an off-screen cell: a read reveals nothing" do
+      ui = browser([] of String, [] of String)
+      vm = ui.find("files").as(CrymbleUI::VirtualMatrix)
+      scroll = vm.scroll_offset
+      expect_raises(ArgumentError, /"files" does not show cell 28,0/) { ui.cell_text("files", 28, 0) }
+      vm.scroll_offset.should eq(scroll)
+      ui.focus_cell("files", 28, 0) # an act brings it into view
       ui.cell_text("files", 28, 0).should eq("f27.emb")
+    end
+
+    # A grid that does not act right-clicks the cells it shows; one out of view it cannot bring in - the refusal says
+    # why, read from the grid: disabled, or hidden (its panel closed). Mutations: the old refusal ("has no cell", the
+    # reason of a cell outside the matrix); one fixed reason for both.
+    {"disabled", "hidden"}.each do |how|
+      it "refuses a right-click on a #{how} grid's cell out of view, naming why" do
+        ui = browser([] of String, [] of String)
+        how == "disabled" ? (ui.find("files").enabled = false) : ui.find("files_panel").as(CrymbleUI::WindowPanel).close
+        expect_raises(ArgumentError, /"files" does not show cell 28,0 - a #{how} grid brings no cell into view/) do
+          ui.right_click_cell("files", 28, 0)
+        end
+      end
     end
 
     # Mutation: look the cell up by the cursor (clamped) instead of the requested cell.
@@ -1023,14 +1227,61 @@ describe CrymbleUI::Testing::Driver do
       ui.cursor("grid").should eq(hidden)
     end
 
-    # Mutation: drop the double-click refusal - the second press activates the cell.
-    it "refuses a second click on the same cell as a double-click" do
-      ui = grids({"grid", MergeableTestAdapter.new(8, 4)})
+    # Separate acts are separate in time: a second click_cell on the same cell is a second click, never a double-click
+    # (the Driver steps the clock past the grid's own double-click time - here an hour - before each press). Red before
+    # the step: the Driver refused the second click. Mutation: drop the step - the second press activates the cell.
+    it "clicks one cell twice as two clicks, activating nothing" do
+      adapter = DriverCheckAdapter.new(8, 4)
+      activated = [] of {Int32, Int32}
+      ui = grids({"grid", adapter}) do |vm|
+        vm.on_cell_activate = ->(rc : {Int32, Int32}) { activated << rc; true }
+      end
       ui.find("grid").as(CrymbleUI::VirtualMatrix).double_click_interval = 1.hour
       ui.click_cell "grid", 2, 1
-      expect_raises(CrymbleUI::Testing::Driver::Refusal, /double-click.*click another cell/) do
-        ui.click_cell "grid", 2, 1
+      ui.click_cell "grid", 2, 1
+      adapter.toggled.should eq([{2, 1}, {2, 1}])
+      activated.should be_empty
+    end
+  end
+
+  describe "clicks on a text field" do
+    # Two clicks of their own on a text field are two clicks, not the double-click that puts it in full edit (the
+    # Driver steps the clock before each; a text field times clicks on it). Mutation: drop the step in click - on a
+    # held clock both clicks fall on one instant, a double-click.
+    it "clicks a text field twice as two clicks, not a double-click" do
+      ui = driver do |w|
+        w.add_child(CrymbleUI::VStack.new.tap(&.add_child(
+          CrymbleUI::TextInput.new(value: "abc", mode: CrymbleUI::TextInputMode::QuickEntry, id: "field"))))
       end
+      ui.click "field"
+      ui.click "field"
+      (ui.find("field").as(CrymbleUI::TextInput).edit_mode == CrymbleUI::TextInputMode::FullEdit).should be_false
+    end
+  end
+
+  describe "cell double-clicks" do
+    # Mutation: step the clock before the second press - two clicks, no activation (and the act refuses).
+    it "double_click_cell activates the cell, through the grid's own presses" do
+      activated = [] of {Int32, Int32}
+      ui = grids({"grid", MergeableTestAdapter.new(8, 4)}) do |vm|
+        vm.on_cell_activate = ->(rc : {Int32, Int32}) { activated << rc; true }
+      end
+      ui.double_click_cell "grid", 2, 1
+      activated.should eq([{2, 1}])
+    end
+
+    # Its guard: a grid that cannot count a second press as a double-click (a double-click time of 0) is refused,
+    # not silently clicked twice. Mutation: drop the guard.
+    it "double_click_cell refuses a grid that would not take the second press as a double-click" do
+      activated = [] of {Int32, Int32}
+      ui = grids({"grid", MergeableTestAdapter.new(8, 4)}) do |vm|
+        vm.on_cell_activate = ->(rc : {Int32, Int32}) { activated << rc; true }
+      end
+      ui.find("grid").as(CrymbleUI::VirtualMatrix).double_click_interval = 0.seconds
+      expect_raises(CrymbleUI::Testing::Driver::Refusal, /would not take a second press as a double-click/) do
+        ui.double_click_cell "grid", 2, 1
+      end
+      activated.should be_empty
     end
   end
 
@@ -1212,7 +1463,7 @@ describe CrymbleUI::Testing::Driver do
       a.moves.should be_empty
       b.moves.should be_empty
       ga, gb = ui.find("row").children.map(&.as(CrymbleUI::VirtualMatrix))
-      # control: its own cell still moves (another cell - a second press on 1,1 now would be a double-click)
+      # control: its own cell still moves (another cell of it)
       drag.call(ga.active_cells[{2, 1}].viewport_bounds.center, ga.active_cells[{4, 1}].viewport_bounds.center)
       a.moves.should eq([{ {2, 1}, {4, 1} }])
     end
@@ -1358,8 +1609,9 @@ describe CrymbleUI::Testing::Driver do
       end
     end
 
-    # Mutation: drop the double-click pre-check - the press activates the cell instead.
-    it "refuses a press that would be the second click of a double-click, without activating" do
+    # A second drag from the same cell is a second press, never the second click of a double-click (the Driver steps
+    # the clock first). Red before the step: the Driver refused it. Mutation: drop the step - the press activates the cell.
+    it "drags from one cell twice as two presses, activating nothing" do
       adapter = MergeableTestAdapter.new(8, 4)
       activated = [] of {Int32, Int32}
       ui = grids({"grid", adapter}) do |vm|
@@ -1371,11 +1623,9 @@ describe CrymbleUI::Testing::Driver do
       ui.settle
       ui.find("grid").as(CrymbleUI::VirtualMatrix).double_click_interval.should eq(1.hour) # carried across the rebuild
       ui.drag_cell "grid", 1, 1, onto: {"grid", 3, 1}
-      expect_raises(CrymbleUI::Testing::Driver::Refusal, /double-click/) do
-        ui.drag_cell "grid", 1, 1, onto: {"grid", 4, 1}
-      end
+      ui.drag_cell "grid", 1, 1, onto: {"grid", 4, 1}
       activated.should be_empty
-      adapter.moves.should eq([{ {1, 1}, {3, 1} }])
+      adapter.moves.should eq([{ {1, 1}, {3, 1} }, { {1, 1}, {4, 1} }])
     end
 
     # Mutation: drop the distance check - a click becomes cell_move onto itself.
@@ -1423,7 +1673,7 @@ describe CrymbleUI::Testing::Driver do
         sv.set_content(stack)
         window.add_child(sv)
       end
-      ui.find("sv").as(CrymbleUI::ScrollView).set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 30.0))
+      ui.find("sv").as(CrymbleUI::ScrollView).scroll_offset = CrymbleUI::Vec2.new(0.0, 30.0)
       ui.settle
       grid = ui.find("grid")
       grid.viewport_bounds.y.should_not eq(grid.absolute_bounds.y) # instrument: really scrolled
@@ -1439,7 +1689,7 @@ describe CrymbleUI::Testing::Driver do
       ui.app.on_event_exception = ->(_msg : String) { nil }
       ui.expect_reported("no such move") { ui.drag_cell "grid", 1, 1, onto: {"grid", 3, 1} }
       adapter.move_error = nil
-      ui.drag_cell "grid", 2, 1, onto: {"grid", 4, 1} # another cell: a second press on 1,1 is a double-click
+      ui.drag_cell "grid", 2, 1, onto: {"grid", 4, 1} # another cell
       adapter.moves.should eq([{ {2, 1}, {4, 1} }])
     end
 
@@ -1528,5 +1778,70 @@ describe CrymbleUI::Testing::Driver do
       ui.click "under"
       ui.present?("around").should be_true
     end
+  end
+end
+
+# Empty room of a given height
+private class DrvGap < CrymbleUI::Widget
+  def initialize(@h : Float64)
+    super()
+  end
+
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    CrymbleUI::Size.new(100.0, @h)
+  end
+
+  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+    @bounds = CrymbleUI::Rect.new(position, measure(constraints))
+  end
+
+  def to_primitives(bounds : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
+    [] of CrymbleUI::DrawPrimitive
+  end
+end
+
+# The keyboard the Driver PUTS on a widget (type(id), press(on:)) is a programmatic focus: it reveals the widget, as
+# FocusManager#focus does. A click is a press: its focus reveals nothing (App#focus_on_press). Mutations: the act's
+# press focus taking the place of the placing focus (type / press(on:) reveal nothing); the act focusing with a
+# reveal (the click scrolls the view).
+describe "Driver placing the keyboard in a scrolled view" do
+  # A field 900 px down a 300 px view, and one the view cuts at its bottom edge
+  fields = ->(window : CrymbleUI::Window) do
+    sv = CrymbleUI::ScrollView.new(direction: CrymbleUI::ScrollDirection::Vertical, max_height: 300.0, id: "sv")
+    stack = CrymbleUI::VStack.new(spacing: 0.0)
+    stack.add_child(DrvGap.new(280.0))
+    stack.add_child(CrymbleUI::TextInput.new(id: "cut", width: 200.0))
+    stack.add_child(DrvGap.new(600.0))
+    stack.add_child(CrymbleUI::TextInput.new(id: "far", width: 200.0))
+    stack.add_child(DrvGap.new(600.0))
+    sv.set_content(stack)
+    window.add_child(sv)
+  end
+
+  it "type(id) brings the field into view" do
+    ui = driver(&fields)
+    sv = ui.find("sv").as(CrymbleUI::ScrollView)
+    far = ui.find("far")
+    sv.viewport_bounds.contains_point(far.viewport_bounds.center).should be_false # instrument: out of view
+    ui.type("far", "ab")
+    sv.viewport_bounds.contains_point(ui.find("far").viewport_bounds.center).should be_true
+  end
+
+  it "press(on:) brings the field into view" do
+    ui = driver(&fields)
+    sv = ui.find("sv").as(CrymbleUI::ScrollView)
+    ui.press("End", on: "far")
+    sv.viewport_bounds.contains_point(ui.find("far").viewport_bounds.center).should be_true
+  end
+
+  it "click(id) on a field the view cuts moves nothing" do
+    ui = driver(&fields)
+    sv = ui.find("sv").as(CrymbleUI::ScrollView)
+    cut = ui.find("cut")
+    shown = cut.viewport_bounds.intersection(sv.viewport_bounds).not_nil!
+    (shown.height < cut.bounds.height).should be_true # instrument: the view cuts the field
+    ui.click("cut")
+    sv.scroll_offset.should eq(CrymbleUI::Vec2.zero)
+    ui.focused_id.should eq("cut")
   end
 end

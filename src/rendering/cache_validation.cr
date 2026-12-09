@@ -5,12 +5,8 @@ require "./render_backend"
 module CrymbleUI
   module CacheValidation
     enum CacheLevel
-      ImmediateMode  # painter's algorithm via to_primitives() vs cached buffer
-      BlitShift      # overlap copy during recenter
-      DirtyTracking  # selective render vs full render
-      WidgetFastPath # skip re-render for clean widgets
+      ImmediateMode  # painter's algorithm via to_primitives() vs the layer's buffer
       PrimitiveCache # cached DrawPrimitive arrays
-      BlitPlan       # pre-computed sticky positions
       LayoutCache    # skip layout on same constraints
     end
 
@@ -26,22 +22,14 @@ module CrymbleUI
     end
 
     @@enabled = Set(CacheLevel).new
-    @@failures = [] of Failure
-    @@frame_counter : Int32 = 0
-    @@tolerance : Int32 = 2 # per-channel pixel tolerance
+    class_getter failures = [] of Failure
+    class_getter frame_counter : Int32 = 0
+    class_property tolerance : Int32 = 2 # per-channel pixel tolerance
 
     # Suite gate: the global spec_helper after_each calls assert_no_failures!
     # ONLY when this is true. The validator's own self-tests (cache_validation_spec) deliberately
     # record failures to prove detection works, so they set this false in their before_each.
-    @@suite_gate : Bool = true
-
-    def self.suite_gate : Bool
-      @@suite_gate
-    end
-
-    def self.suite_gate=(value : Bool)
-      @@suite_gate = value
-    end
+    class_property suite_gate : Bool = true
 
     def self.enable(level : CacheLevel)
       @@enabled.add(level)
@@ -63,45 +51,47 @@ module CrymbleUI
       @@enabled.includes?(level)
     end
 
-    def self.failures : Array(Failure)
-      @@failures
-    end
-
     def self.clear_failures!
       @@failures.clear
       @@frame_counter = 0
     end
 
+    # Instrument: how many frames each layer was validated in, so a spec can show its layer was checked at all
+    # (a layer that is not opted in reads as green).
+    class_getter validated = Hash(String, Int32).new(0)
+
+    def self.note_validated(layer_id : String) : Nil
+      @@validated[layer_id] &+= 1
+    end
+
     def self.increment_frame!
-      @@frame_counter += 1
-    end
-
-    def self.frame_counter : Int32
-      @@frame_counter
-    end
-
-    def self.tolerance : Int32
-      @@tolerance
-    end
-
-    def self.tolerance=(t : Int32)
-      @@tolerance = t
+      @@frame_counter &+= 1
     end
 
     # Raise with details if any failures recorded
     def self.assert_no_failures!
       return if @@failures.empty?
+      raise ValidationError.new(report(@@failures))
+    end
 
-      msg = String.build do |s|
-        s << "Cache validation found #{@@failures.size} pixel failure(s):\n"
-        @@failures.each_with_index do |f, i|
+    # Raise with the failures recorded after the first `count`, taking them out of the list: TestRenderer#render_frame
+    # fails the example from inside the frame that recorded them, and a later frame or the suite's after_each never
+    # sees them again. The ones before `count` stay where they were.
+    def self.raise_failures_after!(count : Int32) : Nil
+      return unless @@failures.size > count
+      raise ValidationError.new(report(@@failures.pop(@@failures.size - count)))
+    end
+
+    private def self.report(failures : Array(Failure)) : String
+      String.build do |s|
+        s << "Cache validation found #{failures.size} pixel failure(s):\n"
+        failures.each_with_index do |f, i|
           s << "  [#{i + 1}] #{f.cache_level} layer=#{f.layer_id} frame=#{f.frame}"
           s << " mismatches=#{f.mismatch_count}/#{f.total_pixels}"
           x, y, cached, uncached = f.first_mismatch
           s << " first_at=(#{x},#{y}) cached=0x#{cached.to_s(16)} uncached=0x#{uncached.to_s(16)}\n"
         end
       end
-      raise ValidationError.new(msg)
     end
 
     # Record a failure

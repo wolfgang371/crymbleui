@@ -36,7 +36,6 @@ LINT_ROLE_TABLE = <<-TABLE
     a widget/layer-local ORIGIN                   -> PixelSnap.origin (floor of the DIFFERENCE)
     a backend/texture EXTENT (size)               -> PixelSnap.span   (via device_pixel_span)
     a culling/visibility BOUND                    -> PixelSnap.cover  (ceil, conservative)
-    a viewport slot key (stamp/blit-shift)        -> slot_axis        (one owner, both sides)
     a CLIP box (scissor region)                   -> ClipMath.device_box (one owner, both backends)
   Or annotate `# snap-exempt: <reason>` if this is genuinely not a device-pixel coordinate.
   Policy: docs/LAYER_RENDERING_ARCHITECTURE.md "Float-to-Integer Coordinate Rounding".
@@ -76,20 +75,22 @@ private def lint_violations(path : String) : Array(String)
   out
 end
 
+# Every entry must exist, and every globbed file must have an entry - so a rename cannot disarm the guard (the new
+# name is unlisted).
 # file => {expected count, reason}. 0 = fully migrated/clean.
 LINT_EXPECTED = {
-  "src/rendering/blit_probe.cr"   => {0, "diagnostic only (-Dprobe): formats numbers into a log, converts no coordinates"},
   "src/rendering/cache_validation.cr"   => {0, "clean"},
   "src/rendering/clip_math.cr"          => {0, "the clip conversion itself — all via PixelSnap"},
   "src/rendering/crsfml_backend.cr"     => {0, "text snapped; shapes/blits outside pattern scope"},
   "src/rendering/draw_primitive.cr"     => {0, "data definitions and their scaling: factors, and device spans handed in"},
-  "src/rendering/fbo_math.cr"           => {0, "pure Int32 flip algebra"},
   "src/rendering/frame_work_log.cr"     => {0, "diagnostics"},
-  "src/rendering/layer_renderer.cr"     => {0, "consolidated: origin/span/cover + slot_axis; kept-raw sites are annotated"},
+  "src/rendering/gpu_work.cr"           => {0, "Int64 counters"},
+  "src/rendering/layer_renderer.cr"     => {0, "consolidated: origin/span/cover; kept-raw sites are annotated"},
   "src/rendering/pixel_snap.cr"         => {0, "the policy module itself"},
   "src/rendering/render_backend.cr"     => {0, "interface"},
   "src/rendering/render_debug.cr"       => {0, "diagnostics"},
   "src/rendering/render_trigger.cr"     => {0, "no coordinates"},
+  "src/rendering/surface_census.cr"     => {0, "no coordinates"},
   "src/rendering/renderer.cr"           => {0, "no conversions"},
   "src/rendering/sfml_clipboard.cr"     => {0, "no coordinates"},
   "src/rendering/sfml_font.cr"          => {0, "measures only, draws nothing"},
@@ -100,18 +101,17 @@ LINT_EXPECTED = {
   "src/web/web_backend.cr"              => {0, "fills via PixelSnap.fill_edge(_y_flipped), text via PixelSnap.snap; the page rasterizes the rest by the same rule"},
   "src/web/web_font.cr"                 => {0, "measures only; line spacing in FreeType's 26.6 arithmetic"},
   "src/web/web_renderer.cr"             => {0, "regions come from composite_region; borders are fills"},
-  "src/testing/test_render_backend.cr"  => {8, "4 fill_rect centre-coverage (SFML rasterizer model); 4 draw_rect raw truncation — diverges from SFML at frac(x) > 0.5, tracked in the backlog"},
+  "src/testing/test_render_backend.cr"  => {4, "4 fill centre-coverage (SFML rasterizer model): fill_rect and draw_rect's four edges"},
   "src/testing/test_renderer.cr"        => {0, "compositor snapped; clip extents via cover (parity with SFML)"},
   "src/widgets/fitted.cr"               => {0, "a render scale and its mapping: factors and content-space points, no device pixels"},
-  # Matrix blit/park internals + the layer sampling seam:
+  # Matrix placement/park internals + the layer sampling seam:
   "src/widgets/virtual_matrix/adapter.cr"           => {0, "no coordinate conversions"},
-  "src/widgets/virtual_matrix/blit_plan.cr"         => {0, "dests via PixelSnap.origin; scroll quantization is content-space round-trips"},
   "src/widgets/virtual_matrix/cursor.cr"            => {0, "scroll-into-view arithmetic is content-space (annotated)"},
   "src/widgets/virtual_matrix/cursor_overlay.cr"    => {0, "clean"},
   "src/widgets/virtual_matrix/event_handlers.cr"    => {0, "clean"},
   "src/widgets/virtual_matrix/ruler_widget.cr"      => {0, "clean"},
   "src/widgets/virtual_matrix/sticky_math.cr"       => {0, "clean"},
-  "src/widgets/virtual_matrix/sticky_reposition.cr" => {0, "content-space scroll round-trips; park predicates quantized == blit_plan"},
+  "src/widgets/virtual_matrix/sticky_reposition.cr" => {0, "content-space scroll round-trips; park predicates quantized"},
   "src/widgets/virtual_matrix.cr"                   => {0, "visible-range bounds are content-space (annotated)"},
   "src/core/layer.cr"                               => {0, "sample origin via PixelSnap.origin; extents via cover"},
 }
@@ -126,13 +126,19 @@ describe "PixelSnap lint tripwire" do
     globbed << "src/widgets/virtual_matrix.cr"
     globbed << "src/core/layer.cr"
     globbed << "src/widgets/fitted.cr"
-    LINT_EXPECTED.keys.to_set.should eq(globbed)
-    LINT_EXPECTED.each_key { |f| File.exists?(f).should be_true, "lint target vanished: #{f}" }
+    present = LINT_EXPECTED.keys.to_set
+    present.should eq(globbed)
+    LINT_EXPECTED.each_key do |f|
+      File.exists?(f).should be_true, "lint target vanished: #{f}"
+    end
+    (present.size > 30).should be_true                                   # instrument: the glob found the render path
   end
 
   it "finds no unreviewed raw float→pixel conversions" do
     failures = [] of String
+    linted = 0
     LINT_EXPECTED.each do |path, (expected, reason)|
+      linted += 1
       v = lint_violations(path)
       next if v.size == expected
       failures << "#{path}: #{v.size} raw conversion(s), expected #{expected} (#{reason}):\n  " + v.join("\n  ")
@@ -140,5 +146,9 @@ describe "PixelSnap lint tripwire" do
     unless failures.empty?
       fail "#{failures.join("\n")}\n\n#{LINT_ROLE_TABLE}"
     end
+    (linted > 30).should be_true # instrument: the files were read
+    # positive control: the lint sees a conversion where one is (the reviewed baseline of the headless backend)
+    lint_violations("src/testing/test_render_backend.cr").size.should eq(LINT_EXPECTED["src/testing/test_render_backend.cr"][0])
+    (LINT_EXPECTED["src/testing/test_render_backend.cr"][0] > 0).should be_true
   end
 end

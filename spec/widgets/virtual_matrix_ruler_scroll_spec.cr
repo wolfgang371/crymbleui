@@ -41,109 +41,144 @@ private def make_ruler_scroll_dsl
   {renderer, app, matrix}
 end
 
+# The window's pixels of a band {x, y, w, h}
+private def ruler_band_pixels(renderer, band : {Int32, Int32, Int32, Int32}) : Array(UInt32)
+  x, y, w, h = band
+  renderer.backend.capture_region_pixels(x, y, w, h)
+end
+
+# A fresh app at `scroll`: scrolled after its first frame, then REBUILT (a new matrix, new ruler widgets: no
+# primitive of the scrolled frame comes from before it) and every layer cleared and rendered whole (no pixel either)
+private def ruler_fresh_render(scroll : CrymbleUI::Vec2)
+  renderer = CrymbleUI::Testing::TestRenderer.new(800, 400)
+  app = RulerScrollDSLApp.new
+  app.build_tree
+  renderer.settle_rendering(app)
+  old = app.find("ruler_scroll_test").as(CrymbleUI::VirtualMatrix)
+  old.scroll_offset = scroll
+  renderer.settle_rendering(app)
+  app.rebuild
+  renderer.settle_rendering(app)
+  CrymbleUI::Layer.active_layers(app.root.not_nil!).each(&.mark_needs_clear_and_render)
+  renderer.settle_rendering(app)
+  matrix = app.find("ruler_scroll_test").as(CrymbleUI::VirtualMatrix)
+  matrix.same?(old).should be_false # instrument: a new matrix
+  matrix.scroll_offset.should eq(scroll) # instrument: the fresh render shows the same scroll
+  renderer
+end
+
 describe "VirtualMatrix ruler scroll update (headerless adapter)" do
-  describe "sticky layer re-render on scroll" do
-    it "sticky_row_layer is marked dirty after horizontal scroll" do
+  describe "ruler band repaint on scroll" do
+    # The column ruler is the top band (20 px high, past the 40 px row ruler); the row ruler the left band
+    # (40 px wide, below the 20 px column ruler). A scroll must repaint the band that moves with it: its window
+    # pixels change, and equal a fresh render of the same app at the new scroll (so no stale ruler pixels show).
+    it "the column ruler band repaints after a horizontal scroll (pixels = a fresh render at that scroll)" do
       renderer, app, matrix = make_ruler_scroll_dsl
+      band = {40, 0, 760, 20}
+      before = ruler_band_pixels(renderer, band)
+      before.any? { |p| p != before.first }.should be_true # instrument: the band shows labels and lines
 
-      sv = matrix.@content_scroll_view
-      sv.should_not be_nil
-      row_layer = sv.not_nil!.sticky_row_layer
-      row_layer.should_not be_nil
+      # Scroll horizontally (shift+scroll). The headerless adapter has no sticky lines, so
+      # reposition_sticky_cells exits early (sticky_row_count=0) and marks no band itself.
+      app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -3.0), CrymbleUI::Vec2.new(400.0, 200.0), shift: true)
+      renderer.settle_rendering(app)
 
-      # Scroll horizontally (shift+scroll)
-      scroll_point = CrymbleUI::Vec2.new(400.0, 200.0)
-      app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -3.0), scroll_point, shift: true)
-
-      # After scroll, sticky_row_layer should be marked for re-render
-      # BUG: With headerless adapter, reposition_sticky_cells exits early
-      # (sticky_row_count=0) and never marks sticky layers dirty
-      state = row_layer.not_nil!.state
-      dirty = row_layer.not_nil!.dirty_widgets.size
-      (state == CrymbleUI::WidgetState::NeedsLayout ||
-       state == CrymbleUI::WidgetState::NeedsRender ||
-       dirty > 0).should be_true
+      scroll = app.find("ruler_scroll_test").as(CrymbleUI::VirtualMatrix).scroll_offset
+      scroll.x.should be > 0.0 # instrument: it scrolled
+      after = ruler_band_pixels(renderer, band)
+      after.should_not eq(before) # instrument: the labels moved on screen
+      fresh = ruler_fresh_render(scroll)
+      diff = after.zip(ruler_band_pixels(fresh, band)).count { |(a, b)| a != b }
+      diff.should eq(0), "column ruler band: #{diff} px differ from a fresh render at scroll #{scroll}"
     end
 
-    it "sticky_col_layer is marked dirty after vertical scroll" do
+    it "the row ruler band repaints after a vertical scroll (pixels = a fresh render at that scroll)" do
       renderer, app, matrix = make_ruler_scroll_dsl
+      band = {0, 20, 40, 380}
+      before = ruler_band_pixels(renderer, band)
+      before.any? { |p| p != before.first }.should be_true # instrument: the band shows numbers and lines
 
-      sv = matrix.@content_scroll_view
-      sv.should_not be_nil
-      col_layer = sv.not_nil!.sticky_col_layer
-      col_layer.should_not be_nil
+      app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), CrymbleUI::Vec2.new(400.0, 200.0))
+      renderer.settle_rendering(app)
 
-      # Scroll vertically
-      scroll_point = CrymbleUI::Vec2.new(400.0, 200.0)
-      app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), scroll_point)
-
-      # After scroll, sticky_col_layer should be marked for re-render
-      state = col_layer.not_nil!.state
-      dirty = col_layer.not_nil!.dirty_widgets.size
-      (state == CrymbleUI::WidgetState::NeedsLayout ||
-       state == CrymbleUI::WidgetState::NeedsRender ||
-       dirty > 0).should be_true
+      scroll = app.find("ruler_scroll_test").as(CrymbleUI::VirtualMatrix).scroll_offset
+      scroll.y.should be > 0.0 # instrument: it scrolled
+      after = ruler_band_pixels(renderer, band)
+      after.should_not eq(before) # instrument: the numbers moved on screen
+      fresh = ruler_fresh_render(scroll)
+      diff = after.zip(ruler_band_pixels(fresh, band)).count { |(a, b)| a != b }
+      diff.should eq(0), "row ruler band: #{diff} px differ from a fresh render at scroll #{scroll}"
     end
 
+    # Layout arithmetic at frame height 20 (no sticky lines): the row ruler is 40px wide and the
+    # column ruler 20px high; columns are 3 + 5.0*20 = 103px, rows 3 + 1.0*20 = 23px. Judged on the
+    # labels of lines FULLY on screen both before and after, which nothing clamps: each must move by
+    # exactly the scroll. Read with get_primitives, what the renderer painted from.
     it "column ruler labels rendered at correct position after horizontal scroll" do
       renderer, app, matrix = make_ruler_scroll_dsl
 
-      # Get initial c1 label x position (first non-sticky col = col 0 for headerless)
       ruler = matrix.col_ruler_widget.not_nil!
-      prims_before = ruler.to_primitives(ruler.bounds)
-      c1_before = prims_before.select(CrymbleUI::DrawText).find { |t| t.text == "c1" }
-      c1_before.should_not be_nil
-      c1_x_before = c1_before.not_nil!.position.x
+      before = ruler.get_primitives(ruler.bounds)
+        .select(CrymbleUI::DrawText).to_h { |t| {t.text, t.position.x} }
 
-      # Scroll horizontally
+      # Scroll horizontally (shift+wheel, 3 notches)
       scroll_point = CrymbleUI::Vec2.new(400.0, 200.0)
       app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -3.0), scroll_point, shift: true)
-      renderer.render_frame(app)
+      renderer.settle_rendering(app)
 
-      # After scroll+render, verify scroll offset actually changed
       matrix = app.find("ruler_scroll_test").as(CrymbleUI::VirtualMatrix)
-      matrix.scroll_offset.x.should be > 0.0
+      scroll = matrix.scroll_offset.x
+      scroll.should be > 0.0
 
-      # Ruler primitives should reflect the new scroll offset
       ruler_after = matrix.col_ruler_widget.not_nil!
-      prims_after = ruler_after.to_primitives(ruler_after.bounds)
-      c1_after = prims_after.select(CrymbleUI::DrawText).find { |t| t.text == "c1" }
-      c1_after.should_not be_nil
-      c1_after.not_nil!.position.x.should be < c1_x_before
+      after = ruler_after.get_primitives(ruler_after.bounds)
+        .select(CrymbleUI::DrawText).to_h { |t| {t.text, t.position.x} }
+
+      full = (0...10).select do |i|
+        start = 40.0 + 103.0 * i
+        start - scroll >= 40.0 && start + 103.0 <= 800.0
+      end.map { |i| "c#{i + 1}" }
+      full.size.should be >= 3 # the scenario keeps several whole columns on screen
+      full.each do |label|
+        before.has_key?(label).should be_true, "#{label} missing before the scroll: #{before}"
+        after.has_key?(label).should be_true, "#{label} missing after the scroll: #{after}"
+        after[label].should be_close(before[label] - scroll, 1.0),
+          "column label #{label} did not move by the scroll #{scroll}: #{before[label]} -> #{after[label]}"
+      end
     end
 
     it "row ruler labels rendered at correct position after vertical scroll" do
       renderer, app, matrix = make_ruler_scroll_dsl
 
       ruler = matrix.row_ruler_widget.not_nil!
-      before = ruler.to_primitives(ruler.bounds)
+      before = ruler.get_primitives(ruler.bounds)
         .select(CrymbleUI::DrawText).to_h { |t| {t.text, t.position.y} }
-      before.should_not be_empty
 
-      # Small vertical scroll
+      # Small vertical scroll (one notch)
       scroll_point = CrymbleUI::Vec2.new(400.0, 200.0)
       app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), scroll_point)
-      renderer.render_frame(app)
+      renderer.settle_rendering(app)
 
       matrix = app.find("ruler_scroll_test").as(CrymbleUI::VirtualMatrix)
-      matrix.scroll_offset.y.should be > 0.0
+      scroll = matrix.scroll_offset.y
+      scroll.should be > 0.0
 
       ruler_after = matrix.row_ruler_widget.not_nil!
-      after = ruler_after.to_primitives(ruler_after.bounds)
+      after = ruler_after.get_primitives(ruler_after.bounds)
         .select(CrymbleUI::DrawText).to_h { |t| {t.text, t.position.y} }
 
-      # Judged on the numbers STILL ON SCREEN, not on a hand-picked one. This used to assert that
-      # "1" survived the scroll and moved up; one wheel notch is 30px here against a 23px row, so
-      # row 1 ends up entirely above the band, behind the ruler strip. The ruler no longer emits a
-      # label for a line outside the band at all -- it used to emit one for every line and let the
-      # widget clip it -- so "1" is legitimately absent and the old assertion pinned the earlier
-      # behaviour. What the example is actually for is that the ruler RE-RENDERS against the new
-      # scroll offset, which every surviving number shows.
-      common = before.keys & after.keys
-      common.should_not be_empty, "no ruler number survived the scroll: #{before.keys} -> #{after.keys}"
-      common.each do |label|
-        after[label].should be < before[label],
-          "ruler number #{label} did not move up: #{before[label]} -> #{after[label]}"
+      # One notch is 30px against a 23px row, so row 1 leaves the band entirely; only lines fully on
+      # screen before and after are judged.
+      full = (0...20).select do |i|
+        start = 20.0 + 23.0 * i
+        start - scroll >= 20.0 && start + 23.0 <= 400.0
+      end.map { |i| "#{i + 1}" }
+      full.size.should be >= 3
+      full.each do |label|
+        before.has_key?(label).should be_true, "#{label} missing before the scroll: #{before}"
+        after.has_key?(label).should be_true, "#{label} missing after the scroll: #{after}"
+        after[label].should be_close(before[label] - scroll, 1.0),
+          "row ruler number #{label} did not move by the scroll #{scroll}: #{before[label]} -> #{after[label]}"
       end
     end
   end

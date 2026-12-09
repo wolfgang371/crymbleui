@@ -36,6 +36,43 @@ private def setup_scroll_render_matrix(rows = 100, cols = 10, viewport_width = 4
   {matrix, app, renderer}
 end
 
+# The cell's pixels in its layer's buffer (content space: buffer = bounds - buffer_origin) against the cell's OWN
+# primitives drawn alone on the layer's background - every pixel of its rect inside the buffer, not a sample.
+# {pixels that differ, pixels of ink compared}: the second is the positive control (a blank read must not pass).
+# A short label's glyphs are a few pixels, and some headless glyphs leave none, so ink is counted, not required.
+private def sr_vs_own_render(widget : CrymbleUI::Widget) : {Int32, Int32}
+  layer = widget.render_layer.not_nil!
+  buffer = layer.backend.not_nil!.as(CrymbleUI::Testing::TestRenderBackend) # raises on a missing buffer
+  b = widget.bounds
+  w, h = b.width.to_i, b.height.to_i
+  own = CrymbleUI::Testing::TestRenderBackend.fixture(w, h, layer.background_color)
+  own.clear(layer.background_color)
+  CrymbleUI::PrimitiveBuilder.not_drawing do
+    widget.to_primitives(b).each do |p|
+      case p
+      when CrymbleUI::FillRect then own.fill_rect(p.bounds, p.color)
+      when CrymbleUI::DrawText then own.draw_text(p.text, p.position, p.color, p.size)
+      when CrymbleUI::DrawRect then own.draw_rect(p.bounds, p.color, p.width)
+      when CrymbleUI::PushClip then own.push_clip(p.rect)
+      when CrymbleUI::PopClip  then own.pop_clip
+      else                          raise "sr_vs_own_render: #{p.class} not drawn here"
+      end
+    end
+  end
+  ox = (b.x - layer.buffer_origin.x).to_i
+  oy = (b.y - layer.buffer_origin.y).to_i
+  differ = ink = 0
+  (0...h).each do |y|
+    (0...w).each do |x|
+      shown = buffer.get_pixel(ox + x, oy + y) || next # outside the buffer
+      mine = own.get_pixel(x, y)
+      ink += 1 if mine != layer.background_color
+      differ += 1 if shown != mine
+    end
+  end
+  {differ, ink}
+end
+
 # Adapter for compound cell scroll tests — out-of-order scroll_order with merged cells
 # Mimics the task board layout: 7 rows x 13 cols with status/priority headers
 class TaskBoardScrollAdapter
@@ -399,7 +436,7 @@ describe CrymbleUI::VirtualMatrix do
       matrix, _, constraints = setup_compound_scroll_matrix
 
       # Get column width for scroll calculations
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
 
       # Scroll horizontally enough to shift col 2 fully out
       # Col 2 is first in scroll_order, so shifts first
@@ -427,7 +464,7 @@ describe CrymbleUI::VirtualMatrix do
       original_x = handle_before.not_nil!.bounds.x
 
       # Small scroll — not enough to shift any col out fully
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       small_scroll = col_w * 0.3
       matrix.scroll_offset = CrymbleUI::Vec2.new(small_scroll, 0.0)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
@@ -453,7 +490,7 @@ describe CrymbleUI::VirtualMatrix do
       original_width = handle_before.not_nil!.bounds.width
 
       # Scroll enough to shift col 2 out fully (first in scroll_order)
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       matrix.scroll_offset = CrymbleUI::Vec2.new(col_w * 1.5, 0.0)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
 
@@ -467,33 +504,31 @@ describe CrymbleUI::VirtualMatrix do
   end
 
   describe "Scroll Render: buffer recenter correctness" do
-    it "VirtualMatrix has clear_all_widget_backends for buffer recenter" do
-      matrix, _, _ = setup_scroll_render_matrix
-
-      # VirtualMatrix should have clear_all_widget_backends so that
-      # handle_viewport_cache_scroll can clear stale backends on recenter
-      # (same as ScrollView has)
-      matrix.responds_to?(:clear_all_widget_backends).should be_true
-    end
-
-    it "content cells render direct-to-layer (no per-cell backend); clear is a safe no-op" do
+    # Restated off the clear call (CODE deletes it): content cells paint into the layer's buffer - each shows ink
+    # there, pixel for pixel its own rendering (read off the buffer, which must exist) - and no surface is made per cell.
+    it "content cells render direct-to-layer (no per-cell backend)" do
+      CrymbleUI::GpuWork.reset
       matrix, app, renderer = setup_scroll_render_matrix
+      made = CrymbleUI::GpuWork.surfaces_created
+      layer = matrix.content_layer.not_nil!
 
-      # Matrix content cells render DIRECT into the layer buffer, so they hold NO per-cell
-      # widget_backend/background_backend — the pixels live in the layer buffer (the pull-cache), and
-      # the slot (version + buffer position) is the validity key, not a texture. So after settle there
-      # is nothing to clear.
-      matrix.active_cells.each do |_key, widget|
-        widget.widget_backend.should be_nil
-        widget.background_backend.should be_nil
+      cells = matrix.active_cells.select { |_key, widget| widget.render_layer.same?(layer) }
+      cells.size.should be > 0 # instrument: the content layer holds cells
+      visible = cells.select { |_key, widget| widget.bounds.intersects(CrymbleUI::Rect.new(matrix.scroll_offset.x, matrix.scroll_offset.y, layer.bounds.width, layer.bounds.height)) }
+      visible.size.should be > 0
+      # the cursor cell is left out: the content buffer holds no ink of it (measured on both the texture and the damage
+      # path; the screen shows it through the cursor overlay), so the claim is about every OTHER visible cell
+      ink = 0
+      visible.each do |key, widget|
+        next if key == matrix.cursor_rc
+        differ, inked = sr_vs_own_render(widget)
+        differ.should eq(0), "cell #{key} shows #{differ} pixels in the content buffer its own rendering does not"
+        ink += inked
       end
-
-      # clear_all_widget_backends is therefore a safe no-op for direct-rendered content.
-      matrix.clear_all_widget_backends
-      matrix.active_cells.each do |_key, widget|
-        widget.widget_backend.should be_nil
-        widget.background_backend.should be_nil
-      end
+      ink.should be > 0 # positive control: the comparison covered painted pixels
+      # no surface per cell, on the GPU ledger (every render target made: the window, each layer's buffer)
+      made.should be > 0 # positive control: the ledger counted the buffers it made
+      (made * 4).should be < cells.size, "#{made} surfaces made for #{cells.size} content cells"
     end
 
     it "all visible cells rendered after many cursor-down scrolls past buffer boundary" do
@@ -506,10 +541,13 @@ describe CrymbleUI::VirtualMatrix do
       # cache_extent = 100, buffer = viewport(300) + 2*100 = 500px
       # Scrolling starts after ~13 cursor-down (cursor exits viewport)
       # After ~22 more steps, total scroll ≈ 500px → recenter
+      recenters = 0
       40.times do
+        origin = matrix.content_layer.try(&.buffer_origin)
         matrix.move_cursor(:down)
         matrix.snap_to_cursor
         renderer.render_frame(app)
+        recenters += 1 if matrix.content_layer.try(&.buffer_origin) != origin
       end
 
       # After scrolling (with recenters), all visible cells should be rendered
@@ -527,11 +565,22 @@ describe CrymbleUI::VirtualMatrix do
 
       visible_cells.size.should be > 0
 
-      cells_without_backend = visible_cells.count { |_, widget| widget.widget_backend.nil? }
-      cells_without_backend.should eq(0),
-        "Expected all #{visible_cells.size} visible cells to have widget_backend " \
-        "after 40 cursor-down steps (includes buffer recenters), " \
-        "but #{cells_without_backend} were not rendered"
+      recenters.should be > 0 # instrument: the steps recentered the content buffer
+      # Restated off the per-cell surface (a texture-path detail): every visible cell shows ink in the
+      # content buffer at its rect exactly what its own primitives draw (no stale or missing cell)
+      # (the cursor cell left out: the content buffer holds no ink of it - measured, as in the example above)
+      ink = 0
+      unpainted = visible_cells.keys.reject do |key|
+        next true if key == matrix.cursor_rc
+        differ, inked = sr_vs_own_render(visible_cells[key])
+        ink += inked
+        differ == 0
+      end
+      ink.should be > 0 # positive control: the comparison covered painted pixels
+      unpainted.should be_empty,
+        "Expected all #{visible_cells.size} visible cells to show their own rendering in the content buffer " \
+        "after 40 cursor-down steps (#{recenters} buffer recenters), " \
+        "but #{unpainted.size} were not rendered: #{unpainted.first(5)}"
     end
   end
 

@@ -6,9 +6,9 @@ require "../../src/rendering/layer_renderer"
 require "../../src/dsl/builder"
 
 # Direct-to-layer render: on a full rebuild of a viewport_cache content layer, a cell's primitives are
-# drawn DIRECTLY into the layer buffer, skipping the per-cell RenderTexture (alloc + background
-# capture/restore + blit). The buffer was just cleared to the uniform layer background and top-level
-# cells tile without overlap, so the result is pixel-identical to the texture path — for a fraction of
+# drawn DIRECTLY into the layer buffer, with no per-cell RenderTexture (the texture path, since removed, paid alloc
+# + background capture/restore + blit). The buffer was just cleared to the uniform layer background and top-level
+# cells tile without overlap, so the result is pixel-identical to what that path drew — for a fraction of
 # the cost. This spec proves both halves: the pixels are correct (get_pixel), and no per-cell texture
 # was allocated (the cost win).
 
@@ -23,7 +23,7 @@ class DirectRenderColorCell < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     w = constraints.max_width.finite? ? constraints.max_width : 100.0
     h = constraints.max_height.finite? ? constraints.max_height : 20.0
     CrymbleUI::Size.new(w, h)
@@ -78,10 +78,12 @@ end
 
 describe "VirtualMatrix direct-to-layer render on full rebuild" do
   it "produces correct cell pixels with no per-cell texture" do
+    CrymbleUI::GpuWork.reset
     renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
     app = DirectRenderApp.new
     app.build_tree
     renderer.settle_rendering(app)
+    made = CrymbleUI::GpuWork.surfaces_created
 
     matrix = app.find("direct_grid").as(CrymbleUI::VirtualMatrix)
     content_layer = matrix.content_layer.not_nil!
@@ -96,14 +98,13 @@ describe "VirtualMatrix direct-to-layer render on full rebuild" do
     px.not_nil!.should eq(DirectRenderColorAdapter::CELL_COLOR),
       "cell 0,0 should be #{DirectRenderColorAdapter::CELL_COLOR} but got #{px}"
 
-    # MECHANISM (red before the direct path lands): a full rebuild of a viewport_cache content layer
-    # renders each cell direct-to-layer, so no per-cell widget_backend is allocated. Before: every
-    # visible cell owns a RenderTexture (the alloc+blit we measured); after: none do.
-    cells = matrix.active_cells.values
-    cells.should_not be_empty
-    backendless = cells.count { |w| w.widget_backend.nil? }
-    backendless.should eq(cells.size),
-      "expected all #{cells.size} content cells direct-rendered (no widget_backend); " \
-      "#{cells.size - backendless} still hold a texture"
+    # COST: no per-cell texture is allocated. Counted on the GPU ledger (every render target the renderer made: the
+    # window, each layer's buffer), not read off the cells - so it holds whether the layer paints cells direct or
+    # repaints damage, and fails the moment a surface is made per cell. Before the direct path: one per visible cell.
+    cells = matrix.active_cells.values.select(&.render_layer.same?(content_layer))
+    (cells.size > 40).should be_true # instrument: far more content cells than the layers the frame needs
+    made.should be > 0               # positive control: the ledger counted the buffers it made
+    (made * 4).should be < cells.size,
+      "#{made} surfaces made for #{cells.size} content cells - a surface per cell, not per layer"
   end
 end

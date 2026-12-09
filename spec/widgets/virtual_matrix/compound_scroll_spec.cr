@@ -41,6 +41,17 @@ class CompoundScrollAdapter
   end
 end
 
+# CompoundScrollAdapter whose merged cells paint red and every other cell green.
+class CompoundScrollColorAdapter < CompoundScrollAdapter
+  MERGED = CrymbleUI::Color.new(220_u8, 0_u8, 0_u8, 255_u8)
+  PLAIN  = CrymbleUI::Color.new(0_u8, 200_u8, 0_u8, 255_u8)
+
+  def cell_paint(row : Int32, col : Int32) : CrymbleUI::Widget
+    bb = cell_get_bounding_box(row, col)
+    SolidColorCell.new(bb[0] == bb[1] ? PLAIN : MERGED)
+  end
+end
+
 # Helper to set up matrix with adapter
 private def setup_compound_matrix(adapter, viewport_width = 600.0, viewport_height = 300.0, show_rulers : Bool = true)
   matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "compound_scroll_test")
@@ -63,7 +74,7 @@ describe CrymbleUI::VirtualMatrix do
     it "a content-size fit does not un-pin a partially scrolled merged cell" do
       # A merged cell whose span is partly scrolled out is laid out at a CLIPPED position, so its
       # handle stays at the viewport edge and its label drifts at half the content's speed instead
-      # of leaving with it (compute_compound_visible_sizes). `flush_fit_cells` — the per-keystroke
+      # of leaving with it (sticky_cell_rect). `flush_fit_cells` — the per-keystroke
       # relayout content sizing added — re-positions every live cell from the raw cumulative
       # offsets, with no knowledge of that clipping, so one keystroke threw the pinned cell back to
       # its true position. Field report: the row-header label stopped staying visible.
@@ -73,7 +84,7 @@ describe CrymbleUI::VirtualMatrix do
       matrix.auto_size = true
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
 
-      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
+      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
       matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, row_h * 2 + 5.0) # part of the span is above
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
       handle = matrix.active_cells[{0, 0}]? || matrix.active_cells[{2, 0}]?
@@ -112,7 +123,7 @@ describe CrymbleUI::VirtualMatrix do
 
       # Scroll col 2 out: need > 50px scroll threshold
       # col_w ≈ 103px, so scrolling one col past triggers full update
-      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
+      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
       matrix.scroll_offset = CrymbleUI::Vec2.new(col_w + 5.0, 0.0)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
 
@@ -137,7 +148,7 @@ describe CrymbleUI::VirtualMatrix do
       matrix, _, constraints = setup_compound_matrix(adapter, 600.0, 300.0, show_rulers: false)
 
       # Scroll both col 2 and col 3 out (> 50px threshold)
-      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
+      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
       matrix.scroll_offset = CrymbleUI::Vec2.new(col_w * 2 + 5.0, 0.0)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
 
@@ -158,7 +169,7 @@ describe CrymbleUI::VirtualMatrix do
 
       # Scroll rows 0-2 out (need > 50px scroll_threshold to trigger full update)
       # row_h = 23px, 3 rows = 69px > 50px threshold
-      row_h = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0)
+      row_h = (CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0)
       matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, row_h * 3 + 5.0)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
 
@@ -180,7 +191,6 @@ describe CrymbleUI::VirtualMatrix do
 
       # Non-merged cells should work as before
       matrix.get_top_left_cell({1, 1}).should eq({1, 1})
-      matrix.is_handle_cell?({1, 1}).should be_true
     end
   end
 
@@ -209,7 +219,7 @@ describe CrymbleUI::VirtualMatrix do
       matrix.col_width(0, 4.0)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
 
-      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)  # 103
+      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)  # 103
 
       # Scroll right progressively — find where the Done group cells should appear
       # At scroll ≈ 350, visible_cols should include col 9
@@ -247,7 +257,7 @@ describe CrymbleUI::VirtualMatrix do
 
       # Check that the cell has proper width (4 cols = 4 * 103 = 412, minus GRID_SPACING)
       if b = cell_19_bounds
-        expected_width = col_w * 4 - CrymbleUI::VirtualMatrix::GRID_SPACING
+        expected_width = col_w * 4 - CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i
         b.width.should be_close(expected_width, 1.0)
         b.height.should be > 0.0
         # Position should be at ruler_offset + col 9's absolute x (sum of widths 0-8)
@@ -298,7 +308,9 @@ describe CrymbleUI::VirtualMatrix do
 
       # At scroll=750, viewport shows content [750, 1410)
       # Merged cell {1,9} at x=907 should be visible at screen x ≈ 157
-      # Verify the cell exists and has a widget_backend
+      # Verify the cell exists and shows on its layer. Restated off the cell's own texture (a texture-path detail; on a
+      # damage layer a cell holds none): the pixels the cell shows on the layer that paints it (shown_pixels, which
+      # raises on a missing buffer) hold the TextInput's white.
       cell_19 = matrix.active_cells[{1, 9}]?
       cell_19.should_not be_nil, "Merged cell {1,9} should be active at scroll=750"
       cell_19 = cell_19.not_nil!
@@ -307,35 +319,18 @@ describe CrymbleUI::VirtualMatrix do
             "layer.bounds=#{cl.try(&.bounds)}, " \
             "buffer_origin=#{cl.try(&.buffer_origin)}, " \
             "parent_children=#{cell_19.parent.try(&.id)}"
-      cell_19.widget_backend.should_not be_nil, "Merged cell {1,9} should have widget_backend. #{dbg}"
+      cell_19.render_layer.should be(cl) # instrument: the merged cell is a CONTENT cell, not a sticky band's
 
-      # Check pixel colors in the composited window output
-      # The merged cell should contain white pixels (TextInput bg = 255,255,255)
       white = CrymbleUI::Color.new(255, 255, 255, 255)
-      layer_bg = CrymbleUI::Color.new(40, 40, 40, 255) # Content layer bg
+      shown = shown_pixels(cell_19)
+      area = shown.sum(&.size)
+      area.should be > 0 # instrument: the cell shows a part on its layer
+      # The merged cell's white fill covers most of what it shows (its text is small and dark)
+      (shown_count(cell_19, white) * 2).should be > area, "Merged cell {1,9} shows too little white on its layer. #{dbg}"
 
-      # Sample the merged cell's widget_backend directly
-      cell_backend = cell_19.widget_backend.not_nil!.as(CrymbleUI::Testing::TestRenderBackend)
-      # Center of cell should be white (TextInput fills entire bounds with white)
-      center_x = cell_backend.width // 2
-      center_y = cell_backend.height // 2
-      center_pixel = cell_backend.get_pixel(center_x, center_y)
-      center_pixel.should_not be_nil, "Should be able to read pixel from cell backend"
-      if px = center_pixel
-        px.r.should eq(255_u8), "Merged cell center pixel should be white (r=255), got r=#{px.r} g=#{px.g} b=#{px.b}"
-      end
-
-      # Also check a non-merged cell at same scroll position for comparison
-      # Cell {3,9} is non-merged, also should be white
-      cell_39 = matrix.active_cells[{3, 9}]?
-      if c39 = cell_39
-        if c39_backend = c39.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-          c39_px = c39_backend.get_pixel(c39_backend.width // 2, c39_backend.height // 2)
-          if px = c39_px
-            px.r.should eq(255_u8), "Non-merged cell {3,9} center should be white, got r=#{px.r}"
-          end
-        end
-      end
+      # Also a non-merged cell at the same scroll position, for comparison: {3,9} is also white
+      c39 = matrix.active_cells[{3, 9}]?.should_not be_nil
+      (shown_count(c39, white) * 2).should be > shown_pixels(c39).sum(&.size)
 
       # Check the content layer buffer directly
       content_layer = matrix.content_layer
@@ -353,6 +348,7 @@ describe CrymbleUI::VirtualMatrix do
         sample_y = cell_buf_y + cell_19.bounds.height.to_i // 2
         if sample_x >= 0 && sample_x < lb.width && sample_y >= 0 && sample_y < lb.height
           buf_pixel = lb.get_pixel(sample_x, sample_y)
+          buf_pixel.should_not be_nil
           if px = buf_pixel
             px.r.should eq(255_u8),
               "Content layer buffer at cell {1,9} position (#{sample_x},#{sample_y}) should be white, " \
@@ -439,8 +435,7 @@ describe CrymbleUI::VirtualMatrix do
         if px.r < 200 || px.g < 200 || px.b < 200
           msg = "step=#{step} scroll=#{scroll_x.round(0)} " \
                 "win(#{sample_x},#{sample_y})=RGB(#{px.r},#{px.g},#{px.b}) " \
-                "cell_bounds=#{cell_19.bounds} buf_origin=#{buf_origin} " \
-                "has_backend=#{!cell_19.widget_backend.nil?}"
+                "cell_bounds=#{cell_19.bounds} buf_origin=#{buf_origin}"
           failures << msg
         end
       end
@@ -515,8 +510,7 @@ describe CrymbleUI::VirtualMatrix do
         if px.r < 200
           msg = "RT step=#{step} scroll=#{scroll_x.round(0)} " \
                 "win(#{sample_x},#{sample_y})=RGB(#{px.r},#{px.g},#{px.b}) " \
-                "cell_bounds=#{cell_19.bounds} buf_origin=#{buf_origin} " \
-                "has_backend=#{!cell_19.widget_backend.nil?}"
+                "cell_bounds=#{cell_19.bounds} buf_origin=#{buf_origin}"
           failures << msg
         end
       end
@@ -610,43 +604,47 @@ describe CrymbleUI::VirtualMatrix do
       adapter = CompoundScrollAdapter.new(5, 10, merges: merges)
       matrix, _, _ = setup_compound_matrix(adapter, 1200.0, 300.0)
 
-      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
+      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
 
       # No scroll → compound cell at (0,2) should span 2 columns
       if cell = matrix.active_cells[{0, 2}]?
         # Width should be ~2 * col_w minus GRID_SPACING (for cell constraints)
-        expected_width = col_w * 2 - CrymbleUI::VirtualMatrix::GRID_SPACING
+        expected_width = col_w * 2 - CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i
         cell.bounds.width.should be_close(expected_width, 1.0)
       else
         fail "Cell (0,2) not found"
       end
     end
 
-    it "compound cell keeps full width when not enough scroll to shift col out" do
-      # Compound spans cols 2+3 with scroll_order [2,3,4,...,1,0]
-      # At scroll_x=60, col 2 has NOT been fully shifted out (needs 103px)
-      # So the compound cell should keep its full width
+    it "compound cell keeps its full width and content place when not enough scroll to shift col out" do
+      # Compound spans cols 2+3 with scroll_order [2,3,4,...,1,0]: cols 1 and 0 scroll out last,
+      # so they are the two sticky columns, and col 2 is the first to shift.
       merges = [{ {0, 2}, {0, 3} }]
       adapter = CompoundScrollAdapter.new(5, 10,
         col_scroll_order: [2, 3, 4, 5, 6, 7, 8, 9, 1, 0],
         merges: merges)
-      matrix, _, constraints = setup_compound_matrix(adapter, 1200.0, 300.0)
+      matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "compound_keep_full")
+      app = TestApp.new
+      app.root_widget = matrix
+      app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(600, 300)
+      renderer.settle_rendering(app)
 
-      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
+      # Scroll 60px (< one 103px pitch): col 2 has NOT shifted out, and the handle stays (0,2).
+      wheel_by_px(app, renderer, CrymbleUI::Vec2.new(300.0, 150.0), dx: 60.0)
+      matrix.scroll_offset.x.should be_close(60.0, 0.5)
 
-      # Scroll 60px (< col_w=103): col 2 is still in visible set
-      scroll_x = 60.0
-      matrix.scroll_offset = CrymbleUI::Vec2.new(scroll_x, 0.0)
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Handle is still (0,2), compound should be full width
-      if cell = matrix.active_cells[{0, 2}]?
-        full_width = col_w * 2 - CrymbleUI::VirtualMatrix::GRID_SPACING
-        cell.bounds.width.should be_close(full_width, 1.0)
-      end
+      # Layout arithmetic at frame height 20: the row ruler is 40px; col 2 starts at 40 + 2*103 = 246 in
+      # content space; the merge covers two pitches, a box of 2*103 - 3 = 203px. A content cell keeps its
+      # content-space box whatever the scroll, so on screen it sits at 246 - 60 = 186, still 203px wide,
+      # in row 0 just below the 20px column ruler.
+      cell = matrix.active_cells[{0, 2}].viewport_bounds
+      cell.width.should be_close(203.0, 0.5), "the merged content cell must keep its full two-column width: #{cell}"
+      cell.x.should be_close(246.0 - 60.0, 0.5), "the merged content cell must ride with the scroll: #{cell}"
+      cell.y.should be_close(20.0, 0.5), "the merged content cell must stay in row 0: #{cell}"
     end
 
-    it "content compound cell retains full width when shifting col fully scrolled" do
+    it "content compound cell retains its full width and content place when shifting col fully scrolled" do
       # Bug A fix: Content cells have FIXED sizes in content space.
       # Compound spans cols 2+3. Even when col 2 scrolls out, the content cell
       # keeps its full 2-column width (buffer_origin handles the viewport shift).
@@ -654,20 +652,25 @@ describe CrymbleUI::VirtualMatrix do
       adapter = CompoundScrollAdapter.new(5, 10,
         col_scroll_order: [2, 3, 4, 5, 6, 7, 8, 9, 1, 0],
         merges: merges)
-      matrix, _, constraints = setup_compound_matrix(adapter, 1200.0, 300.0)
+      matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "compound_retain_full")
+      app = TestApp.new
+      app.root_widget = matrix
+      app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(600, 300)
+      renderer.settle_rendering(app)
 
-      col_w = (CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0)
+      # Scroll col 2 fully out (108px > its 103px pitch).
+      wheel_by_px(app, renderer, CrymbleUI::Vec2.new(300.0, 150.0), dx: 108.0)
+      matrix.scroll_offset.x.should be_close(108.0, 0.5)
 
-      # Scroll col 2 fully out
-      matrix.scroll_offset = CrymbleUI::Vec2.new(col_w + 5.0, 0.0)
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Dynamic handle should now be (0,3) since col 2 is out
-      if cell = matrix.active_cells[{0, 3}]?
-        # Content cell keeps full 2-column width (Bug A fix)
-        full_width = col_w * 2 - CrymbleUI::VirtualMatrix::GRID_SPACING
-        cell.bounds.width.should be_close(full_width, 1.0)
-      end
+      # Layout arithmetic as above: the merged box is 203px wide at content x 246, so on screen at 138.
+      # (A content merge keeps one widget; which constituent keys it is not the claim.)
+      merged = matrix.active_cells[{0, 2}]? || matrix.active_cells[{0, 3}]?
+      merged.should_not be_nil, "the merged content cell is gone after col 2 scrolled out"
+      cell = merged.not_nil!.viewport_bounds
+      cell.width.should be_close(203.0, 0.5), "the merged content cell must keep its full two-column width: #{cell}"
+      cell.x.should be_close(246.0 - 108.0, 0.5), "the merged content cell must ride with the scroll: #{cell}"
+      cell.y.should be_close(20.0, 0.5), "the merged content cell must stay in row 0: #{cell}"
     end
   end
 
@@ -695,7 +698,7 @@ describe CrymbleUI::VirtualMatrix do
 
       matrix, _, constraints = setup_compound_matrix(adapter, 800.0, 300.0)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0 # 103
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0 # 103
 
       # Scroll right by 10px — col 2 is shifting but NOT shifted out
       # shifting_index = 2, col 1 has natural index 1 < 2 but is NOT shifted
@@ -729,8 +732,8 @@ describe CrymbleUI::VirtualMatrix do
 
       matrix, _, constraints = setup_compound_matrix(adapter, 800.0, 300.0, show_rulers: false)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0 # 103
-      gs = CrymbleUI::VirtualMatrix::GRID_SPACING
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0 # 103
+      gs = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i
 
       # Scroll right by 10px
       matrix.scroll_offset = CrymbleUI::Vec2.new(10.0, 0.0)
@@ -760,7 +763,7 @@ describe CrymbleUI::VirtualMatrix do
 
       matrix, _, constraints = setup_compound_matrix(adapter, 400.0, 200.0)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0 # 103
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0 # 103
 
       # Scroll right by 10px
       scroll_x = 10.0
@@ -800,7 +803,7 @@ describe CrymbleUI::VirtualMatrix do
 
       matrix, _, constraints = setup_compound_matrix(adapter, 800.0, 300.0)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0 # 103
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0 # 103
 
       # Fractional scroll to trigger truncation mismatch
       scroll_x = 5.7
@@ -843,7 +846,7 @@ describe CrymbleUI::VirtualMatrix do
         merges: merges)
       matrix, _, constraints = setup_compound_matrix(adapter, 800.0, 300.0)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       sticky_col_w = col_w # Just col 0
 
       # Scroll so col 1 is partially behind the sticky boundary
@@ -869,8 +872,8 @@ describe CrymbleUI::VirtualMatrix do
         merges: merges)
       matrix, _, constraints = setup_compound_matrix(adapter, 800.0, 300.0, show_rulers: false)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
-      gs = CrymbleUI::VirtualMatrix::GRID_SPACING
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      gs = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i
       full_width = 4 * col_w - gs
 
       # No scroll: full width (pinned at sticky_col_w, so slightly less than 4*col_w-gs)
@@ -893,25 +896,47 @@ describe CrymbleUI::VirtualMatrix do
     it "compound collapses when all constituent columns scroll behind boundary" do
       merges = [{ {0, 1}, {0, 4} }]
 
-      # Use 20 cols so total content (20*103=2060) >> viewport (800), avoiding scroll clamp
-      adapter = CompoundScrollAdapter.new(5, 20,
+      # 20 cols so total content (20*103=2060) >> viewport (800), avoiding scroll clamp. Row 0 and
+      # col 0 scroll out last: they are the sticky row and the sticky column.
+      adapter = CompoundScrollColorAdapter.new(5, 20,
         col_scroll_order: ((1..19).to_a + [0]),
         row_scroll_order: [1, 2, 3, 4, 0],
         merges: merges)
-      matrix, _, constraints = setup_compound_matrix(adapter, 800.0, 300.0)
+      matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "compound_collapse")
+      app = TestApp.new
+      app.root_widget = matrix
+      app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(800, 300)
+      renderer.settle_rendering(app)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
-
-      # Scroll all 4 cols fully behind boundary (4*103+5 = 417, well within max_scroll ~1260)
-      matrix.scroll_offset = CrymbleUI::Vec2.new(4 * col_w + 5.0, 0.0)
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Compound cell should either not exist or have collapsed width
-      cell = (1..4).each.compact_map { |c| matrix.active_cells[{0, c}]? }.first?
-      if cell
-        cell.bounds.width.should be <= 1.0,
-          "Collapsed compound should have near-zero width, got #{cell.bounds.width}"
+      # Pixels are classified by hue, because the cursor's row band (the cursor rests on (0,0))
+      # darkens the sticky row. The fixture's hues must differ from what shows between and behind cells.
+      reddish = ->(c : CrymbleUI::Color?) { !c.nil? && c.r > 120 && c.g < 60 && c.b < 60 }
+      greenish = ->(c : CrymbleUI::Color?) { !c.nil? && c.g > 100 && c.r < 60 && c.b < 60 }
+      reddish.call(CompoundScrollColorAdapter::MERGED).should be_true
+      greenish.call(CompoundScrollColorAdapter::PLAIN).should be_true
+      {CrymbleUI::Theme.current.app_background, CrymbleUI::Theme.current.grid_content_background,
+       CrymbleUI::Theme.current.grid_cursor_band}.each do |bg|
+        reddish.call(bg).should be_false
+        greenish.call(bg).should be_false
       end
+
+      # Layout arithmetic at frame height 20: rulers 40px (left) and 20px (top); the sticky row 0 is
+      # y 20..43, the sticky column 0 ends at x 40 + 103 = 143 (the sticky boundary). Merged header
+      # (0,1)-(0,4) spans content x 143..555. Scan the sticky row right of the boundary.
+      backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
+      header_row = ->(hue : Proc(CrymbleUI::Color?, Bool)) { (143...800).count { |x| hue.call(backend.get_pixel(x, 31)) } }
+      header_row.call(reddish).should be > 300 # the merged header shows at rest
+
+      # Scroll all 4 cols fully behind the boundary: 4*103 + 5 = 417 puts col 4's far edge at
+      # 555 - 417 = 138 < 143.
+      wheel_by_px(app, renderer, CrymbleUI::Vec2.new(300.0, 150.0), dx: 4 * 103.0 + 5.0)
+      matrix.scroll_offset.x.should be_close(417.0, 0.5)
+
+      # The headers of the columns now right of the boundary (col 5 on) show, and nothing of the merge.
+      header_row.call(greenish).should be > 300
+      merged_px = header_row.call(reddish)
+      merged_px.should eq(0), "the collapsed merged header still paints #{merged_px}px of the sticky row"
     end
 
     it "compound scrolls off with last column when only 1 visible col remains" do
@@ -924,7 +949,7 @@ describe CrymbleUI::VirtualMatrix do
         merges: merges)
       matrix, _, constraints = setup_compound_matrix(adapter, 800.0, 300.0)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       sticky_col_w = col_w
 
       # Scroll so only col 4 remains (cols 1-3 fully behind boundary)
@@ -952,7 +977,7 @@ describe CrymbleUI::VirtualMatrix do
         merges: merges)
       matrix, _, constraints = setup_compound_matrix(adapter, 800.0, 300.0)
 
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       sticky_col_w = col_w
 
       failures = [] of String
@@ -1183,7 +1208,7 @@ describe CrymbleUI::VirtualMatrix do
     # The park decision ("all constituent columns scrolled behind the sticky
     # boundary") and the per-constituent visibility gate are the same
     # content-space expression on the QUANTIZED scroll (whole content px), in
-    # BOTH computation paths (reposition_sticky_cells and the blit-plan mirror).
+    # sticky_cell_rect, the one placement rule (once two paths: the sticky pass and a blit-plan mirror).
     # Pin: the park disposition may only change when floor(scroll.x) changes.
     it "park disposition is constant within each whole-scroll cell, with a fractional sticky width" do
       merges = [{ {0, 1}, {0, 4} }]
@@ -1193,7 +1218,7 @@ describe CrymbleUI::VirtualMatrix do
         merges: merges)
       # Give the STICKY column (col 0) a fractional width: 4.975 units = 102.5px pitch. The band edge is summed
       # from the PLACED (whole) sizes, like the cells beside it, so it stays whole - a fractional edge once put
-      # the band a fraction off its cells and a merged header's blit a pixel off. On whole geometry every scroll
+      # the band a fraction off its cells and a merged header a pixel off. On whole geometry every scroll
       # basis agrees, so the ONE quantization is pinned structurally (painted_scroll - see
       # sticky_cell_window_space_spec); this scan keeps the disposition property itself.
       adapter.custom_col_widths =

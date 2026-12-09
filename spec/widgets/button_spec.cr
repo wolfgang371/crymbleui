@@ -181,7 +181,7 @@ describe CrymbleUI::Button do
             clicked = false
             button = CrymbleUI::Button.new("Click") { clicked = true }
 
-            button.on_click
+            button.trigger_click
 
             clicked.should be_true
         end
@@ -190,18 +190,17 @@ describe CrymbleUI::Button do
             count = 0
             button = CrymbleUI::Button.new("Click") { count += 1 }
 
-            button.on_click
-            button.on_click
-            button.on_click
+            button.trigger_click
+            button.trigger_click
+            button.trigger_click
 
             count.should eq(3)
         end
 
-        it "does nothing when no callback is set" do
+        it "takes a click with no callback set: the nil callback is skipped, and the click still acts" do
             button = CrymbleUI::Button.new("Click")
 
-            # Should not raise
-            button.on_click
+            button.trigger_click.should be_true
         end
     end
 

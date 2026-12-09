@@ -33,10 +33,10 @@ def grow_frame_metrics(rows : Int32, cols : Int32) : {abs: Int32, measure: Int32
   renderer.render_frame(app)
 
   panel.on_mouse_move(CrymbleUI::Vec2.new(right + 40.0, panel.y + 300.0)) # drag it wider
-  CrymbleUI::Widget.reset_absolute_bounds_count
-  CrymbleUI::Widget.reset_measure_count
+  CrymbleUI::Widget::Counters.absolute_bounds_count = 0
+  CrymbleUI::Widget::Counters.measure_count = 0
   renderer.render_frame(app)
-  {abs: CrymbleUI::Widget.absolute_bounds_count, measure: CrymbleUI::Widget.measure_count}
+  {abs: CrymbleUI::Widget::Counters.absolute_bounds_count, measure: CrymbleUI::Widget::Counters.measure_count}
 end
 
 # perf budget — a pure GROW of a floored panel must be O(1) in content size.
@@ -69,7 +69,7 @@ end
 # The resize handler used to nil that backend on ANY size change → a fresh buffer + a re-blit of every
 # visible cell EVERY grow-frame (the ScrollView panel's ~30% live-resize cost). But a grow that still
 # fits the over-allocated buffer needs no new backend — the margin cells are already rendered and the
-# per-frame recenter (handle_viewport_cache_scroll) fills any newly-visible ones selectively.
+# damage pass's recenter (LayerRenderer#damage_buffer) repaints only what it uncovers.
 describe "grow-resize keeps the viewport-cache buffer" do
   it "does NOT recreate a ScrollView's backend on a grow that still fits the buffer" do
     renderer = CrymbleUI::Testing::TestRenderer.new(1600, 900)
@@ -212,7 +212,7 @@ describe "grow-resize keeps the viewport-cache buffer" do
     app.root_widget = window
     renderer.settle_rendering(app)
 
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(150.0, 90.0)) # scroll to a non-zero quantized origin
+    sv.scroll_offset = CrymbleUI::Vec2.new(150.0, 90.0) # scroll to a non-zero quantized origin
     renderer.render_frame(app)
     right = panel.x + panel.width
     panel.on_mouse_down(CrymbleUI::Vec2.new(right - 3.0, panel.y + 250.0))
@@ -250,7 +250,7 @@ describe "grow-resize keeps the viewport-cache buffer" do
     app.root_widget = window
     renderer.settle_rendering(app)
 
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(150.5, 90.5)) # FRACTIONAL scroll
+    sv.scroll_offset = CrymbleUI::Vec2.new(150.5, 90.5) # FRACTIONAL scroll
     renderer.render_frame(app)
     right = panel.x + panel.width
     panel.on_mouse_down(CrymbleUI::Vec2.new(right - 3.0, panel.y + 250.0))
@@ -296,13 +296,15 @@ describe "viewport-cache scroll fast path is preserved" do
     ce.should be > 0.0 # precondition: there IS a cache margin to stay within
 
     # Scroll a quarter of the cache margin — the viewport still fits the buffer, so the gate returns "fits".
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(ce * 0.25, ce * 0.25))
-    CrymbleUI::LayerRenderer.frame_full_recenter_count = 0
-    CrymbleUI::LayerRenderer.frame_blit_shift_count = 0
+    sv.scroll_offset = CrymbleUI::Vec2.new(ce * 0.25, ce * 0.25)
+    CrymbleUI::LayerRenderer::FrameCounters.frame_full_recenter_count = 0
+    CrymbleUI::LayerRenderer::FrameCounters.frame_blit_shift_count = 0
+    origin = cl.buffer_origin
     renderer.render_frame(app)
 
-    CrymbleUI::LayerRenderer.frame_full_recenter_count.should eq(0)
-    CrymbleUI::LayerRenderer.frame_blit_shift_count.should eq(0)
+    cl.buffer_origin.should eq(origin) # no recenter, whatever the path: buffer_origin did not move
+    CrymbleUI::LayerRenderer::FrameCounters.frame_full_recenter_count.should eq(0)
+    CrymbleUI::LayerRenderer::FrameCounters.frame_blit_shift_count.should eq(0)
     # And the composite still doesn't clamp (fast path kept a fitting origin).
     b = cl.backend.not_nil!
     sample = cl.viewport_sample_origin(b.width, b.height, cl.bounds.width.ceil.to_i, cl.bounds.height.ceil.to_i)
@@ -354,7 +356,7 @@ describe "viewport-cache recenter cost is bounded — no storm (perf)" do
       Math.max(0.0, sv.content_size.height - sv.viewport_size.height)
     )
     max.x.should be > 0.0 # precondition: content overflows horizontally (there IS a far corner)
-    sv.set_scroll_offset_for_test(max)
+    sv.scroll_offset = max
     renderer.render_frame(app)
 
     right = panel.x + panel.width
@@ -362,24 +364,31 @@ describe "viewport-cache recenter cost is bounded — no storm (perf)" do
     renderer.render_frame(app)
 
     frames = 0
+    moved = 0
     total_blit = 0
     total_full = 0
     total_realloc = 0
     8.times do |i|
-      CrymbleUI::LayerRenderer.frame_blit_shift_count = 0
-      CrymbleUI::LayerRenderer.frame_full_recenter_count = 0
-      CrymbleUI::LayerRenderer.frame_realloc_count = 0
+      CrymbleUI::LayerRenderer::FrameCounters.frame_blit_shift_count = 0
+      CrymbleUI::LayerRenderer::FrameCounters.frame_full_recenter_count = 0
+      CrymbleUI::LayerRenderer::FrameCounters.frame_realloc_count = 0
       # Small grows (+6px each, 48px total) — well within the kept-buffer margin, so no realloc.
+      origin = cl.buffer_origin
       panel.on_mouse_move(CrymbleUI::Vec2.new(right + (i + 1) * 6.0, panel.y + 240.0))
       renderer.render_frame(app)
       frames += 1
-      total_blit += CrymbleUI::LayerRenderer.frame_blit_shift_count
-      total_full += CrymbleUI::LayerRenderer.frame_full_recenter_count
-      total_realloc += CrymbleUI::LayerRenderer.frame_realloc_count
+      moved += 1 if cl.buffer_origin != origin
+      if (b = cl.backend) && cl.buffer_origin != origin # a recenter that keeps an overlap, whatever the path
+        ((cl.buffer_origin.x - origin.x).abs < b.width && (cl.buffer_origin.y - origin.y).abs < b.height).should be_true
+      end
+      total_blit += CrymbleUI::LayerRenderer::FrameCounters.frame_blit_shift_count
+      total_full += CrymbleUI::LayerRenderer::FrameCounters.frame_full_recenter_count
+      total_realloc += CrymbleUI::LayerRenderer::FrameCounters.frame_realloc_count
     end
 
     total_realloc.should eq(0)     # keep-buffer win preserved — no realloc storm from the new gate
     total_full.should eq(0)        # no expensive clear + full-rerender recenters on small grows
     total_blit.should be <= frames # coalesced: at most one blit-shift per frame → O(frames), not O(pixels)
+    total_blit.should be <= moved  # each counted shift is a frame whose buffer_origin moved (path-independent)
   end
 end

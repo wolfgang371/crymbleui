@@ -237,12 +237,11 @@ describe "WindowPanel maximize/restore" do
 
             point = CrymbleUI::Vec2.new(150.0, 115.0)
 
-            # First click
             panel.on_mouse_down(point)
             panel.on_mouse_up(point)
+            CrymbleUI::Clock.advance(CrymbleUI::WindowPanel::DOUBLE_CLICK_THRESHOLD_MS.milliseconds) # just too slow
+            panel.on_mouse_down(point)
 
-            # Wait too long (simulate by clearing internal state - tests can't easily delay)
-            # This test verifies the mechanism exists - actual timing tested manually
             panel.maximized.should be_false
         end
 
@@ -286,7 +285,7 @@ describe "WindowPanel maximize/restore" do
             hit.should_not be_nil
             panel.on_mouse_down(click_point)
             panel.on_mouse_up(click_point)
-            panel.on_click
+            panel.trigger_click
 
             panel.maximized.should be_true
         end
@@ -300,6 +299,7 @@ describe "WindowPanel maximize/restore" do
             window.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0))
 
             panel.toggle_maximize
+            window.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0)) # the frame's layout: the panel lays itself out maximized
             panel.maximized.should be_true
 
             # Click maximize button again to restore
@@ -314,7 +314,7 @@ describe "WindowPanel maximize/restore" do
             hit.should_not be_nil
             panel.on_mouse_down(click_point)
             panel.on_mouse_up(click_point)
-            panel.on_click
+            panel.trigger_click
 
             panel.maximized.should be_false
         end
@@ -347,9 +347,8 @@ describe "WindowPanel maximize/restore" do
             window.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0))
 
             panel.maximize(CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0))
-
-            # Clear state via recursive clear
-            panel.clear_render_state_recursive
+            # laid out maximized (what its layout reads is registered again)
+            window.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0))
 
             panel.restore
 

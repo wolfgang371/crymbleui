@@ -9,7 +9,7 @@ class BlackRectWidget < CrymbleUI::Widget
     super(id: "black_rect")
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100.0, 100.0)
   end
 

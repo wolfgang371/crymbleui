@@ -27,17 +27,6 @@ module CrymbleUI
       @drag_data
     end
 
-    # Measure: delegate to single child
-    def measure(constraints : BoxConstraints) : Size
-      return Size.new(0.0, 0.0) if @children.empty?
-      @children.first.measure(constraints)
-    end
-
-    # Layout: position child at (0,0)
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      @bounds = Rect.new(position, size)
-      @children.first?.try { |child| child.layout(constraints, Vec2.new(0.0, 0.0)) }
-    end
+    include PassThrough # its size and its floors are its child's
   end
 end

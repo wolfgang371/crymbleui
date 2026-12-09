@@ -33,6 +33,90 @@ describe CrymbleUI::Theme do
     end
   end
 
+  # ThemeData is a value (a struct) whose fields live behind ONE reference: `Theme.current` returns a pointer-sized
+  # struct in a register (no x87 tail jump through it, spec/fixtures/x87_scan_probe.cr), and crymbleui-rs takes it
+  # across its wire as a value struct. Equality and hash are structural, as they were with the fields inline.
+  describe "ThemeData is a value" do
+    it "is a struct the size of one reference" do
+      {{ CrymbleUI::ThemeData.struct? }}.should be_true
+      CrymbleUI::Theme.current.is_a?(Struct).should be_true
+      sizeof(CrymbleUI::ThemeData).should eq sizeof(Pointer(Void))
+    end
+
+    it "is equal, with an equal hash, to a theme parsed from the same JSON" do
+      a = CrymbleUI::ThemeData.from_json_string(CrymbleUI::Theme::DARK_JSON)
+      b = CrymbleUI::ThemeData.from_json_string(CrymbleUI::Theme::DARK_JSON)
+      a.should eq b
+      a.hash.should eq b.hash
+    end
+
+    it "is unequal to a theme that differs in one colour or in a registered token" do
+      a = CrymbleUI::ThemeData.from_json_string(CrymbleUI::Theme::DARK_JSON)
+      other_json = CrymbleUI::Theme::DARK_JSON.sub(/"app\.background": "#[0-9A-Fa-f]+"/, %("app.background": "#010203"))
+      other_json.should_not eq CrymbleUI::Theme::DARK_JSON
+      a.should_not eq CrymbleUI::ThemeData.from_json_string(other_json)
+
+      b = CrymbleUI::ThemeData.from_json_string(CrymbleUI::Theme::DARK_JSON)
+      b.merge_colors!({"spec.value_token" => CrymbleUI::Color.from_hex("#123456")})
+      a.should_not eq b
+    end
+
+    it "is unequal to a theme that differs only in a constant, or only in one colour field with an equal table" do
+      a = CrymbleUI::ThemeData.from_json_string(CrymbleUI::Theme::DARK_JSON)
+      [{/"brightness\.hover": [0-9.]+/, %("brightness.hover": 0.99)},
+       {/"brightness\.cursor_delta": \d+/, %("brightness.cursor_delta": 7)}].each do |(pattern, other)|
+        json = CrymbleUI::Theme::DARK_JSON.sub(pattern, other)
+        json.should_not eq CrymbleUI::Theme::DARK_JSON
+        a.should_not eq CrymbleUI::ThemeData.from_json_string(json)
+      end
+
+      # Built by hand from a's own fields with an empty table: twice the same, and once with one colour field changed
+      same, twin, other = {% begin %}
+        {
+          {% for changed in [false, false, true] %}
+            CrymbleUI::ThemeData.new(a.name,
+              {% for field, _keys in CrymbleUI::ThemeData::COLOR_FIELDS %}
+                {% if changed && field.id == "button_text".id %} CrymbleUI::Color.from_hex("#010203"), {% else %} a.{{field.id}}, {% end %}
+              {% end %}
+              {% for field, _spec in CrymbleUI::ThemeData::CONSTANT_FIELDS %} a.{{field.id}}, {% end %}
+              {} of String => CrymbleUI::Color),
+          {% end %}
+        }
+      {% end %}
+      a.button_text.should_not eq CrymbleUI::Color.from_hex("#010203")
+      same.should eq twin
+      same.hash.should eq twin.hash
+      same.hash.should_not eq other.hash
+      same.should_not eq other
+    end
+
+    it "shares its colour table with its copies: merge_colors! on one shows in the other" do
+      a = CrymbleUI::ThemeData.from_json_string(CrymbleUI::Theme::DARK_JSON)
+      b = a
+      b.merge_colors!({"spec.shared_token" => CrymbleUI::Color.from_hex("#654321")})
+      a["spec.shared_token"]?.should eq CrymbleUI::Color.from_hex("#654321")
+      a.should eq b
+    end
+
+    it "Theme.set to an equal but distinct theme does not notify the theme's readers" do
+      CrymbleUI::Theme.register(:spec_equal_a, CrymbleUI::ThemeData.from_json_string(CrymbleUI::Theme::DARK_JSON))
+      CrymbleUI::Theme.register(:spec_equal_b, CrymbleUI::ThemeData.from_json_string(CrymbleUI::Theme::DARK_JSON))
+      CrymbleUI::Theme.set(:spec_equal_a)
+      runs = 0
+      node = CrymbleUI::Cached(CrymbleUI::Color).new { runs += 1; CrymbleUI::Theme.current.panel_background }
+      node.get
+      runs.should eq 1
+
+      CrymbleUI::Theme.set(:spec_equal_b)
+      node.get
+      runs.should eq 1 # equal: Source#set skipped it
+
+      CrymbleUI::Theme.set(:light)
+      node.get
+      runs.should eq 2 # a different theme notifies
+    end
+  end
+
   describe ".set" do
     it "switches to dark theme" do
       CrymbleUI::Theme.set(:dark)

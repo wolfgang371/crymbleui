@@ -21,6 +21,14 @@ name: Release
 #
 # Asset names are stable and version-less so a download page can link
 # /releases/latest/download/<asset>; the version stays in the GitHub Release title.
+#
+# The release stays a DRAFT until every build job has passed: each job scans the
+# LLVM IR of its own release build for x87 tail jumps (README, "Build note") and
+# runs the scan's positive control BEFORE it uploads, and only the final publish
+# job makes the release public. A failing job leaves a draft nobody sees, so
+# /releases/latest never points at a release with an asset missing. A re-run for a
+# tag whose release exists reuses it as it is (draft or published): an asset is only
+# ever replaced by one that passed its own scan.
 
 on:
   push:
@@ -35,8 +43,8 @@ permissions:
   contents: write
 
 jobs:
-  # Create the GitHub Release ONCE, before the parallel build jobs attach their
-  # assets. Previously BOTH the linux and windows jobs ran softprops/action-gh-release,
+  # Create the GitHub Release ONCE, as a draft, before the parallel build jobs attach
+  # their assets. Previously BOTH the linux and windows jobs ran softprops/action-gh-release,
   # which each try to CREATE the release for the tag -- a race that intermittently
   # fails the loser with "already_exists" (it hit v0.7.2: windows won, the linux
   # AppImage landed on an orphaned draft). Now creation happens in this single job and
@@ -44,22 +52,26 @@ jobs:
   create_release:
     runs-on: ubuntu-latest
     steps:
-      - name: Ensure the GitHub Release exists
+      - name: Ensure the GitHub Release exists, as a draft
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" --repo "$REPO" >/dev/null 2>&1; then
-            echo "Release $TAG already exists; reusing it."
+          # An existing release (a re-run, or a workflow_dispatch of an older tag) is reused
+          # as it is, draft or published: each build job uploads only after its own scan
+          # passed, so --clobber never replaces an asset with an unscanned one, and a
+          # failing job leaves the published assets untouched.
+          if draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>/dev/null); then
+            echo "Release $TAG already exists (draft: $draft); reusing it as it is."
           else
-            gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "" --verify-tag
+            gh release create "$TAG" --repo "$REPO" --title "$TAG" --notes "" --verify-tag --draft
           fi
 
   linux:
     needs: create_release
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04 # pinned: the vendored SFML links libFLAC.so.12 and the runtime libs of 24.04
     steps:
       - uses: actions/checkout@v4
         with:
@@ -67,7 +79,7 @@ jobs:
 
       - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: "1.20.0"
+          crystal: "1.22.2"
 
       - name: Install SFML runtime + AppImage tooling
         run: |
@@ -83,7 +95,18 @@ jobs:
       - name: shards install
         run: shards install
 
-      - name: Build AppImage
+      # An existing release is reused, so an older tag may be rebuilt - and its build
+      # script may predate the x87 scan. Refuse rather than upload an unscanned AppImage.
+      # (The Windows job needs no such check: its scan step fails on a tag without the
+      # wrapper or without the .ll.)
+      - name: The tag's build runs the x87 scan
+        run: |
+          grep -q crymble-x87-scan tools/build-appimage.sh ||
+            { echo "tools/build-appimage.sh at this tag does not run crymble-x87-scan - refusing to upload its build."; exit 1; }
+
+      # build-appimage.sh builds with --emit=llvm-ir and runs the x87 scan on
+      # bin/showcase_demo and its .ll, and the positive control, before it packs.
+      - name: Build AppImage (x87-scanned)
         run: bash tools/build-appimage.sh
 
       - name: Upload the AppImage to the Release
@@ -97,13 +120,20 @@ jobs:
     needs: create_release
     runs-on: windows-latest
     steps:
+      # The runner's git checks text out with CRLF (core.autocrlf=true). Off, before the
+      # checkout and before shards install (whose dependency checkouts use the same git):
+      # the files arrive as committed, so bash runs the scan wrapper (LF) as it is.
+      - name: Check out text as committed (no CRLF)
+        shell: bash
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
         with:
           ref: ${{ github.event.inputs.tag || github.ref }}
 
       - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: "1.20.0"
+          crystal: "1.22.2"
 
       - uses: ilammy/msvc-dev-cmd@v1
 
@@ -115,6 +145,19 @@ jobs:
       - name: Build release .exe
         shell: cmd
         run: call tools\win-build.bat
+
+      # The IR of the build above (win-build.bat passes --emit=llvm-ir; Crystal names the
+      # .ll after the output without its extension). Then the positive control, built with
+      # this job's compiler and the same release flags: it must hit, or the scan is blind.
+      - name: x87 tail-jump scan of the .exe, and its positive control
+        shell: bash
+        run: |
+          set -euo pipefail
+          bin/crymble-x87-scan bin/showcase_demo.exe bin/showcase_demo.ll
+          mkdir -p temp/x87-control
+          crystal build --release --no-debug --static --emit llvm-ir "$(bin/crymble-x87-scan --control-source)" \
+            -o temp/x87-control/repro.exe
+          bin/crymble-x87-scan --control temp/x87-control/repro.exe temp/x87-control/repro.ll
 
       - name: Name the asset
         shell: bash
@@ -132,3 +175,29 @@ jobs:
           REPO: ${{ github.repository }}
           TAG: ${{ github.event.inputs.tag || github.ref_name }}
         run: gh release upload "$TAG" "$ASSET" --repo "$REPO" --clobber
+
+  # Every build job passed (its scan included): make the draft public. It is marked
+  # Latest only when its tag is the highest released version, so a re-run for an older
+  # tag does not take /releases/latest away from the newest release.
+  publish:
+    needs: [linux, windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Release versions only (vX.Y.Z): a pre-release tag (anything with a '-') is never Latest.
+          newest=$( { gh release list --repo "$REPO" --exclude-drafts --limit 200 --json tagName --jq '.[].tagName'; echo "$TAG"; } |
+            grep -E '^v[0-9][^-]*$' | sort -V | tail -1 || true)
+          latest=false
+          if [ -z "$newest" ]; then
+            echo "No release tag v<version> without a pre-release suffix (this one: $TAG) - not marking it Latest."
+          elif [ "$newest" = "$TAG" ]; then
+            latest=true
+          fi
+          gh release edit "$TAG" --repo "$REPO" --draft=false --latest="$latest"
+          echo "Release $TAG published (latest: $latest)."

@@ -26,6 +26,11 @@ module CrymbleUI
     # occlusion, drag thresholds, point spaces) stays with the coordinate specs that own it - except
     # for the acts that go by position: hover, and click_cell / drag_cell (a grid acts on the cell
     # under the mouse).
+    #
+    # ACTS AND READS. Only an act (click, drag, hover, type, press, wheel, a cell act) changes or reveals what the
+    # screen shows. A read (text, enabled?, checked?, cursor, cell_text, can_drop?, focused_id) changes nothing and
+    # reveals nothing: it answers for the screen as it is - a hidden widget acts on nothing, a cell out of view is
+    # not read.
     class Driver
       getter app : App
       getter renderer : TestRenderer
@@ -33,20 +38,16 @@ module CrymbleUI
       # The `within` scopes, outermost first; each is resolved inside the one before it. A scope
       # with an id is kept as the id, so a rebuild that replaces the instance does not strand it.
       @scopes = [] of String | Widget
-      # The clock `advance` has reached. Never behind the real one: widgets schedule timers from
-      # Time.instant, and a lagging clock would miss them.
-      @now : Time::Instant
       @reports : Array(String)? = nil # set only inside expect_reported
-      # Per panel id, the x of press_title's previous press - the next one lands far from it.
-      @title_presses = {} of String => Float64
 
-      def initialize(@app : App, width : Int32 = 1200, height : Int32 = 800)
-        @renderer = TestRenderer.new(width, height)
+      # `renderer:` - a renderer of the caller's (the scorecard's measuring one, TestRenderer pixels: false);
+      # default a fresh TestRenderer of `width` x `height`
+      def initialize(@app : App, width : Int32 = 1200, height : Int32 = 800, renderer : TestRenderer? = nil)
+        @renderer = renderer || TestRenderer.new(width, height)
         # As SFMLRenderer#run starts: handlers reach the app through Widget.app, and the tree is
         # built before the first frame.
         Widget.app = @app
         @app.build_tree
-        @now = Time.instant
         settle
       end
 
@@ -94,7 +95,8 @@ module CrymbleUI
       def click(id : String) : Nil
         widget = find(id)
         refuse_matrix(ancestors(widget), "click", id, CLICK_CELL_HINT)
-        raise ArgumentError.new("\"#{id}\" is disabled") unless widget.enabled?
+        enabled!(widget, id)
+        step_clock # a click of its own (a text field's on_click times clicks on the clock)
         act(widget) { widget.trigger_click }
       end
 
@@ -111,6 +113,7 @@ module CrymbleUI
       # target's centre. Raises with the reason when the target refuses.
       def drag(id : String, onto target_id : String) : Nil
         source, target = drag_ends(id, target_id)
+        enabled!(source, id)
         act(source) do
           if reason = @app.drag_manager.drag_onto(source, target, target.viewport_bounds.center)
             raise Refusal.new("dragging \"#{id}\" onto \"#{target_id}\" was refused: #{reason}")
@@ -118,9 +121,10 @@ module CrymbleUI
         end
       end
 
-      # Whether `drag(id, onto: target_id)` would land - for asserting a refusal.
+      # Whether `drag(id, onto: target_id)` would land now - a read (for asserting a refusal): it reveals nothing.
       def can_drop?(id : String, onto target_id : String) : Bool
         source, target = drag_ends(id, target_id)
+        return false unless source.acts? # a disabled source drags nothing (DragManager: the gate)
         data = source.as(Draggable).get_drag_data || return false
         @app.drag_manager.drop_refusal(target, source, data).nil?
       end
@@ -129,16 +133,16 @@ module CrymbleUI
       # about the widget; a spec about where the app leaves the keyboard clicks, then types with `type(text)`.
       def type(id : String, text : String) : Nil
         widget = focusable(id, "type")
-        act(widget) do
-          Widget.focus_manager.focus(widget)
-          @renderer.deliver(@app, Keys.typed(text))
-        end
+        act(widget, places_keyboard: true) { @renderer.deliver(@app, Keys.typed(text)) }
       end
 
       # Type `text` to whatever holds the keyboard - where the app put it (a click, a dialog opening), never the
-      # Driver. Raises when nothing holds it: typing into nothing would pass over what a spec meant to check.
+      # Driver. Raises when nothing holds it, or a holder disabled since hears nothing: typing into nothing would pass
+      # over what a spec meant to check.
       def type(text : String) : Nil
-        raise ArgumentError.new("nothing holds the keyboard - click where the text should go first") unless Widget.focus_manager.focused_widget
+        holder = Widget.focus_manager.focused_widget
+        raise ArgumentError.new("nothing holds the keyboard - click where the text should go first") unless holder
+        raise ArgumentError.new("#{describe(holder)} holds the keyboard but is disabled - it hears nothing") unless holder.takes_keyboard?
         reported { @renderer.deliver(@app, Keys.typed(text)) }
       end
 
@@ -148,10 +152,7 @@ module CrymbleUI
         events = chord_events(chord)
         if id
           widget = focusable(id, "press")
-          act(widget) do
-            Widget.focus_manager.focus(widget)
-            @renderer.deliver(@app, events)
-          end
+          act(widget, places_keyboard: true) { @renderer.deliver(@app, events) }
         else
           reported { @renderer.deliver(@app, events) }
         end
@@ -210,34 +211,71 @@ module CrymbleUI
 
       # Press a panel's title bar for real (press and release through the app's mouse path): the panel comes to
       # the front as a user's press brings it. The point is a spot of the bar clear of the resize bands and both
-      # buttons where the press reaches the bar (not a leading widget, not another panel) - the one farthest from this panel's previous press, so two
-      # presses never make the double-click that maximizes it. Raises when no spot of the bar is uncovered.
+      # buttons where the press reaches the bar (not a leading widget, not another panel). Two presses are two
+      # presses, never the double-click that maximizes the panel (the clock steps before each - DOUBLE_CLICK_STEP);
+      # that is double_click_title. Raises when no spot of the bar is uncovered.
       def press_title(panel_id : String) : Nil
         panel = panel(panel_id)
+        step_clock
+        press_at(panel, title_spot(panel, panel_id))
+      end
+
+      # Double-click a panel's title bar: two presses on one spot within the double-click time - the panel
+      # maximizes, or restores (a rebuild between the presses carries the first: WindowPanel's DoubleClick).
+      # Raises (Refusal) when the panel did not toggle.
+      def double_click_title(panel_id : String) : Nil
+        panel = panel(panel_id)
+        enabled!(panel, panel_id)
+        was = panel.maximized
+        at = title_spot(panel, panel_id)
+        step_clock
+        press_at(panel, at)
+        press_at(panel(panel_id), at) # the second press: no step
+        unless panel(panel_id).maximized != was
+          raise Refusal.new("\"#{panel_id}\" did not take the two presses as a double-click")
+        end
+      end
+
+      private def title_spot(panel : WindowPanel, panel_id : String) : Vec2
         y = panel.y + panel.title_bar_height / 2.0
         left = panel.x + WindowPanel::RESIZE_HANDLE_SIZE
         right = panel.maximize_button_rect.x
         spots = (left.ceil.to_i...right.floor.to_i).step(2).map { |x| Vec2.new(x.to_f, y) }.select { |at| uncovered?(panel, at) }
         raise ArgumentError.new("the title bar of \"#{panel_id}\" is covered") if spots.empty?
-        last = @title_presses[panel_id]?
-        at = last ? spots.max_by { |spot| (spot.x - last).abs } : spots.first
-        @title_presses[panel_id] = at.x
-        press_at(panel, at)
+        spots.first
       end
 
       # Press a panel's close button for real. Raises when it is covered or the panel cannot be closed.
       def close_panel(panel_id : String) : Nil
         panel = panel(panel_id)
+        enabled!(panel, panel_id)
         raise ArgumentError.new("\"#{panel_id}\" has no close button") unless panel.closeable
         at = panel.close_button_rect.center
         raise ArgumentError.new("the close button of \"#{panel_id}\" is covered") unless uncovered?(panel, at)
+        step_clock # as every press of its own (the close button reads no click time: uniformity)
         press_at(panel, at)
       end
 
-      # Let `seconds` pass for the app's timers, then settle.
+      # SEPARATE ACTS ARE SEPARATE IN TIME. Before each press of its own (a click, a title or close-button press, a
+      # cell click, right-click or drag) the Driver moves the library's clock past the double-click time, so no two
+      # acts make a double-click by how fast the spec ran; only an explicit double_click_* act presses twice within
+      # it. The step: the largest of the library's double-click times, plus 1 ms (each check is a strict <) - a
+      # grid's own, when larger (a spec may set an hour: the clock steps an hour; timers run only in advance, and the
+      # scheduler skips the periodic ticks it missed). A spec build's clock is held anyway (src/core/clock.cr); outside one
+      # the clock is held from the first press on.
+      DOUBLE_CLICK_STEP = {WindowPanel::DOUBLE_CLICK_THRESHOLD_MS.milliseconds, TextInput::DOUBLE_CLICK_THRESHOLD_MS.milliseconds,
+                           VirtualMatrix::DEFAULT_DOUBLE_CLICK_INTERVAL}.max + 1.millisecond
+
+      private def step_clock(at_least : Time::Span = Time::Span.zero) : Nil
+        Clock.advance({DOUBLE_CLICK_STEP, at_least + 1.millisecond}.max)
+      end
+
+      # Let `seconds` pass on the clock for the app's timers, then settle. The clock is held from here on (as from any
+      # press: see DOUBLE_CLICK_STEP; in a spec it always is): real time does not move it, so what a spec waits for is
+      # what it advanced.
       def advance(seconds : Float64) : Nil
-        @now = {@now, Time.instant}.max + seconds.seconds
-        @renderer.scheduler.run_expired_timers(@now)
+        Clock.advance(seconds.seconds)
+        @renderer.scheduler.run_expired_timers
         settle
       end
 
@@ -247,6 +285,7 @@ module CrymbleUI
       # the matrix materializes it. It PUTS the keyboard on the grid - for a spec about the grid; a spec about
       # where a click leaves the keyboard uses click_cell, then type(text).
       def focus_cell(matrix_id : String, row : Int32, col : Int32) : Nil
+        enabled_grid!(matrix_id)
         cell_widget(matrix_id, row, col)
       end
 
@@ -256,11 +295,12 @@ module CrymbleUI
       # moves the target's cursor - so the target must already be on screen. Raises (Refusal) for
       # what real input would not turn into this drag, naming why.
       def drag_cell(matrix_id : String, row : Int32, col : Int32, onto : {String, Int32, Int32}) : Nil
+        enabled_grid!(matrix_id)
         cell = {row, col}
         target_id, to_row, to_col = onto
         pressed, at = press_point(matrix_id, cell)
         act(pressed, at: at) do
-          press(pressed, matrix_id, cell, at, "drag", MouseButton::Left)
+          press(pressed, matrix_id, cell, at, MouseButton::Left)
           press_and_drop(pressed, matrix_id, cell, at, target_id, {to_row, to_col})
         end
       end
@@ -270,6 +310,17 @@ module CrymbleUI
       # widget, so a checkbox cell toggles. Named by its top-left, brought into view first.
       def click_cell(matrix_id : String, row : Int32, col : Int32) : Nil
         press_and_release(matrix_id, {row, col}, MouseButton::Left)
+      end
+
+      # Double-click one cell the way the mouse does: two presses and releases on it within the grid's double-click
+      # time - the grid activates the cell (a rebuild between them carries the first: the grid's DoubleClick).
+      # Raises (Refusal) when the grid would not count the second press as a double-click (a double-click time of 0).
+      def double_click_cell(matrix_id : String, row : Int32, col : Int32) : Nil
+        press_and_release(matrix_id, {row, col}, MouseButton::Left)
+        unless matrix(matrix_id).double_click?({row, col})
+          raise Refusal.new("\"#{matrix_id}\" #{row},#{col}: the grid would not take a second press as a double-click")
+        end
+        press_and_release(matrix_id, {row, col}, MouseButton::Left, step: false)
       end
 
       # Right-click one cell the way the mouse does: the grid moves its cursor there and hands the press on
@@ -284,11 +335,6 @@ module CrymbleUI
         matrix(matrix_id).cursor_rc
       end
 
-      # What the cell DISPLAYS (not the stored value). Brings it into view, moving the cursor there.
-      def cell_text(matrix_id : String, row : Int32, col : Int32) : String
-        text_of(cell_widget(matrix_id, row, col))
-      end
-
       # Select (one click) or open (two) a file in a DirBrowser matrix, by name. A path "sub/x.emb"
       # (or File.join("sub", "x.emb"), the platform's separator) opens each directory on the way first.
       def select_file(matrix_id : String, path : String) : Nil
@@ -301,14 +347,21 @@ module CrymbleUI
 
       # === Reads ===
 
+      # What the cell DISPLAYS (not the stored value) - a cell the grid shows now; a read brings nothing into view
+      # (focus_cell does), so it raises for a cell out of view.
+      def cell_text(matrix_id : String, row : Int32, col : Int32) : String
+        text_of(shown_cell(matrix(matrix_id), matrix_id, row, col, "a read reveals nothing; bring it into view with focus_cell"))
+      end
+
       # Its own text (a Text, a Button's label, a TextInput's value, a StatusBar's text, a ComboBox's
       # selected value), else its Texts' joined with " ".
       def text(id : String) : String
         text_of(find(id))
       end
 
+      # Whether it acts (Widget#acts?): an enabled item of a disabled menu, a button in a disabled container, is not
       def enabled?(id : String) : Bool
-        find(id).enabled?
+        find(id).acts?
       end
 
       def checked?(id : String) : Bool
@@ -330,14 +383,16 @@ module CrymbleUI
       end
 
       # `at`: where the press lands - popups are dismissed by position. In App#handle_mouse_down's order: the
-      # popups close, the widget takes the keyboard when a press would give it, the menus close, its panel
-      # comes to the front.
-      private def act(widget : Widget, at : Vec2 = widget.viewport_bounds.center, &) : Nil
+      # popups close, the widget takes the keyboard when a press would give it (App#focus_on_press: no reveal), the
+      # menus close, its panel comes to the front. `places_keyboard`: the act PUTS the keyboard there (type(id),
+      # press(on:), a cell act) - a programmatic focus, which reveals the widget, in the press's place.
+      private def act(widget : Widget, at : Vec2 = widget.viewport_bounds.center, places_keyboard : Bool = false, &) : Nil
         @app.dismiss_popups(at)
-        Widget.focus_manager.focus(widget) if widget.takes_focus_on_click?
-        @app.dismiss_menus(widget)
-        widget.bring_containing_panel_to_front
-        reported { yield }
+        places_keyboard ? Widget.focus_manager.focus(widget) : @app.focus_on_press(widget)
+        unless @app.dismiss_menus(widget) # a press that closed the menu it landed on does nothing more
+          widget.bring_containing_panel_to_front
+          reported { yield }
+        end
       ensure
         settle
       end
@@ -348,7 +403,7 @@ module CrymbleUI
         yield
       rescue ex
         reports = @reports
-        raise ex if reports.nil? || ex.is_a?(Refusal)
+        raise ex if reports.nil? || ex.is_a?(Refusal) || ex.is_a?(UndeclaredFrameException) # a frame's, not the act's
         reports << ex.message.to_s
         @app.on_event_exception.not_nil!.call(ex.message.to_s)
       end
@@ -383,12 +438,8 @@ module CrymbleUI
       end
 
       private def ancestors(widget : Widget, self_too : Bool = false) : Array(Widget)
-        chain = self_too ? [widget] : [] of Widget
-        current = widget.parent
-        while current
-          chain << current
-          current = current.parent
-        end
+        chain = [] of Widget
+        widget.each_ancestor(self_too) { |node| chain << node }
         chain
       end
 
@@ -436,7 +487,9 @@ module CrymbleUI
       private def focusable(id : String, act : String) : Widget
         widget = find(id)
         refuse_matrix(ancestors(widget), act, id, FOCUS_CELL_HINT)
-        raise ArgumentError.new("\"#{id}\" is not focusable") unless widget.focusable?
+        unless widget.takes_keyboard? # the one keyboard rule
+          widget.focusable? ? enabled!(widget, id) : raise ArgumentError.new("\"#{id}\" is not focusable")
+        end
         widget
       end
 
@@ -467,18 +520,48 @@ module CrymbleUI
         widget.as?(VirtualMatrix) || raise ArgumentError.new("\"#{id}\" is a #{widget.class.name}, not a VirtualMatrix")
       end
 
+      # A widget does not act unless it and its whole chain are enabled and shown (Widget#acts?: a button in a disabled
+      # container, an item of a disabled menu, a widget in a collapsed section or on a hidden page): an act on it would
+      # assert on nothing - the Driver refuses it, naming which: a disabled one is enabled by the app, a hidden one is
+      # revealed as a user reveals it (its section's header, its tab).
+      private def enabled!(widget : Widget, id : String) : Nil
+        return if widget.acts?
+        raise ArgumentError.new("\"#{id}\" #{widget.chain_enabled? ? "is not shown" : "is disabled"}")
+      end
+
+      # A disabled grid never takes the keyboard nor acts on a press
+      private def enabled_grid!(matrix_id : String) : Nil
+        enabled!(matrix(matrix_id), matrix_id)
+      end
+
       # Reveal a cell (focus, cursor, snap) and return its widget - looked up by the REQUESTED cell,
-      # never by the cursor, which place_cursor clamps into range.
+      # never by the cursor, which place_cursor clamps into range. Moving the cursor is the grid's act (Widget#act): a
+      # disabled grid moves none, as real input moves none - only the cells it shows are there.
       private def cell_widget(matrix_id : String, row : Int32, col : Int32) : Widget
         vm = matrix(matrix_id)
-        act(vm) do
-          Widget.focus_manager.focus(vm)
-          vm.set_cursor_from_cell({row, col})
-          vm.snap_to_cursor
+        act(vm, places_keyboard: true) do # refused by a disabled grid (it takes no keyboard)
+          vm.act do
+            vm.set_cursor_from_cell({row, col})
+            vm.snap_to_cursor
+          end
         end
         vm = matrix(matrix_id)
-        vm.active_cells[vm.get_top_left_cell({row, col})]? ||
+        why = if vm.acts?
+                "it did not come into view"
+              else
+                "a #{vm.chain_enabled? ? "hidden" : "disabled"} grid brings no cell into view"
+              end
+        shown_cell(vm, matrix_id, row, col, why)
+      end
+
+      # The widget showing a cell of the grid now; raises naming why there is none: no such cell, or one out of view
+      # (`why`: what kept it out)
+      private def shown_cell(vm : VirtualMatrix, matrix_id : String, row : Int32, col : Int32, why : String) : Widget
+        unless 0 <= row < vm.rows && 0 <= col < vm.cols
           raise ArgumentError.new("\"#{matrix_id}\" has no cell at #{row},#{col}")
+        end
+        vm.widget_showing({row, col}) ||
+          raise ArgumentError.new("\"#{matrix_id}\" does not show cell #{row},#{col} - #{why}")
       end
 
       # The grid a cell act presses, revealed, and where the press lands: the centre of what of the cell
@@ -494,13 +577,13 @@ module CrymbleUI
 
       # A press on a cell, frames, and its release - on the grid found again after them, as App re-finds the
       # pressed widget after a rebuild. A left release over the same grid then clicks, as App's does.
-      # `double_click_ok`: the caller knows the press does the same whether the grid counts it as a
-      # double-click or not.
+      # `step`: false only for the second press of a double-click (DOUBLE_CLICK_STEP).
       private def press_and_release(matrix_id : String, cell : {Int32, Int32}, button : MouseButton,
-                                    double_click_ok : Bool = false) : Nil
+                                    step : Bool = true) : Nil
+        enabled_grid!(matrix_id) if button.left? # a click, as `click` refuses a disabled widget; a right-click is no act
         pressed, at = press_point(matrix_id, cell)
         act(pressed, at: at) do
-          press(pressed, matrix_id, cell, at, "click", button, double_click_ok)
+          press(pressed, matrix_id, cell, at, button, step)
           released = pressed
           begin
             settle
@@ -512,17 +595,14 @@ module CrymbleUI
         end
       end
 
-      # The press itself, inside the act: the grid under the point, never the second LEFT press of a
-      # double-click (`verb` names the act for the refusal; a right press never is one).
-      private def press(pressed : VirtualMatrix, matrix_id : String, cell : {Int32, Int32}, at : Vec2, verb : String,
-                        button : MouseButton, double_click_ok : Bool = false) : Nil
+      # The press itself, inside the act: the grid under the point. A press of its own first steps the clock past the
+      # double-click time - the pressed grid's own, when larger (DOUBLE_CLICK_STEP) - so it is never the second click
+      # of a double-click; `step` false is the second press of an explicit one.
+      private def press(pressed : VirtualMatrix, matrix_id : String, cell : {Int32, Int32}, at : Vec2,
+                        button : MouseButton, step : Bool = true) : Nil
         seen!(pressed, matrix_id, cell, at)
-        if button.left? && !double_click_ok && pressed.double_click?(cell)
-          raise Refusal.new("\"#{matrix_id}\" #{cell[0]},#{cell[1]} was pressed a moment ago, so a press now is a " \
-                            "double-click; the grid times clicks with the real clock, which advance cannot " \
-                            "move - #{verb} another cell")
-        end
-        @app.drag_manager.begin_drag_tracking(pressed, at) # as App's press does, before the widget hears it
+        step_clock(pressed.double_click_interval) if step
+        @app.drag_manager.begin_drag_tracking(pressed, at, button) # as App's press does, before the widget hears it
         begin
           pressed.on_mouse_down(pressed.to_content(at), button)
         rescue ex
@@ -652,17 +732,18 @@ module CrymbleUI
       end
 
       # Click a DirBrowser row `times` times as the mouse does, re-finding it before each click (the host
-      # rebuilds). The browser acts on a second click whenever it comes, so one the grid counts as a
-      # double-click does the same (its row cell answers no activation).
+      # rebuilds) - the clicks after the first with no clock step, a double-click as a user's. The browser acts on a
+      # second click whether the grid counts it as a double-click or not (its row cell answers no activation), so no
+      # guard: a grid that does not count it (a double-click time of 0) opens all the same.
       private def activate_row(matrix_id : String, name : String, times : Int32) : Nil
-        times.times do
+        times.times do |i|
           vm = matrix(matrix_id)
           adapter = vm.adapter.as?(Widgets::DirBrowser::MatrixAdapter) ||
                     raise ArgumentError.new("\"#{matrix_id}\" is not a file browser")
           # A directory is listed with a trailing slash ("sub/").
           index = adapter.items.index { |item| item[0] == name || item[0] == "#{name}/" } ||
                   raise ArgumentError.new("no \"#{name}\" in \"#{matrix_id}\"")
-          press_and_release(matrix_id, {index + 1, 0}, MouseButton::Left, double_click_ok: true) # row 0 is the header
+          press_and_release(matrix_id, {index + 1, 0}, MouseButton::Left, step: i == 0) # row 0 is the header
         end
       end
 
@@ -673,7 +754,7 @@ module CrymbleUI
         when Checkbox  then widget.text
         when TextInput then widget.value
         when StatusBar then widget.text
-        when ComboBox  then widget.selected_value || "" # the value it shows, without its "»"
+        when PopupHost then widget.shown_value(widget.bounds.width - PopupHost::PADDING * 2) # what a closed combo paints, at its text width, without its "»"
         else
           widget.find_all(&.is_a?(Text)).map(&.as(Text).text).join(" ")
         end

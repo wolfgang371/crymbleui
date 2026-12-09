@@ -135,6 +135,8 @@ describe "VirtualMatrix blit-shift at fractional layer bounds", tags: "slow" do
     top_row = matrix.active_cells.keys.map(&.[0]).min
     top_cells = matrix.active_cells.select { |k, _| k[0] == top_row && k[1] < 10 }.values
     top_cells.should_not be_empty
+    # The forced frame repaints every cell whichever way the layer paints (a whole clear, or whole damage), so a
+    # disposition here means "reached a paint point" on either.
     rendered = top_cells.count { |c| !renderer.widget_disposition(c).nil? }
     rendered.should eq(top_cells.size)
   end

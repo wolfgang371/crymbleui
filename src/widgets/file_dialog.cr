@@ -6,6 +6,10 @@ module CrymbleUI
   # accept the field's name - as listed while it is still the highlighted row's, else as typed, with the
   # wildcard's extension appended when it does not match ("*.embrace": "x" -> "x.embrace"). `on_accept` gets the
   # full path. Ok is greyed while the field is empty; typing in it drops the highlight.
+  # The field takes a PATH too (typed or pasted; FolderBrowser#typed_path reads it): a folder ("sub", "..", "/tmp",
+  # "C:\\x" - on POSIX the drive is dropped: "/x") moves the dialog there; a file moves to its folder and highlights
+  # it - the next Enter / Ok opens it. Both dialogs also have a "..." path entry beside the breadcrumb (Ctrl+L;
+  # folder_dialog_panel).
   # Errors (a folder that cannot be opened or made) are raised as File::Error for the host to report.
   #
   #   @save = FileDialog.new("Save file as...", "*.embrace") { |path| save(path) }
@@ -58,9 +62,27 @@ module CrymbleUI
       accept(as_listed: true)
     end
 
-    # Ok / Enter with no row: the field - as listed while it still holds the highlighted row's name.
+    # Ok / Enter with no row: the field. A path (a separator in it, or it names a folder - "sub", "..", "~") goes there
+    # (enter_typed); a name is accepted - as listed while it still holds the highlighted row's name.
     def confirm : Nil
-      accept(as_listed: filename == selected_name)
+      name = filename
+      if !name.empty? && (name.includes?('/') || name.includes?('\\') || Dir.exists?(typed_path(name)))
+        enter_typed(name)
+      else
+        accept(as_listed: name == selected_name)
+      end
+    end
+
+    # A typed path: a folder - there, the field cleared; a file - its folder, the file highlighted when listed (its
+    # name in the field), else just its name in the field (a new name, or one the wildcard hides: the next Enter / Ok
+    # takes it as typed, so "c.txt" under "*.embrace" is "c.txt.embrace", as a plain name). Never accepts: the next
+    # Enter / Ok does. A folder that does not open raises (the host reports it), the field keeping its text.
+    def enter_typed(text : String) : Nil
+      if name = enter_path(text)
+        items.any?(&.name.== name) ? select_row(name) : (self.filename = name)
+      else
+        self.filename = ""
+      end
     end
 
     def can_confirm? : Bool
@@ -99,7 +121,7 @@ module CrymbleUI
       # A panel showing `dialog`: folder_dialog_panel's ids plus "<id>_filename" (also names New
       # folder) and "<id>_all_files".
       def file_dialog(dialog : FileDialog, x : Float64 = 100.0, y : Float64 = 80.0,
-                      width : Float64 = 700.0, height : Float64 = 500.0)
+                      width : Float64 = 700.0, height : Float64 = 500.0) : WindowPanel
         id = dialog.id
         folder_dialog_panel(dialog, x, y, width, height) do
           field : Widget? = nil

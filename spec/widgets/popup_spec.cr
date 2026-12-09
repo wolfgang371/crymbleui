@@ -86,6 +86,7 @@ describe CrymbleUI::Popup do
     describe "#layout" do
         it "uses position parameter for bounds (parent-relative positioning)" do
             popup = CrymbleUI::Popup.new(width: 200.0, height: 150.0)
+            in_a_window(popup) # a popup lies in a window
             constraints = CrymbleUI::BoxConstraints.new
             position = CrymbleUI::Vec2.new(100.0, 50.0)
 
@@ -100,6 +101,7 @@ describe CrymbleUI::Popup do
 
         it "positions children vertically inside popup with padding" do
             popup = CrymbleUI::Popup.new(padding: 10.0)
+            in_a_window(popup) # a popup lies in a window
 
             child1 = TestWidget.new(measured_size: CrymbleUI::Size.new(100.0, 30.0))
             child2 = TestWidget.new(measured_size: CrymbleUI::Size.new(100.0, 20.0))
@@ -121,6 +123,7 @@ describe CrymbleUI::Popup do
 
         it "updates internal layer bounds to match popup (expanded for border)" do
             popup = CrymbleUI::Popup.new(width: 200.0, height: 150.0)
+            in_a_window(popup) # a popup lies in a window
             constraints = CrymbleUI::BoxConstraints.new
             position = CrymbleUI::Vec2.new(100.0, 50.0)
 
@@ -135,6 +138,7 @@ describe CrymbleUI::Popup do
 
         it "adds only popup to layer.widgets (not children, prevents double-rendering)" do
             popup = CrymbleUI::Popup.new(width: 200.0, height: 150.0)
+            in_a_window(popup) # a popup lies in a window
 
             child1 = TestWidget.new(measured_size: CrymbleUI::Size.new(100.0, 50.0))
             child2 = TestWidget.new(measured_size: CrymbleUI::Size.new(100.0, 30.0))
@@ -157,7 +161,7 @@ describe CrymbleUI::Popup do
     # the popup is a PURE CONTAINER — to_primitives is empty (no self-fill under
     # children), the background is supplied to the LAYER (compute_background_for_layer →
     # layer clear), and the border is a FOREGROUND (drawn over children, at the edges).
-    # A selective re-render is then a pure-container skip that can't wipe clean children.
+    # Its own repaint then paints nothing that could wipe clean children.
     describe "#to_primitives + background/border (pure container)" do
         it "to_primitives is EMPTY — paints nothing under children" do
             popup = CrymbleUI::Popup.new(width: 200.0, height: 150.0)
@@ -186,45 +190,22 @@ describe CrymbleUI::Popup do
         end
     end
 
-    describe "#content_area" do
-        it "calculates content area with padding using absolute bounds" do
-            # Create popup as child of window to test absolute bounds calculation
+    # A popup paints itself on its own layer: it clips its children to its WHOLE rect (Widget#clip_in, the rule of every
+    # damage-repainted layer) - not to its padded content area: a child laid out into the padding shows there
+    describe "the clip its children get" do
+        it "is the popup's whole rect, padding included, and nothing past it" do
             window = CrymbleUI::Window.new("Test", 800, 600)
             popup = CrymbleUI::Popup.new(width: 200.0, height: 150.0, padding: 10.0)
-            window.add_child(popup)
-
-            # Layout window and popup
-            window_constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
-            window.layout(window_constraints, CrymbleUI::Vec2.zero)
-
-            popup_position = CrymbleUI::Vec2.new(100.0, 50.0)
-            popup.layout(window_constraints, popup_position)
-
-            content = popup.content_area
-
-            # Content area should be in absolute coordinates (popup at 100, 50)
-            content.x.should eq(110.0)  # 100 + 10 (padding)
-            content.y.should eq(60.0)   # 50 + 10 (padding)
-            content.width.should eq(180.0)  # 200 - 20 (padding both sides)
-            content.height.should eq(130.0) # 150 - 20 (padding both sides)
-        end
-    end
-
-    describe "#clip_children" do
-        it "returns content area for clipping" do
-            window = CrymbleUI::Window.new("Test", 800, 600)
-            popup = CrymbleUI::Popup.new(width: 200.0, height: 150.0, padding: 10.0)
-            window.add_child(popup)
-
-            window_constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
-            window.layout(window_constraints, CrymbleUI::Vec2.zero)
-
-            popup_position = CrymbleUI::Vec2.new(100.0, 50.0)
-            popup.layout(window_constraints, popup_position)
-
-            clip = popup.clip_children
-            clip.should_not be_nil
-            clip.should eq(popup.content_area)
+            popup.target_x, popup.target_y = 100.0, 50.0
+            child = CrymbleUI::Text.new("x")
+            popup.add_child(child)
+            window.add_overlay(popup)
+            app = TestApp.new
+            app.root_widget = window
+            renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
+            renderer.settle_rendering(app)
+            child.layer_clip.should eq(popup.absolute_bounds)
+            popup.layer_clip.should be_nil # the owner on its own layer: clipped by nothing there
         end
     end
 end

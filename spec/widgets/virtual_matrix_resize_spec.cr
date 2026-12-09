@@ -495,13 +495,18 @@ describe "VirtualMatrix interactive resize", tags: "slow" do
       # Performance: no layout during drag
       renderer.layout_count.should eq 0
 
-      # Correctness: content cell painted this frame with correct bounds. A matrix content cell renders
-      # direct-to-layer (no widget_backend), so "was it painted?" is the renderer's per-frame disposition
-      # (:rendered / :blitted / :skipped = painted), not widget_backend presence.
+      # Correctness: the content cell SHOWS at its new bounds, as a fresh render paints it. Asked of the
+      # content buffer (shown_pixels raises on a missing buffer), not of the frame's disposition: a cell past
+      # the resized line may be moved with its pixels and not painted at all, and either is correct.
       cell = matrix.active_cells[{1, 1}]?
       cell.should_not be_nil
-      cell.not_nil!.absolute_bounds.width.should be > 0
-      renderer.widget_disposition(cell.not_nil!).should_not be_nil, "content cell was not painted during resize"
+      cell = cell.not_nil!
+      cell.absolute_bounds.width.should be > 0
+      painted_ink?(cell).should be_true, "content cell shows no ink after the resize drag"
+      shown = shown_pixels(cell)
+      matrix.content_layer.not_nil!.mark_needs_clear_and_render # the oracle: the same state painted from scratch
+      renderer.render_frame(app)
+      shown_pixels(cell).should eq(shown), "content cell shows other pixels than a fresh render after the drag"
 
       app.handle_mouse_up(CrymbleUI::Vec2.new(COL_BORDER_0 + 40.0, 10.0))
     end
@@ -558,7 +563,7 @@ describe "VirtualMatrix interactive resize", tags: "slow" do
   end
 
   describe "resize completion (mouse up)" do
-    it "does not trigger layout on mouse up after resize" do
+    it "rebuilds nothing on mouse up after resize, and lays the matrix out once (the line sizes committed)" do
       renderer, app, matrix = make_resize_dsl
 
       app.handle_mouse_down(CrymbleUI::Vec2.new(COL_BORDER_0, 10.0))
@@ -566,11 +571,14 @@ describe "VirtualMatrix interactive resize", tags: "slow" do
       renderer.render_frame(app)
 
       renderer.reset_counters
+      rebuilds = CrymbleUI::App.rebuild_count
       app.handle_mouse_up(CrymbleUI::Vec2.new(COL_BORDER_0 + 40.0, 10.0))
       renderer.render_frame(app)
 
-      # Mouse up should NOT trigger full layout (causes rebuild and data loss in DSL apps)
-      renderer.layout_count.should eq 0
+      # A rebuild here would lose a DSL app's state. The release commits the dragged sizes: the matrix (the root
+      # here) is laid out by them once, through the layout template - no layout runs outside it.
+      CrymbleUI::App.rebuild_count.should eq rebuilds
+      renderer.layout_count.should eq 1
     end
 
     it "preserves cell widget instances after resize completes" do
@@ -594,7 +602,7 @@ describe "VirtualMatrix interactive resize", tags: "slow" do
       cell_after.not_nil!.object_id.should eq cell_id
     end
 
-    # The drag defers the extents to the mouse-up layout (see flush_resize_update); without it the
+    # A fill grid's drag defers the extents to the mouse-up layout (see flush_resize_update); without it the
     # scrollbar a wider column needs appeared only after Ctrl+0.
     it "updates the scroll view's content size when a resize drag ends" do
       renderer, app, matrix = make_resize_dsl

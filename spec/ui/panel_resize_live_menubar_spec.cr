@@ -35,7 +35,7 @@ describe "Panel Resize Live MenuBar Updates" do
     renderer.render_frame(app)
 
     # Start resize on right edge
-    panel_right_edge = 100.0 + 300.0
+    panel_right_edge = 100.0 + 300.0 - 1.0 # the panel's last column: it paints 100 .. 100 + width - 1
     renderer.mouse_down(panel_right_edge, 150.0)
     renderer.render_frame(app)
 

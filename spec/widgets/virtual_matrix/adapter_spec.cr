@@ -127,16 +127,17 @@ describe CrymbleUI::Widgets::VirtualMatrix::MatrixAdapter do
   end
 
   describe "Push-Based Invalidation" do
-    it "invalidate_cell! before matrix bound is safe (no crash)" do
+    it "drops an invalidation made before a matrix binds it: the matrix bound later hears only what follows" do
       adapter = TestMatrixAdapter.new(5, 5)
-      # Should not crash when called on unbound adapter
       adapter.invalidate_cell!(0, 0)
-    end
-
-    it "invalidate_all! before matrix bound is safe (no crash)" do
-      adapter = TestMatrixAdapter.new(5, 5)
-      # Should not crash when called on unbound adapter
       adapter.invalidate_all!
+      heard = [] of String
+      adapter._bind_invalidation(->(row : Int32, col : Int32) { heard << "cell #{row},#{col}"; nil }, -> { heard << "all"; nil })
+      heard.should be_empty
+
+      adapter.invalidate_cell!(1, 2)
+      adapter.invalidate_all!
+      heard.should eq(["cell 1,2", "all"])
     end
   end
 end

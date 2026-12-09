@@ -11,9 +11,13 @@ module CrymbleUI
         # Shared layout constant for content padding (same as WindowPanel)
         CONTENT_PADDING = 8.0
 
-        property title : String
-        property width : Int32
-        property height : Int32
+        # The title the window shows (drawn outside the frame, LayerRenderer#title_to_apply): a changed write moves
+        # title_rev, which the frame trigger folds in (Layer.frame_aggregate_rev) - the next frame shows it; an equal
+        # write moves nothing
+        reactive_property title : String
+        # The size it is asked to open at - what its measure answers on an unbounded axis
+        reactive_property width : Int32
+        reactive_property height : Int32
 
         # Root layer for non-layered widgets (text, buttons, etc.)
         getter root_layer : Layer?
@@ -23,17 +27,38 @@ module CrymbleUI
         # and are auto-migrated during reconciliation
         @overlays : Array(Widget) = [] of Widget
 
-        # Track overlay changes for layer recollection (popup added/removed)
-        getter overlay_version : Int32 = 0
+        # The overlay list's version (an overlay added or removed): the layer recollection's trigger, and what the
+        # overlay host's layout reads with the list - so an overlay opened or closed lays the host out this frame,
+        # never the window
+        reactive_property overlay_version : Int32 = 0, setter: :private
+
+        # What lays the overlays out (OverlayHost): made at the first layout, linked to the window, listed nowhere -
+        # and carried with the overlays to a rebuild's successor window (copy_state_from)
+        @overlay_host : OverlayHost? = nil
+
+        # The title's version: moved by each changed write of it
+        def title_rev : UInt64
+            @title.version
+        end
 
         def overlays : Array(Widget)
+            overlay_version # read with the list: a change re-lays out whoever lays them out
             @overlays
         end
 
-        def initialize(@title : String, @width : Int32, @height : Int32, id : String? = nil)
+        def initialize(title : String, width : Int32, height : Int32, id : String? = nil)
+            @title = Source(String).new(title)
+            @width = Source(Int32).new(width)
+            @height = Source(Int32).new(height)
             super(id: id)
-            # Create root layer for content widgets (z-index 0, below panels)
-            @root_layer = Layer.new("__window_content_#{id}", Rect.zero, z_index: 0, owner_widget: self)
+        end
+
+        # A Window is a root: it takes no parent (an add, another window's overlay). Its overlays are the app's - App
+        # runs their close rule (follow_anchors), their clicks and their hit test from the root it holds - so a window
+        # anywhere else would hold popups no rule reaches.
+        protected def parent=(parent : Widget?)
+            return super unless parent
+            raise ArgumentError.new("#{one_list_name} cannot be linked to #{parent.one_list_name}: a Window is a root")
         end
 
         # The window's own menubar and statusbar composite over every panel (by position: a panel's own menubar
@@ -43,33 +68,73 @@ module CrymbleUI
         end
 
         def composite_rank(owner : Widget) : Int32
-            owner.parent.same?(self) && (owner.is_a?(MenuBar) || owner.is_a?(StatusBar)) ? 1 : 0
+            owner.parent.same?(self) && !owner.docked_edge.none? ? 1 : 0
         end
 
-        # Add overlay (popup, tooltip, modal) - separate from DSL children
+        # Add overlay (popup, tooltip, modal) - separate from DSL children. A widget another parent lists leaves that
+        # list (one list); an overlay is linked to the window and listed in @overlays, not in @children.
         def add_overlay(widget : Widget)
-            widget.parent = self
+            was_live = live_moves? && widget.in_live_tree?
+            detach_from_previous(widget)
+            link_unlisted(widget)
+            # what it shows is live now (an anchored popup was already, through its anchor; one anchored outside the live
+            # tree is not)
+            widget.join_live_tree if live_moves? && !was_live && widget.in_live_tree?
             @overlays << widget
-            @overlay_version += 1
-            mark_needs_render  # NOT mark_needs_layout (avoids DSL rebuild)
-        end
-
-        # Remove overlay
-        def remove_overlay(widget : Widget)
-            @overlays.delete(widget)
-            widget.parent = nil
-            # A closed overlay (combo collapse, menu close, submenu replace) is a genuine drop — its
-            # Dynamic content nodes captured theme/zoom and would leak there forever otherwise. parent
-            # is now nil ⇒ its layer leaves active_layers ⇒ it won't render again ⇒ dispose is terminal.
-            widget.dispose_subtree
-            @overlay_version += 1
+            self.overlay_version = overlay_version &+ 1 # the overlay host lays it out (its own layout, no walk)
             mark_needs_render
         end
 
-        # Notify overlays of click for click-outside-to-close behavior
-        # Called by App on mouse_down events
+        # An overlay another parent takes (add_child, another window's add_overlay) leaves this window's list (one
+        # list: Widget#detach_from_previous asks its previous parent to unlist it)
+        protected def unlist(child : Widget) : Bool
+            return super unless @overlays.delete(child)
+            self.overlay_version = overlay_version &+ 1
+            mark_needs_render
+            true
+        end
+
+        # The window's subtree joins the live tree, its overlays with it (they are linked to it, unlisted)
+        def join_live_subtree : Nil
+            super
+            @overlays.each(&.join_live_subtree)
+        end
+
+        # THE ONE CLOSE of an overlay - its host's (a combo's collapse, a menu's close), the window's rule
+        # (follow_anchors), the app's, the window's own leave (release_own): a popup's anchor is told first
+        # (Widget#popup_closing: a host drops its state, a menu takes its items back), then the overlay leaves the tree
+        # for good - its layers retire (surfaces released, out of the registry) and its subtree is disposed (its Dynamic
+        # content nodes captured theme/zoom and would leak there forever otherwise). Only an overlay of this window;
+        # once (a second remove finds nothing).
+        def remove_overlay(widget : Widget)
+            return unless @overlays.delete(widget)
+            self.overlay_version = overlay_version &+ 1
+            mark_needs_render
+            widget.as?(Popup).try { |popup| popup.anchor.try &.popup_closing(popup) }
+            widget.leave_tree(terminal: true, from: self) if unlink(widget)
+        end
+
+        # The window leaves its tree (a replaced root, a released app): its overlays are its own - linked to it,
+        # unlisted, so no walk of its children reaches them - and each is closed as any overlay is (remove_overlay).
+        # One left open would stay registered, its anchor's host holding a list no tree shows. Each close is attempted
+        # (CrymbleUI.attempt): a hook of the app's raising in one overlay leaves no other open; the first failure is
+        # raised after the last.
+        def release_own : Nil
+            super
+            failure = nil.as(Exception?)
+            @overlays.dup.each do |overlay| # one an earlier close closed is skipped
+                CrymbleUI.attempt { remove_overlay(overlay) }.try { |ex| failure ||= ex }
+            end
+            failure.try { |ex| raise ex }
+        end
+
+        # Notify overlays of click for click-outside-to-close behavior (App, on mouse_down): every popup the click is not
+        # inside closes. A click inside a popup is inside every popup it drops from, through its anchors (a list opened
+        # from a box in a context menu): the widget it lands on (hit_test) is read along its chain (Widget#within?).
         def notify_overlays_of_click(point : Vec2)
-            close_popups_where { |popup| !popup.bounds.contains_point(point) }
+            return unless @overlays.any?(Popup) # nothing to close: no hit test (it walks the popups)
+            hit = hit_test(point)
+            close_popups_where { |popup| !hit.try(&.within?(popup)) }
         end
 
         # Close every open popup (Ctrl+Tab does, before it moves the keyboard to another panel)
@@ -91,94 +156,114 @@ module CrymbleUI
             return unless old.is_a?(Window)
             old_window = old.as(Window)
 
-            # Skip if same object (happens when TestApp returns same widget)
+            # Defensive: reconcile never pairs a widget kept across builds (TestApp's same root) with itself
             return if old_window.same?(self)
 
-            # Migrate all overlays from old Window to new Window
-            # Orphaned overlays (from closed panels) are cleaned up AFTER
-            # full reconciliation in App.cleanup_orphaned_overlays
+            # Migrate all overlays from old Window to new Window. An anchored one goes on from its anchor's successor
+            # (App#carry_popups, after the reconcile); one whose anchor the rebuild leaves out is closed with the old
+            # tree (its host's leave: PopupHost / Menu#leave_live_own; else the window's rule, follow_anchors).
+            had_own = !@overlays.empty?
             old_window.overlays.each do |overlay|
-                overlay.parent = self
+                link_unlisted(overlay)
                 @overlays << overlay
             end
             old_window.overlays.clear
+            # The list goes on, and with it its version and the host that lays it out: the host's layout read that
+            # version, so the carried Source still tells it of every change to the list - a rebuild lays no host out
+            # anew. An overlay this window got before the carry (its build opened one) is a change to the list.
+            @overlay_version, host = old_window.hand_on_overlay_state
+            self.overlay_version = overlay_version &+ 1 if had_own
+            if host
+                host.window = self
+                link_unlisted(host)
+                @overlay_host = host
+            end
         end
 
-        # Remove orphaned ComboBoxPopup overlays (called after full reconciliation). An overlay is
-        # parented directly to this Window (add_overlay sets overlay.parent = window), so once no
-        # ComboBox references it any more it must be dropped from the Popup registry — otherwise
-        # find_all_popups (registry.select(&.widget_in_tree?)) keeps returning it and it wrongly
-        # blocks the cursor. UNREGISTER is sufficient for that (an unregistered popup can't be
-        # selected regardless of widget_in_tree?), and it's the exact analogue of the old
-        # @overlays-walk excluding it. We deliberately do NOT null overlay.parent: the popup may
-        # still hold focus (its migrated TextInput), and find_window must keep reaching the live
-        # window up the parent chain (combo_box_reconcile_focus_spec).
-        def cleanup_orphaned_overlays
-            @overlays.reject! do |overlay|
-                if overlay.is_a?(ComboBoxPopup)
-                    # Check if any ComboBox in the tree owns this popup
-                    if combo_owns_popup?(self, overlay)
-                        false
-                    else
-                        Popup.unregister(overlay.as(Popup))
-                        # Orphaned popup (its owning combo left the tree while open) — release its pull
-                        # nodes so they don't leak on the theme/zoom Sources. Terminal in practice: once
-                        # unregistered + dropped from @overlays it no longer paints, so the nilled node is
-                        # not recreated (verified by the orphan-reject leak spec — count returns to baseline).
-                        overlay.dispose_subtree
-                        true
-                    end
+        # The overlay list's version and its host, handed on to a rebuild's successor (copy_state_from): this window
+        # keeps a version of its own and no host - the two share nothing after the carry
+        protected def hand_on_overlay_state : {Source(Int32), OverlayHost?}
+            state = {@overlay_version, @overlay_host}
+            @overlay_version = Source(Int32).new(0)
+            @overlay_host = nil
+            state
+        end
+
+        # The constraints the overlay pass lays every overlay out with (perform_layout) - a host that lays its popup out
+        # at once (a combo's open) uses them too, so the size it places is the size drawn
+        def overlay_constraints : BoxConstraints
+            BoxConstraints.loose(@bounds.size)
+        end
+
+        # THE CLOSE RULE: an anchored popup - one of this window's overlays (Popup#placed_position refuses one in the
+        # tree) - lives exactly while its anchor is in this window's tree, acts (Widget#acts?: it and its chain enabled
+        # and shown) and some of it is in view (visible_bounds). Checked once a frame, after the layout
+        # (App#prepare_layout: a scroll moves an anchor without a layout), where a living one follows its anchor
+        # (Popup#follow_anchor); one that dies is closed as any overlay is (remove_overlay: its anchor is told) before
+        # the frame renders - never inside a layout (the overlay pass only skips a popup whose anchor left: it has
+        # nowhere to drop from). A host's own leave closes its popup at once (PopupHost / Menu#leave_live_own).
+        # O(#overlays x depth); it allocates only when one closes (closed after the walk: a close changes the list).
+        def follow_anchors : Nil
+            dead = nil
+            @overlays.each do |overlay|
+                next unless (popup = overlay.as?(Popup)) && (anchor = popup.anchor)
+                rect = PopupPlacement.anchor_rect(anchor) # read once, for both
+                if anchor_lives?(anchor, rect)
+                    popup.follow_anchor(rect) # a move only: the list holds
                 else
-                    false
+                    (dead ||= [] of Widget) << overlay
                 end
             end
+            dead.try &.each { |overlay| remove_overlay(overlay) }
         end
 
-        # Check if any ComboBox or MultiComboBox in the tree references this popup
-        private def combo_owns_popup?(widget : Widget, popup : ComboBoxPopup) : Bool
-            if widget.is_a?(ComboBox) && widget.popup_open?
-                return true if widget.current_popup.same?(popup)
-            elsif widget.is_a?(MultiComboBox) && widget.popup_open?
-                return true if widget.current_popup.same?(popup)
-            end
-            widget.children.any? { |child| combo_owns_popup?(child, popup) }
+        # THE CLOSE RULE's test (follow_anchors); `rect`: the anchor's viewport rect
+        private def anchor_lives?(anchor : Widget, rect : Rect) : Bool
+            anchor.widget_in_tree?(self) && anchor.acts? && !anchor.visible_bounds(rect).nil?
         end
 
-        def measure(constraints : BoxConstraints) : Size
-            # Window always requests its specified size
-            Size.new(@width.to_f64, @height.to_f64)
+        # Whether `overlay` is a popup whose anchor left this window's tree - its OverlayHost does not lay it out (it has
+        # nowhere to drop from); follow_anchors closes it
+        def anchor_left?(overlay : Widget) : Bool
+            !!overlay.as?(Popup).try(&.anchor).try { |anchor| !anchor.widget_in_tree?(self) }
+        end
+
+        # Window always fills the ENTIRE available space (the actual window size): the max of its constraints,
+        # its asked size (width / height) on an unbounded axis
+        def perform_measure(constraints : BoxConstraints) : Size
+            Size.new(constraints.max_width.finite? ? constraints.max_width : width.to_f64,
+                constraints.max_height.finite? ? constraints.max_height : height.to_f64)
         end
 
         def perform_layout(constraints : BoxConstraints, position : Vec2)
-            # Window always fills the ENTIRE available space (actual window size)
-            # Use max_width/max_height from constraints to respect window resizing
-            # @width/@height are only used for initial window creation
-            width = constraints.max_width.finite? ? constraints.max_width : @width.to_f64
-            height = constraints.max_height.finite? ? constraints.max_height : @height.to_f64
-            @bounds = Rect.new(position.x, position.y, width, height)
+            size = measure(constraints)
+            width = size.width
+            height = size.height
+            @bounds = Rect.new(position, size)
 
-            # Populate root layer with content widgets (not panels/menubar)
-            if root = @root_layer
-                root.widgets.clear
-            end
+            # The root layer for content widgets (z-index 0, below panels): made at the first layout, never in the
+            # constructor - a rebuild's successor takes its predecessor's (the own-layer rule), buffer and record
+            # with it. Populated with content widgets (not panels/menubar) below.
+            root = (@root_layer ||= Layer.new("__window_content_#{id}", Rect.zero, z_index: 0, owner_widget: self))
+            root.widgets.clear
 
             # Separate children into menubar, statusbar, layered widgets, and content
-            menubar = children.find { |c| c.is_a?(MenuBar) }
-            statusbar = children.find { |c| c.is_a?(StatusBar) }
+            menubar = children.find(&.docked_edge.top?)
+            statusbar = children.find(&.docked_edge.bottom?)
             # Self-positioned own-layer widgets (WindowPanel, LayerBox, Popup) answer compositing_z_index
             # and render in their own layers. Ask the capability polymorphically instead of the
             # `layer != nil` proxy — that proxy is FRAME-DEPENDENT now the owners create their
             # layer lazily (nil frame-1 → content, non-nil frame-2 → layered); compositing_z_index
-            # is stable from construction. MenuBar/StatusBar don't declare it, so the select needs
-            # no MenuBar/StatusBar exclusion (redundant); the reject DOES (they'd fall into content).
+            # is stable from construction. The docked bars don't declare it, so the select needs
+            # no bar exclusion (redundant); the reject DOES (they'd fall into content).
             layered = children.select { |c| c.responds_to?(:compositing_z_index) }
-            # Content widgets render in root layer (exclude MenuBar/StatusBar — they own their layout)
-            content = children.reject { |c| c.is_a?(MenuBar) || c.is_a?(StatusBar) || c.responds_to?(:compositing_z_index) }
+            # Content widgets render in root layer (exclude the docked bars — they own their layout)
+            content = children.reject { |c| !c.docked_edge.none? || c.responds_to?(:compositing_z_index) }
 
             # Layout menubar at top if present (flush with window top, no padding above)
             content_y_offset = 0.0
             if mb = menubar
-                menubar_constraints = BoxConstraints.tight(Size.new(width, mb.as(MenuBar).measure(constraints).height))
+                menubar_constraints = BoxConstraints.tight(Size.new(width, mb.measure(constraints).height))
                 # Pass relative position (relative to window, which is at 0,0)
                 mb.layout(menubar_constraints, Vec2.new(0.0, 0.0))
                 content_y_offset = mb.bounds.height
@@ -234,25 +319,16 @@ module CrymbleUI
                 content.each { |child| root.widgets << child }
             end
 
-            # Layout layered widgets (WindowPanel, LayerBox, etc.)
-            # Full window size - they position themselves
-            layered_constraints = BoxConstraints.tight(Size.new(width, height))
-            layered.each do |widget|
-                widget.layout(layered_constraints, position)
-                # Constrain position to panel area bounds (excludes menubar for maximized panels)
-                if widget.responds_to?(:constrain_to_window_bounds)
-                    widget.constrain_to_window_bounds(panel_area_bounds)
-                end
-            end
+            # Layered widgets (WindowPanel, LayerBox, Popup) place themselves: each is laid out once, LOOSE in the
+            # panel area (between the bars) at the area's origin, and resolves its size and its place inside it in
+            # its own layout - nothing fits it afterwards.
+            area = panel_area_bounds
+            layered.each(&.layout_layered(area))
 
-            # Layout overlays (popups, tooltips, modals)
-            # Overlays position themselves - we just call layout to compute their bounds
-            overlay_constraints = BoxConstraints.loose(Size.new(width, height))
-            @overlays.each do |overlay|
-                # Use overlay's current position (set by owner widget) or default to origin
-                overlay_pos = overlay.bounds.position
-                overlay.layout(overlay_constraints, overlay_pos)
-            end
+            # The overlays (popups, tooltips, modals): laid out by the host, tight to the window - which uses no
+            # overlay's size, so an overlay opened or closed re-lays out the host alone
+            host = (@overlay_host ||= OverlayHost.new(self).tap { |h| link_unlisted(h) })
+            host.layout(BoxConstraints.tight(size), Vec2.zero)
         end
 
         # Generate primitives for rendering - Window is just a container
@@ -293,11 +369,6 @@ module CrymbleUI
             Layer.composite_order(self)
         end
 
-        # Get menubar child for direct compositing
-        def menubar_child : Widget?
-            children.find { |c| c.is_a?(MenuBar) }
-        end
-
         # Get bounds for the panel area (excludes menubar at the top AND
         # statusbar at the bottom). Used for maximize / drag-constrain so
         # panels never cover either system surface. Without the statusbar
@@ -307,15 +378,10 @@ module CrymbleUI
         # app placing panels during its first build has nothing else to measure); the first layout may override
         # that size - a renderer of another size. A window laid out at 0x0 answers its asked size too.
         def panel_area_bounds : Rect
-            frame = laid_out? ? @bounds : Rect.new(0.0, 0.0, @width.to_f64, @height.to_f64)
-            top = frame.y + bar_height(children.find(&.is_a?(MenuBar)))
-            bottom = frame.y + frame.height - bar_height(children.find(&.is_a?(StatusBar)))
+            frame = laid_out? ? @bounds : Rect.new(0.0, 0.0, width.to_f64, height.to_f64)
+            top = frame.y + bar_height(children.find(&.docked_edge.top?))
+            bottom = frame.y + frame.height - bar_height(children.find(&.docked_edge.bottom?))
             Rect.new(frame.x, top, frame.width, bottom - top)
-        end
-
-        # Zero bounds mean never laid out - Widget#mark_needs_layout reads them the same way.
-        private def laid_out? : Bool
-            !(@bounds.width == 0.0 && @bounds.height == 0.0)
         end
 
         # A bar's laid-out height, or before the first layout its own measure at the asked width (a StatusBar's text
@@ -323,7 +389,7 @@ module CrymbleUI
         private def bar_height(bar : Widget?) : Float64
             return 0.0 unless bar
             return bar.bounds.height if laid_out?
-            bar.measure(BoxConstraints.loose(Size.new(@width.to_f64, @height.to_f64))).height
+            bar.measure(BoxConstraints.loose(Size.new(width.to_f64, height.to_f64))).height
         end
 
         # Expose root layer for widget state propagation
@@ -335,6 +401,42 @@ module CrymbleUI
         # Pull-based layer bounds: root layer = full window bounds
         def compute_bounds_for_layer(layer : Layer) : Rect
             @bounds
+        end
+    end
+
+    # What lays a Window's overlays out (Flutter's Overlay): laid out tight to the window, it lays each overlay out
+    # loose in the window where it is - a popup places itself (from its anchor, or at its target). Its layout reads the
+    # overlay list, so an overlay added or removed re-lays out the host alone - the window uses no overlay's size and is not laid out.
+    # Paints nothing and owns no layer; linked to its window, listed in no child list.
+    class OverlayHost < Widget
+        def initialize(@window : Window)
+            super()
+        end
+
+        # The window it serves: a rebuild's successor window takes it on (Window#copy_state_from)
+        protected setter window : Window
+
+        def perform_measure(constraints : BoxConstraints) : Size
+            constraints.constrain(Size.new(constraints.max_width, constraints.max_height))
+        end
+
+        def perform_layout(constraints : BoxConstraints, position : Vec2)
+            @bounds = Rect.new(position, measure(constraints))
+            loose = BoxConstraints.loose(@bounds.size) # the window's overlay_constraints
+            # Each overlay where it is: a popup places itself (Popup#placed_position: from its anchor, or at its target;
+            # with neither, where it is, clamped into the window - a fixed point). A popup whose anchor left the tree is
+            # not laid out - it has nowhere to drop from: the frame's rule closes it right after this layout
+            # (Window#follow_anchors), never inside it (its anchor's hook is app code). A copy: an overlay's layout may
+            # close another (a grid in it lets go of a cell whose list is open) - one closed meanwhile is no overlay
+            # any more (remove_overlay unlinked it) and is not laid out.
+            @window.overlays.dup.each do |overlay|
+                next unless overlay.parent.same?(@window) && !@window.anchor_left?(overlay)
+                overlay.layout(loose, overlay.bounds.position, parent_uses_size: false)
+            end
+        end
+
+        def to_primitives(bounds : Rect) : Array(DrawPrimitive)
+            [] of DrawPrimitive
         end
     end
 end

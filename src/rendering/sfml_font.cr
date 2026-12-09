@@ -64,10 +64,5 @@ module CrymbleUI
         ref.local_bounds.height.to_f64
       end
     end
-
-    # Allow direct access to underlying SF::Font if needed
-    def to_sf_font : SF::Font
-      @font
-    end
   end
 end

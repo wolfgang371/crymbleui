@@ -26,7 +26,7 @@ class ScwFill < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width.finite? ? constraints.max_width : 40.0,
       @measure_height || (constraints.max_height.finite? ? constraints.max_height : 10.0))
   end
@@ -132,7 +132,7 @@ private def scw_grid(scroll : CrymbleUI::Vec2, adapter = ScwAdapter.new, in_view
   renderer.settle_rendering(app)
   vm = app.find("grid").not_nil!.as(CrymbleUI::VirtualMatrix)
   if in_view
-    app.find("outer").not_nil!.as(CrymbleUI::ScrollView).set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 40.0))
+    app.find("outer").not_nil!.as(CrymbleUI::ScrollView).scroll_offset = CrymbleUI::Vec2.new(0.0, 40.0)
     renderer.settle_rendering(app)
   end
   vm.scroll_offset = scroll
@@ -147,7 +147,7 @@ class ScwBox < CrymbleUI::Widget
     add_child(child)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@width, @height)
   end
 
@@ -417,6 +417,9 @@ describe "the drag ghost is where the dragged cells are painted" do
   end
 end
 
+# The host's signals: mark_drag_overlay_dirty / mark_cursor_overlay_dirty are the PUBLIC "the decal / the highlights
+# changed" calls a host makes (Embrace's cut and its change-highlight timer); the cursor flash is driven by its own
+# timer, fired here through the scheduler as the idle loop fires it.
 describe "the drag decal, the change glow and the cursor marks are where the cells are painted" do
   SCW_SCROLLS.each do |scroll|
     it "washes a committed source's decal over its painted rect - sticky row, sticky column, the merged span - #{scroll}" do
@@ -425,7 +428,7 @@ describe "the drag decal, the change glow and the cursor marks are where the cel
         renderer.settle_rendering(app)
         before = scw_snapshot(renderer)
         vm.drag_source_cell = cell # a host's committed source (a cut)
-        vm.mark_drag_overlay_dirty
+        vm.mark_drag_overlay_dirty # ...and its signal
         renderer.settle_rendering(app)
         expected = scw_pixels_of(scw_window(vm, vm.painted_rect(vm.get_bounding_box(cell)).not_nil!))
         scw_diff_box(renderer, before, scw_snapshot(renderer)).should eq(expected)
@@ -454,7 +457,7 @@ describe "the drag decal, the change glow and the cursor marks are where the cel
         renderer.settle_rendering(app)
         before = scw_snapshot(renderer)
         adapter.glowing = cell == {0, 2} ? [{0, 2}, {0, 3}] : [cell]
-        vm.mark_cursor_overlay_dirty
+        vm.mark_cursor_overlay_dirty # the host's signal: the highlights changed
         renderer.settle_rendering(app)
         expected = scw_pixels_of(scw_window(vm, vm.painted_rect(vm.get_bounding_box(cell)).not_nil!))
         scw_diff_box(renderer, before, scw_snapshot(renderer)).should eq(expected)
@@ -464,14 +467,15 @@ describe "the drag decal, the change glow and the cursor marks are where the cel
     it "flashes the cursor cell over its painted cell rect - #{scroll}" do
       [{1, 4}, {6, 3}].each do |cell|
         app, renderer, vm = scw_grid(scroll, cursor_highlight_delta: CrymbleUI::Theme.current.brightness_cursor_delta)
-        vm.cursor_rc = cell
-        overlay = vm.cursor_overlay_widget.not_nil!
-        overlay.flash_on = false
-        vm.mark_cursor_overlay_dirty
+        vm.set_cursor_from_cell(cell) # places the cursor and starts its flash, on
+        renderer.settle_rendering(app)
+        vm.cursor_rc.should eq(cell) # instrument: placed where asked (no clamp, no snap moved it)
+        CrymbleUI::Clock.advance(CrymbleUI::VirtualMatrix::CURSOR_FLASH_MS.milliseconds)
+        CrymbleUI::Widget.scheduler.run_expired_timers # the flash's timer: off
         renderer.settle_rendering(app)
         before = scw_snapshot(renderer)
-        overlay.flash_on = true
-        vm.mark_cursor_overlay_dirty
+        CrymbleUI::Clock.advance(CrymbleUI::VirtualMatrix::CURSOR_FLASH_MS.milliseconds)
+        CrymbleUI::Widget.scheduler.run_expired_timers # ...and on again
         renderer.settle_rendering(app)
         expected = scw_pixels_of(scw_window(vm, vm.painted_rect(vm.get_bounding_box(cell), pitch: false).not_nil!))
         scw_diff_box(renderer, before, scw_snapshot(renderer)).should eq(expected)
@@ -482,9 +486,9 @@ describe "the drag decal, the change glow and the cursor marks are where the cel
       [{1, 4}, {6, 3}].each do |cell|
         app, renderer, vm = scw_grid(scroll, cursor_highlight_delta: CrymbleUI::Theme.current.brightness_cursor_delta)
         vm.cursor_rc = cell
-        vm.cursor_overlay_widget.not_nil!.flash_on = false
+        # the flash (inside the cursor cell) is never read: both probes below lie outside the cursor's cell
         vm.cursor_highlight_delta = 0
-        vm.mark_cursor_overlay_dirty
+        vm.mark_cursor_overlay_dirty # the highlights' signal
         renderer.settle_rendering(app)
         before = scw_snapshot(renderer)
         vm.cursor_highlight_delta = 60
@@ -572,7 +576,7 @@ describe "what the user does on a sticky cell happens where it is painted" do
       ui = CrymbleUI::Testing::Driver.new(app, 700, 480)
       vm = ui.find("grid").as(CrymbleUI::VirtualMatrix)
       if in_view
-        ui.find("outer").as(CrymbleUI::ScrollView).set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 40.0))
+        ui.find("outer").as(CrymbleUI::ScrollView).scroll_offset = CrymbleUI::Vec2.new(0.0, 40.0)
         ui.settle
       end
       vm.scroll_offset = CrymbleUI::Vec2.new(37.6, 23.7)
@@ -649,9 +653,9 @@ describe "input finds the cell and the border where they are painted" do
   it "moves a committed source's decal with its cells when the grid scrolls" do
     app, renderer, vm = scw_grid(CrymbleUI::Vec2.new(37.6, 23.7))
     vm.drag_source_cell = {6, 4}
-    vm.mark_drag_overlay_dirty
+    vm.mark_drag_overlay_dirty # the host's signal (a cut)
     renderer.settle_rendering(app)
-    vm.content_scroll_view.not_nil!.set_scroll_offset_for_test(CrymbleUI::Vec2.new(60.0, 46.0)) # the scrollbar's path
+    vm.content_scroll_view.not_nil!.scroll_offset = CrymbleUI::Vec2.new(60.0, 46.0) # the scrollbar's path
     renderer.settle_rendering(app)
     (vm.scroll_offset.y > 23.7).should be_true # instrument: the grid followed its scrollbar
     with_decal = scw_snapshot(renderer)

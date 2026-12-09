@@ -39,7 +39,7 @@ describe "ScrollView Interaction Bugs (Round 2)" do
 
       # Scroll down 150px (~5 buttons worth)
       scroll_offset = 150.0
-      scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, scroll_offset))
+      scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, scroll_offset)
       renderer.render_frame(app)
 
       # Calculate which button should be VISUALLY at top after scroll
@@ -92,7 +92,7 @@ describe "ScrollView Interaction Bugs (Round 2)" do
 
       # Scroll down 150px
       scroll_offset = 150.0
-      scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, scroll_offset))
+      scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, scroll_offset)
       renderer.render_frame(app)
 
       expected_button_index = (scroll_offset / single_button).to_i
@@ -140,7 +140,7 @@ describe "ScrollView Interaction Bugs (Round 2)" do
       hover_before.not_nil!.id.should eq "btn_0"
 
       # Scroll down 200px (~7 buttons)
-      scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 200.0))
+      scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, 200.0)
       renderer.render_frame(app)
 
       # Re-detect hover at same screen position

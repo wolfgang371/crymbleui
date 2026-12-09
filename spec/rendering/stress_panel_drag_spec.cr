@@ -66,7 +66,7 @@ class FlashingButton < CrymbleUI::Button
   end
 end
 
-describe "Stress Panel Drag Performance (Realistic)", tags: "slow" do
+describe "Stress Panel Drag Performance (Realistic)" do
   it "drag performance is O(1) with CPUMonitor and 400 buttons (no timers active)" do
     renderer = CrymbleUI::Testing::TestRenderer.new(1200, 900)
     app = TestApp.new
@@ -233,7 +233,7 @@ describe "Stress Panel Drag Performance (Realistic)", tags: "slow" do
   end
 end
 
-describe "Stress Panel Resize Performance (Realistic)", tags: "slow" do
+describe "Stress Panel Resize Performance (Realistic)" do
   it "resize performance is O(1) with 400 buttons" do
     renderer = CrymbleUI::Testing::TestRenderer.new(1200, 900)
     app = TestApp.new
@@ -323,7 +323,7 @@ describe "Stress Panel Resize Performance (Realistic)", tags: "slow" do
     # Only chrome (titlebar) should re-render
     max_resize_prims = resize_primitive_counts.max
 
-    # NOTE: After fixing TestRenderer to count widget backends, we now see REAL primitive counts!
+    # NOTE: After fixing TestRenderer to count widget backends (the texture path, since removed), we saw REAL counts!
     # If this test fails with high counts (>15), it means widgets are being re-rendered during resize.
     # Threshold increased from 10 to 15 to account for maximize button in chrome
     max_resize_prims.should be <= 15

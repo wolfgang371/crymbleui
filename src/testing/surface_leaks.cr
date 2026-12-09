@@ -31,14 +31,13 @@ module CrymbleUI
         owned(root, renderer, app).select(&.disposed?)
       end
 
-      # Everything still legitimately owned: widgets via @children from the root, the window's overlays,
-      # widgets standing on an active layer (plus their subtrees), the layers' own surfaces, the drag's layers
-      # (given the app), and the RENDERER's window buffer.
+      # Everything still legitimately owned: the active layers' surfaces, the drag's layers' (given the app), and
+      # the RENDERER's window buffer. A widget owns no surface (its pixels are its layer's).
       #
       # That last one is not pedantry — it was a false positive the first time this was measured,
       # reported as a stranded window-sized texture. The renderer owns its window buffer directly
       # and no walk of the widget tree will ever find it. Deliberately NOT included: TestRenderer's
-      # @layer_backends / @widget_backends registries, which are append-only by design and would
+      # @layer_backends registry, which is append-only by design and would
       # mask real leaks by declaring every backend ever made "reachable".
       def self.reachable(root : Widget, renderer : TestRenderer, app : App? = nil) : Set(UInt64)
         owned(root, renderer, app).map(&.object_id).to_set
@@ -46,35 +45,11 @@ module CrymbleUI
 
       private def self.owned(root : Widget, renderer : TestRenderer, app : App?) : Array(RenderBackend)
         live = [renderer.backend.as(RenderBackend)]
-        collect_owned(root, live)
-        root.as?(Window).try(&.overlays.each { |overlay| collect_owned(overlay, live) })
-
         drag = app.try { |a| [a.drag_manager.ghost_layer, a.drag_manager.highlight_layer].compact } || [] of Layer
         (Layer.active_layers(root) + drag).each do |layer|
           layer.backend.try { |backend| live << backend }
-          # Membership in layer.widgets does NOT confer reachability. A widget can sit in a live
-          # layer's list while its parent chain no longer reaches the root — that is exactly the
-          # orphan the sweep is meant to drop, and counting it as reachable would whitelist the
-          # leak this oracle exists to catch. The drag's own layers hold widgets no tree reaches.
-          layer.widgets.each { |widget| collect_owned(widget, live) if drag.includes?(layer) || reaches_root?(widget, root) }
         end
         live
-      end
-
-      private def self.collect_owned(widget : Widget, live : Array(RenderBackend)) : Nil
-        widget.widget_backend.try { |backend| live << backend }
-        widget.background_backend.try { |backend| live << backend }
-        widget.children.each { |child| collect_owned(child, live) }
-      end
-
-      # The same criterion Layer's orphan sweeps use: walk UP to the root.
-      private def self.reaches_root?(widget : Widget, root : Widget) : Bool
-        current : Widget? = widget
-        while current
-          return true if current == root
-          current = current.parent
-        end
-        false
       end
     end
   end

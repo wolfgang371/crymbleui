@@ -1,10 +1,11 @@
 require "../core/widget"
 require "../core/types"
+require "../input/double_click"
+require "../core/diagnostics"
 require "../core/layer"
 require "../core/layer_owner"
 require "../dsl/primitive_builder"
 require "./virtual_matrix/sticky_math"
-require "./virtual_matrix/blit_plan"
 require "./virtual_matrix/cursor_overlay"
 require "./virtual_matrix/ruler_widget"
 require "./virtual_matrix/sticky_reposition"
@@ -29,13 +30,10 @@ module CrymbleUI
   # KEY DESIGN INVARIANT: layout is expensive, render is cheap.
   # After initial layout, VirtualMatrix's size/position is constant. Scrolling and
   # cursor movement only change WHICH cells are visible — they must NEVER trigger
-  # mark_needs_layout. Instead they should:
-  #   1. Update scroll_offset via the canonical path (Source.set or self.scroll_offset=)
-  #   2. Sync to ScrollView via set_scroll_offset_for_sync (NOT the setter)
-  #   3. Update layer.scroll_offset for viewport_cache compositing
-  #   4. Call update_visible_cells to refresh which cell widgets exist
-  #   5. Call mark_needs_render (NOT mark_needs_layout)
-  # See apply_scroll / on_mouse_wheel for the correct pattern.
+  # mark_needs_layout, nor lay the matrix out. The scroll is the chrome ScrollView's offset (one value) and a
+  # COMPOSITING input: no layout reads it. Its viewport serves it (apply_scroll: the composite, the axis Sources,
+  # which cells exist) - its own writers at once, a write of the view's (a thumb drag) in pre_render_flush, once a
+  # frame - and records what it shows (@shown_scroll), which is what a layout lays the cells out at.
   #
   # Drag data for cell drag-and-drop within VirtualMatrix
   class CellDragData < DragData
@@ -67,8 +65,16 @@ module CrymbleUI
     include Draggable
     include DropTarget
 
-    # Cell drag state
-    getter drag_source_cell : Tuple(Int32, Int32)? = nil
+    # Cell drag state - the drag overlay's inputs, each a tracked Source (its decals follow them; nothing marks it).
+    # Explicit Sources, not reactive_property: the custom setter below (the host's - it also ends the provisional
+    # state and the press) must replace the generated one, and Crystal keeps the macro's `value : T?` setter over it
+    # wherever the macro call stands (measured, the call placed before the setter too). The grid's own writes go
+    # through the Sources' set.
+    @drag_source_cell = Source(Tuple(Int32, Int32)?).new(nil)
+
+    def drag_source_cell : Tuple(Int32, Int32)?
+      @drag_source_cell.get
+    end
 
     # An EXTERNAL assignment (an app-level cut highlight) is a committed source:
     # it paints its decal immediately. Only the internal mouse-down candidate
@@ -80,15 +86,19 @@ module CrymbleUI
     # pressed one as the gesture's payload - and this grid takes the gesture over (on_drag_start). Set by
     # a BUILD, on a grid replacing the pressed one, it is what that gesture's end puts back.
     def drag_source_cell=(value : Tuple(Int32, Int32)?)
-      @drag_source_cell = value
-      @drag_source_provisional = false
+      @drag_source_cell.set(value)
+      @drag_source_provisional.set(false)
       @press_in_progress = false
     end
 
     # True while drag_source_cell is only the mouse-down candidate DragManager
     # reads to build the ghost — no drag has crossed the threshold yet, so the
-    # source decal must stay hidden (prevents the salmon flash on a plain click).
-    getter? drag_source_provisional : Bool = false
+    # source decal must stay hidden (prevents the salmon flash on a plain click). Tracked (the drag overlay reads it).
+    @drag_source_provisional = Source(Bool).new(false)
+
+    def drag_source_provisional? : Bool
+      @drag_source_provisional.get
+    end
 
     # The committed source a press found (a host's cut, or none), put back by whatever of that press
     # does not end in a drop - see end_press. Plain ivars, never carried by a rebuild: a grid built after
@@ -118,11 +128,31 @@ module CrymbleUI
     # Typical use: drill-down on aggregate cells.
     property on_cell_activate : Proc(Tuple(Int32, Int32), Bool)? = nil
 
-    @drag_target_cell : Tuple(Int32, Int32)? = nil
+    # The cell a drag over this grid names as its drop target (the target decal), nil outside a drag-over. Tracked
+    # (the drag overlay reads it); read-only here, written by the drag-over handlers.
+    @drag_target_cell = Source(Tuple(Int32, Int32)?).new(nil)
 
-    # Grid dimensions
-    getter rows : Int32
-    getter cols : Int32
+    def drag_target_cell : Tuple(Int32, Int32)?
+      @drag_target_cell.get
+    end
+
+    # Grid dimensions: the line counts, as Sources of their value. A size query reading one (a floor reads whether a
+    # line exists) is its reader, as a reactive getter's is - so a reload that keeps the counts tells no layout (the
+    # axis revision, row_dims_rev / col_dims_rev, moves with every change of an axis's lines: its readers are the
+    # ones that draw every line). Read inside the matrix by value (`@rows.get`): a flush that moves its lines lays it
+    # out itself (lay_out_moved_lines).
+    @rows : Source(Int32)
+    @cols : Source(Int32)
+
+    def rows : Int32
+      Widget.reading.try(&.note_read(@rows))
+      @rows.get
+    end
+
+    def cols : Int32
+      Widget.reading.try(&.note_read(@cols))
+      @cols.get
+    end
 
     # Optional adapter for data binding
     getter adapter : Widgets::VirtualMatrix::MatrixAdapter?
@@ -132,8 +162,7 @@ module CrymbleUI
     @pending_invalidate_all : Bool = false
 
     # Cell sizing (in frame_height multiples)
-    GRID_SPACING_BASE = 3.0  # Pixels between grid cells at zoom 1.0 (balances readability vs density)
-    GRID_SPACING      = 3    # Integer alias at zoom 1.0 (for spec backwards compat)
+    GRID_SPACING_BASE = 3.0 # Pixels between grid cells at zoom 1.0 (balances readability vs density)
     # Backward-compat aliases (canonical location: MatrixAdapter)
     DEFAULT_COLUMN_WIDTH = Widgets::VirtualMatrix::MatrixAdapter::DEFAULT_COLUMN_WIDTH
     DEFAULT_ROW_HEIGHT   = Widgets::VirtualMatrix::MatrixAdapter::DEFAULT_ROW_HEIGHT
@@ -222,12 +251,12 @@ module CrymbleUI
       (GRID_SPACING_BASE * FontSizing.zoom_factor).round.to_i32
     end
 
-    # Layers (reconciled to preserve layer state across DSL rebuilds)
-    # OBJECT REFS — kept as plain ivars via reconcile_property (no Source-backing, no read sweep)
-    reconcile_property content_layer : Layer?
-    reconcile_property cursor_overlay_layer : Layer?
+    # Layers: carried across DSL rebuilds by the own-layer rule (a Layer ivar this matrix owns goes to its successor)
+    property content_layer : Layer?
+    property cursor_overlay_layer : Layer?
+    property drag_overlay_layer : Layer?
+    # The overlay WIDGETS (not layers) are reconciled state - OBJECT REFS, plain ivars (no Source-backing, no read sweep)
     reconcile_property cursor_overlay_widget : CursorOverlayWidget?
-    reconcile_property drag_overlay_layer : Layer?
     reconcile_property drag_overlay_widget : DragOverlayWidget?
 
     # Ruler widgets (rendered on sticky layers for column/row labels + resize handles)
@@ -237,75 +266,224 @@ module CrymbleUI
     getter corner_row_strip_widget : CornerRowStripWidget? = nil
 
     # Ruler visibility (default on)
-    reactive_property show_rulers : Bool = true, layout: true
+    reactive_property show_rulers : Bool = true
 
     # ScrollView for scrollbar chrome (overlays content area)
     @content_scroll_view : ScrollView?
 
-    # Reconciliation properties
-    # scroll_offset is a Source-backed reactive_property (reconcile: true).
-    # Getter auto-captures in to_primitives; setter notifies dependents.
-    # The custom setter below OVERRIDES the macro's: scroll is a COMPOSITING input,
-    # so setting it must call apply_scroll (composite + recenter), NOT mark_needs_layout.
-    reactive_property scroll_offset : Vec2 = Vec2.zero, reconcile: true
+    # The cells detached and not yet released. Filled by detach_cell and emptied by release_detached in the same
+    # update; the pairing is asserted.
+    @departing = Set(Widget).new
+    # Each active cell's pairing key on the content layer (damage_key): its merged region's canonical top-left
+    # {row, col}, written where the cell is created and deleted where it is detached (else it pins released cells)
+    @damage_keys = Hash(Widget, UInt64).new
+    # Instrumentation: highlight digests computed (poll_overlay_inputs, only while the adapter has active highlights);
+    # cumulative, wrapping
+    class_property highlight_digests : Int64 = 0
 
-    # scroll_offset is a COMPOSITING input: the setter notifies auto-captured readers (Source.set) AND
-    # applies the scroll (apply_scroll = composite + recenter). NOT mark_needs_layout — scroll never re-layouts.
+    # The matrix's scroll IS its chrome view's offset: one Source, the view's (a rebuild carries it with the view).
+    # Read by its writers and its viewport pass, never by a layout (the layout lays out at @shown_scroll).
+    def scroll_offset : Vec2
+      chrome_scroll_view.scroll_offset
+    end
+
+    # A scroll write, served at once (the composite, the cells) - no layout
     def scroll_offset=(value : Vec2) : Nil
       return if scroll_offset == value
-      @scroll_offset.set(value)
+      write_scroll(value)
       apply_scroll
     end
 
-    # Track last synced scroll offset for bi-directional sync with ScrollView
-    # This allows detecting which side (VirtualMatrix or ScrollView) changed
-    # NOT reconciled: after rebuild the ScrollView is fresh (offset=0), so we need
-    # the push branch to fire and seed it with our reconciled scroll_offset.
-    @last_synced_scroll_offset : Vec2 = Vec2.zero
-    # Deferred scroll (5e2f3ee): scrollbar thumb drag fires sync_from_scroll_view per mouse
-    # event (~125Hz). Running update_visible_cells on each backs the event loop up into a
-    # multi-second freeze, so we only flag here and flush once per frame in pre_render_flush.
-    @pending_scroll_update : Bool = false
-    # Resize drag defers its expensive reflow/geometry/ruler work to pre_render_flush,
-    # so a fast (~125 Hz) drag coalesces to ONE update per (~60 Hz) frame — mirrors
-    # @pending_scroll_update. Set in on_mouse_move, drained in pre_render_flush.
-    @pending_resize_update : Bool = false
-    reactive_property cursor_rc : Tuple(Int32, Int32) = {0, 0}, reconcile: true
+    # The scroll the viewport shows: what its cells, its composite and the rulers' axis Sources were last made for
+    # (apply_scroll). Served state, not a second owner: nothing writes it but the serve, and the layout lays the cells
+    # out at it - so no layout reads the scroll, and a scroll lays nothing out.
+    @shown_scroll : Vec2 = Vec2.zero
 
-    # Public API: move cursor to a specific cell (e.g., after an external edit moved a row)
-    def set_cursor(row : Int32, col : Int32)
-      self.cursor_rc = {row, col}
-      mark_needs_render
+    # The painted scroll per axis (painted_scroll's components) as two Sources: what the rulers read, each its own
+    # axis, so a step on one axis wakes only that axis's ruler - Source#set's equality gate does it (a node derived
+    # from scroll_offset would not: a dirty mark spreads without a value compare). NOT reconciled: copy_state_from
+    # re-derives them from the scroll it carries; a new matrix starts at 0.0 on both, the painted scroll of its
+    # Vec2.zero.
+    @scroll_x = Source(Float64).new(0.0)
+    @scroll_y = Source(Float64).new(0.0)
+
+    # Monotone versions of each axis's line sizes and counts, as Sources: a ruler captures its axis's (row_dims_rev /
+    # col_dims_rev), so a size change re-derives exactly the rulers whose lines moved - every change of an axis's
+    # lines reaches invalidate_dimension_caches, which bumps them. Every monotone counter Source of the grid is bumped
+    # one way: `set(version &+ 1)` (its value is its version; reading `version` captures nothing).
+    @row_dims_rev = Source(UInt64).new(0_u64)
+    @col_dims_rev = Source(UInt64).new(0_u64)
+
+    # Tracked: what a ruler or an overlay reads to depend on its axis's lines (the value itself means nothing)
+    def row_dims_rev : UInt64
+      Widget.reading.try(&.note_read(@row_dims_rev))
+      @row_dims_rev.get
     end
 
-    # Interactive column/row resize state
-    reactive_property resize_axis : ResizeAxis = ResizeAxis::None, reconcile: true
-    reactive_property resize_index : Int32 = 0, reconcile: true
-    reactive_property resize_start_mouse : Float64 = 0.0, reconcile: true
-    reactive_property resize_start_size : Float64 = 0.0, reconcile: true
+    def col_dims_rev : UInt64
+      Widget.reading.try(&.note_read(@col_dims_rev))
+      @col_dims_rev.get
+    end
+
+    # THE matrix's writer of its scroll: the view's offset, written as the view's own gestures write it (its composite
+    # and its bar follow, no layout). An equal write is a no-op.
+    private def write_scroll(value : Vec2) : Nil
+      chrome_scroll_view.scroll_offset = value
+    end
+
+    # The painted scroll on one axis - tracked: a reader's node depends on that axis alone (the rulers)
+    def ruler_scroll_x : Float64
+      @scroll_x.get
+    end
+
+    def ruler_scroll_y : Float64
+      @scroll_y.get
+    end
+
+    # A cell update a detach pass asked for (update_visible_cells), run after the pass by pre_render_flush or
+    # App#finish_frame
+    @pending_scroll_update : Bool = false
+    # A resize move in flight (a grid whose size does not stand on its lines) defers its reflow/geometry work to
+    # pre_render_flush, so a fast (~125 Hz) drag coalesces to ONE update per (~60 Hz) frame — mirrors
+    # @pending_scroll_update. Set in on_mouse_move, drained in pre_render_flush; the release clears it.
+    @pending_resize_update : Bool = false
+    # The cursor cell, as written. `cursor_rc=` is the RAW write: no flash, no proxy (the keystroke target stays) - a
+    # host or a spec that only names the cell. The placements are place_cursor (every input path) and set_cursor (the
+    # host's: the flash and the proxy follow); both end in cursor_placed. No layout reads it: what it moves is served
+    # by cursor_placed and painted by the overlay.
+    reactive_property cursor_rc : Tuple(Int32, Int32) = {0, 0}, reconcile: true
+
+    # The cursor cell that shows: the written one, clamped where it is read to the grid's lines now - so a host may
+    # name a cell the grid gets only with its next rebuild (a field just added): it shows on the last line until then,
+    # and on itself after (the rebuild carries it over: copy_state_from). A line count change moves the dimension
+    # Sources, which the overlay reads beside it.
+    def cursor_rc : Tuple(Int32, Int32)
+      row, col = previous_def
+      {row.clamp(0, {@rows.get - 1, 0}.max), col.clamp(0, {@cols.get - 1, 0}.max)}
+    end
+
+    # Public API: move cursor to a specific cell (e.g., after an external edit moved a row) - the flash restarted and
+    # the proxy (the keystroke target) moved with it, as every placement does (cursor_placed).
+    def set_cursor(row : Int32, col : Int32)
+      old_cursor = cursor_rc
+      self.cursor_rc = {row, col}
+      cursor_placed(old_cursor)
+    end
+
+    # Interactive column/row resize state - the gesture's own, plain: no write of it needs a layout. A move commits the
+    # sizes when the grid's size stands on them (sized_by_lines?), else they are in flight (served by the frame's
+    # flush, update_visible_cells' reflow); its release commits them (commit_line_sizes), which is what the layout
+    # places by.
+    reconcile_property resize_axis : ResizeAxis = ResizeAxis::None
+    reconcile_property resize_index : Int32 = 0
+    reconcile_property resize_start_mouse : Float64 = 0.0
+    reconcile_property resize_start_size : Float64 = 0.0
+
+    # The line sizes committed, as a monotone Source: what perform_layout places the cells by (a placement input), and
+    # what a shrink_to_content measure is sized by (a layout input). A host's row_height / col_width commits, a resize
+    # release, a flush whose lines moved what the layout derives from them (lay_out_moved_lines), a resize move on a
+    # grid whose measure reads them (sized_by_lines?); any other grid's moves do not (in flight).
+    @committed_line_sizes = Source(UInt64).new(0_u64)
+
+    private def committed_line_sizes : UInt64
+      Widget.reading.try(&.note_read(@committed_line_sizes))
+      @committed_line_sizes.get
+    end
+
+
+    # The line sizes as they are now are the ones to lay the cells out by: the matrix re-lays itself out (alone - its
+    # size moves only for a measure sized to its lines)
+    protected def commit_line_sizes : Nil
+      @committed_line_sizes.set(@committed_line_sizes.get &+ 1)
+    end
+
+    # Whether the grid's size stands on its lines: a query of it (its measure, a min intrinsic size, its natural
+    # width) read them through the commit - the read registers it as a layout reader, as any field a measure reads -
+    # so committing them re-asks its size. Derived from the read, never from a mode: a grid whose queries fill its
+    # place never reads them. Told by a commit, it reads them again at its next query - the layout a resize move
+    # serves at once (grow_with_lines); a grid not laid out yet (a rebuild's, before its first layout) has not read
+    # them, and its move stays in flight until that layout.
+    private def sized_by_lines? : Bool
+      @committed_line_sizes.layout_reader?(self)
+    end
     # Whole pixels the resized line's leading edge has moved since the content buffer was last
     # composited. The drag setters accumulate it (telescoping per-move integer deltas → exact),
-    # and update_visible_cells consumes it once per frame to drive the content-layer blit-shift.
+    # and update_visible_cells consumes it once per frame to drive the content layer's resize move.
     @resize_pending_shift_px : Int32 = 0
+    # The flush's own pending-work flags beyond the deferred ones (pre_render_flush): the scroll it last ran at, and
+    # whether cells were placed since - both move held ink under the band (update_ink_regions)
+    @flushed_scroll : Vec2? = nil
+    @placed_since_flush : Bool = false
+    @flushed_band_marks : UInt64 = 0 # the bands' render_rev sum when it last ran (band_marks)
 
     # Cursor highlight intensity. Positive = additive/brighten (dark themes),
     # negative = subtractive/darken (light themes). Magnitude = per-channel delta.
-    @cursor_highlight_delta : Int32 = Theme.current.brightness_cursor_delta
+    # The explicit value, nil = the live theme's (cursor_highlight_delta); tracked - the cursor overlay reads it.
+    @cursor_highlight_delta = Source(Int32?).new(nil)
 
     # Content layer background color (visible between cells)
     @content_background_color : Color? = nil # nil = follow Theme.current.grid_content_background live
 
-    # Cursor flash state (managed via overlay layer with additive blend)
+    # Cursor flash state: the timer, and the phase the cursor overlay draws (tracked: a toggle re-derives the overlay)
     @cursor_flash_timer_id : Int32? = nil
-    @cursor_flash_on : Bool = true
+    protected reactive_property cursor_flash_on : Bool = true
+
+    # The cursor overlay's inputs with no writer of this grid's, POLLED once per frame (poll_overlay_inputs): whether
+    # the cursor cell draws its own editor caret (focus and the proxy's state - the flash yields to it), and a digest
+    # of the change highlights as drawn (the adapter's time-based animation)
+    @edit_caret_shown = Source(Bool).new(false)
+    @highlight_digest = Source(UInt64).new(0_u64)
+
+    # The host's signals (mark_cursor_overlay_dirty / mark_drag_overlay_dirty): monotone counters, each read by its
+    # overlay - a bump re-derives it. Each value is its Source's version: every bump is a new value.
+    @cursor_signal_rev = Source(UInt64).new(0_u64)
+    @decal_signal_rev = Source(UInt64).new(0_u64)
+
+    # Where the cells stand: a monotone counter Source bumped by the one writer of a cell's place (lay_out_cell, and
+    # a cell leaving: detach_cell; an ancestor's collapse zeroing them: zero_bounds!) - the overlays read the cells'
+    # placed rects (painted_rect), so they read this first
+    @placed_cells_rev = Source(UInt64).new(0_u64)
+
+    protected def placed_cells_rev : UInt64
+      @placed_cells_rev.get
+    end
+
+    # Lay a cell out at `position`: THE writer of where a cell stands - a rect that changed bumps placed_cells_rev
+    private def lay_out_cell(widget : Widget, constraints : BoxConstraints, position : Vec2) : Nil
+      before = widget.bounds
+      widget.layout(constraints, position)
+      note_cells_placed unless widget.bounds == before
+    end
+
+    private def note_cells_placed : Nil
+      @placed_cells_rev.set(@placed_cells_rev.version &+ 1)
+    end
+
+    # Tracked reads for the overlays (MatrixOverlayWidget): the value itself means nothing but to the compare
+    protected def edit_caret_shown? : Bool
+      @edit_caret_shown.get
+    end
+
+    protected def highlight_digest : UInt64
+      @highlight_digest.get
+    end
+
+    protected def cursor_signal_rev : UInt64
+      @cursor_signal_rev.get
+    end
+
+    protected def decal_signal_rev : UInt64
+      @decal_signal_rev.get
+    end
 
     # Double-click detection. `double_click_interval` is carried across rebuilds, so a value set on
     # the live grid survives the next build. Set it on the live grid, not in a build: the carried
     # value overrides whatever a build sets (the trap @auto_size_explicit guards against for
-    # auto_size).
-    reconcile_property double_click_interval : Time::Span = 300.milliseconds
-    @last_click_time : Time::Instant = Time.instant - 1.hour
-    @last_click_cell : Tuple(Int32, Int32) = {-1, -1}
+    # auto_size). The first click (its cell) is carried too: a rebuild between the two clicks keeps it.
+    DEFAULT_DOUBLE_CLICK_INTERVAL = 300.milliseconds
+    reconcile_property double_click_interval : Time::Span = DEFAULT_DOUBLE_CLICK_INTERVAL
+    @[Reconcile]
+    @first_click = DoubleClick({Int32, Int32}).new({-1, -1})
 
     # Cell management (sparse - only visible cells exist)
     # NOT reconciled - cells are recreated fresh on rebuild to avoid bounds corruption
@@ -325,12 +503,10 @@ module CrymbleUI
 
     # Visibility cache key to avoid redundant update_visible_cells work
     # Simplified: just visible indices (no scroll_offset rounding)
+    # Dropped (nil) when the cells must be made again whatever shows: the next update then runs its creation pass (it
+    # differs from every key). invalidate_dimension_caches drops it with the caches.
     @last_visible_key : Tuple(Array(Int32), Array(Int32), Int32?, Int32?)? = nil
-    @force_cell_update : Bool = false
     @layer_widgets_need_sync : Bool = true
-
-    # (Deferred scroll removed — sync_from_scroll_view now calls update_visible_cells
-    # directly, same as on_mouse_wheel. The early-exit optimization makes this cheap.)
 
     # Instrumentation: count update_visible_cells calls (for performance testing)
     @@update_visible_cells_call_count : Int32 = 0
@@ -343,22 +519,15 @@ module CrymbleUI
       @@update_visible_cells_call_count = 0
     end
 
-    # perf-audit: total ROW-GEOMETRY entries rebuilt by the @cached_row_sizes rebuild in
-    # update_visible_cells. Bumped by @rows every time that O(total rows) row-sizes array is
-    # recomputed from nil — so a COLUMN resize (which invalidates ALL dimension caches, then
-    # rebuilds row sizes) shows this scaling with TOTAL rows even though visible cells are constant.
-    @@row_cache_rebuild_rows : Int32 = 0
+    # VirtualMatrix's counters (CounterSet), cumulative and wrapping (`&+=`)
+    module Counters
+      # perf-audit: total ROW-GEOMETRY entries rebuilt by the @cached_row_sizes rebuild in
+      # update_visible_cells. Bumped by @rows every time that O(total rows) row-sizes array is
+      # recomputed from nil — so a COLUMN resize (which invalidates ALL dimension caches, then
+      # rebuilds row sizes) shows this scaling with TOTAL rows even though visible cells are constant.
+      class_property row_cache_rebuild_rows : Int32 = 0
 
-    def self.row_cache_rebuild_rows : Int32
-      @@row_cache_rebuild_rows
-    end
-
-    def self.reset_row_cache_rebuild_rows
-      @@row_cache_rebuild_rows = 0
-    end
-
-    def self.increment_row_cache_rebuild_rows(n : Int32)
-      @@row_cache_rebuild_rows += n
+      include CounterSet
     end
 
     # Cell sizes (frame_height multiples), one entry per row/col.
@@ -367,11 +536,16 @@ module CrymbleUI
     @row_heights : Array(Float64) = [] of Float64
     @col_widths : Array(Float64) = [] of Float64
 
+    # The line sizes as committed: read through the commit (committed_line_sizes), so a size query reading them reads
+    # what its answer stands on - not every change of the lines (the axis revision, which a reload moves whether or
+    # not a line did, and a fill grid's drag moves in flight)
     protected def col_widths : Array(Float64)
+      committed_line_sizes
       @col_widths
     end
 
     protected def row_heights : Array(Float64)
+      committed_line_sizes
       @row_heights
     end
 
@@ -407,6 +581,11 @@ module CrymbleUI
     @last_row_sticky_result : Tuple(Int32, Hash(Int32, Int32), Int32, Array(Int32), ShiftedSet)? = nil
     @cached_col_shifted : ShiftedSet? = nil
     @cached_row_shifted : ShiftedSet? = nil
+    # The shifted rows and columns the keys in @active_cells were made with (widget_key): set by each cell update once
+    # its sweep has dropped the keys it does not keep; nil until an update makes keys, and again after
+    # destroy_active_cells. Not the size caches' @cached_*_shifted, which an invalidation resets while the keys stay
+    # what they were until the next update re-keys them.
+    @keyed_shifted : {ShiftedSet, ShiftedSet}? = nil
     # Inverse of scroll_order (scroll_rank[physical] = its scroll-order position), built once
     # per resize so ShiftedSet membership is O(1).
     @cached_col_scroll_rank : Array(Int32)? = nil
@@ -429,8 +608,10 @@ module CrymbleUI
       SCROLL_SPEED_BASE * FontSizing.zoom_factor
     end
 
-    def initialize(@rows : Int32, @cols : Int32, id : String? = nil)
-      adapter = DefaultAdapter.new(@rows, @cols)
+    def initialize(rows : Int32, cols : Int32, id : String? = nil)
+      @rows = Source(Int32).new(rows)
+      @cols = Source(Int32).new(cols)
+      adapter = DefaultAdapter.new(rows, cols)
       @adapter = adapter
       @row_heights, @col_widths = adapter.get_sizes
       super(id: id)
@@ -442,15 +623,15 @@ module CrymbleUI
     def initialize(
       adapter : Widgets::VirtualMatrix::MatrixAdapter,
       id : String? = nil,
-      cursor_highlight_delta : Int32 = Theme.current.brightness_cursor_delta,
+      cursor_highlight_delta : Int32? = nil,
       content_background_color : Color? = nil
     )
       @adapter = adapter
       row_order, col_order = adapter.get_scrollorder
-      @rows = row_order.size
-      @cols = col_order.size
+      @rows = Source(Int32).new(row_order.size)
+      @cols = Source(Int32).new(col_order.size)
       @row_heights, @col_widths = adapter.get_sizes
-      @cursor_highlight_delta = cursor_highlight_delta
+      @cursor_highlight_delta = Source(Int32?).new(cursor_highlight_delta)
       @content_background_color = content_background_color
       super(id: id)
       @focusable = true
@@ -472,21 +653,53 @@ module CrymbleUI
       true
     end
 
-    # Proxy focus: the cell widget that currently has delegated focus
-    # VirtualMatrix stays focused (owns grid nav), but forwards events to this widget
-    # OBJECT REF / transient proxy state — kept plain via reconcile_property (no Source-backing, no sweep)
-    reconcile_property proxy_focused_widget : Widget? = nil
-    # Row/col of the proxy-focused cell (for commit_proxy_edit)
-    reconcile_property proxy_focused_rc : Tuple(Int32, Int32)? = nil
+    # Proxy focus: the cell widget VirtualMatrix forwards keys to (the grid keeps the real focus and grid nav), the
+    # coordinate it is keyed by (cursor_cell's handle) and what it showed on taking the keyboard - the grid's COMMIT
+    # baseline (commit_proxy_edit), distinct from the editor's own undo point. One record so the three cannot drift
+    # (made by update_proxy_focus, ended by clear_proxy_focus, forgotten by forget_proxy_edit); transient, kept plain
+    # via reconcile_property (no Source-backing, no sweep).
+    record ProxyEdit, widget : Widget, rc : {Int32, Int32}, baseline : String? # baseline nil: not a TextInput
+    reconcile_property proxy_edit : ProxyEdit? = nil
+
+    # The cell widget with proxy focus, nil when none
+    def proxy_focused_widget : Widget?
+      @proxy_edit.try(&.widget)
+    end
+
+    # A focused grid hands the keys to its cursor cell's editor: a keystroke there is the grid's
+    def keyboard_cell : Widget?
+      proxy_listener
+    end
+
+    # A keystroke acts at the cursor cell: what of its merged box is painted (painted_rect - a pinned span's slice),
+    # in the matrix's own space; nil while none is. The cell holds its editor's caret.
+    def keyboard_point : Rect?
+      return nil if @rows.get == 0 || @cols.get == 0
+      painted_rect(get_bounding_box(cursor_rc), pitch: false)
+    end
+
+    def keyboard_mark : KeyboardMark?
+      KeyboardMark.new(cursor_rc)
+    end
+
+    # The proxy cell while it takes the keyboard - what the grid forwards clicks, keys and text to. A cell instance
+    # disabled while it holds the proxy keeps it (update_proxy_focus) and hears nothing, as FocusManager#listener has a
+    # disabled holder. A cell its adapter repaints disabled is a new cell: the invalidation ends the open edit as every
+    # one does (committed), and the repainted cell takes no proxy.
+    private def proxy_listener : Widget?
+      proxy_focused_widget.try { |widget| widget if widget.takes_keyboard? }
+    end
 
     # === THEME CONFIGURATION ===
 
+    # Live theme: the explicit value, else Theme.current's - both tracked, so the cursor overlay follows a Theme.set
+    # and a new value
     def cursor_highlight_delta : Int32
-      @cursor_highlight_delta
+      @cursor_highlight_delta.get || Theme.current.brightness_cursor_delta
     end
 
-    def cursor_highlight_delta=(value : Int32)
-      @cursor_highlight_delta = value
+    def cursor_highlight_delta=(value : Int32?)
+      @cursor_highlight_delta.set(value)
     end
 
     # Live theme: nil ivar → follow Theme.current; an explicit value overrides (snapshot-drop).
@@ -504,19 +717,46 @@ module CrymbleUI
       layer == @content_layer ? content_background_color : nil
     end
 
-    # Lay a cell out at a position the CALLER decides, at the size its bounding box implies.
-    #
-    # Only the size half is shared. The three existing sites derive position three different
-    # ways — the creation loop anchors on the canonical top-left with the ruler offset, the
-    # resize branch on the key, and the sticky-compound path on `col_physical_cum` with NO ruler
-    # term because those cells live on sticky layers — so a helper that also owned the position
-    # would hand one of them coordinates it must not have.
-    private def layout_cell_at(widget : Widget, bounding, col_sizes : Array(Int32),
-                               row_sizes : Array(Int32), x : Float64, y : Float64) : Nil
-      cell_width = calculate_merged_width(bounding, col_sizes)
-      cell_height = calculate_merged_height(bounding, row_sizes)
-      widget.layout(BoxConstraints.tight(Size.new(cell_width - grid_spacing, cell_height - grid_spacing)),
-        Vec2.new(x, y))
+    # Pull-based layer blend, likewise: the cursor overlay brightens (Additive) for a positive delta and darkens
+    # (Subtractive) for a negative one - the LIVE delta's sign, so a Theme.set flips it without a rebuild
+    def compute_blend_for_layer(layer : Layer) : BlendMode?
+      return nil unless layer.same?(@cursor_overlay_layer)
+      cursor_highlight_delta >= 0 ? BlendMode::Additive : BlendMode::Subtractive
+    end
+
+    # A content cell the content layer's resize move carries: wholly past the dragged line (its box's top-left beyond
+    # it), moved by exactly the move's delta along the drag's axis
+    private def moved_by_resize_shift?(bounding : Region, have : Rect, want : Rect, delta : Int32) : Bool
+      if resize_axis.col?
+        bounding[0][1] > resize_index && want.y == have.y && want.x - have.x == delta
+      else
+        bounding[0][0] > resize_index && want.x == have.x && want.y - have.y == delta
+      end
+    end
+
+    # What a content cell is placed by (content_cell_rect's inputs): the line sizes (their revisions: the placed
+    # lines are read where placed), the rulers' room, the gap - read once by a cell update, at its start
+    private record CellPlacement, row_lines : UInt64, col_lines : UInt64, ruler_w : Float64, ruler_h : Float64,
+      gap : Int32
+
+    private def cell_placement : CellPlacement
+      CellPlacement.new(@row_dims_rev.version, @col_dims_rev.version, ruler_col_width_pixels, ruler_row_height_pixels,
+        grid_spacing)
+    end
+
+    # What the live content cells were last placed by; nil before any. A cell update whose placement differs re-places
+    # every live content cell.
+    @cells_placed_on : CellPlacement? = nil
+
+    # Where a CONTENT cell stands - the one placement of a live content cell, however the lines moved: at its box's
+    # top-left's placed start (placed_col_start / placed_row_start: past the rulers, on the placed lines), its box's
+    # placed lines less the gap. A sticky cell is the sticky pass's (sticky_cell_rect).
+    private def content_cell_rect(bounding : Region, on : CellPlacement) : Rect
+      top, left = bounding[0]
+      bottom, right = bounding[1]
+      col_cum, row_cum = placed_col_cum, placed_row_cum
+      Rect.new(on.ruler_w + col_cum[left], on.ruler_h + row_cum[top],
+        (col_cum[right + 1] - col_cum[left] - on.gap).to_f64, (row_cum[bottom + 1] - row_cum[top] - on.gap).to_f64)
     end
 
     # === CONTENT SIZING ===
@@ -840,9 +1080,19 @@ module CrymbleUI
       changed
     end
 
+    # The lines sized to their content, then the one ending every reload has (refresh_after_size_change) - an empty
+    # grid has no cell to size a line by, and its reload still moved what the layout derives from the lines.
     private def flush_auto_size : Nil
-      adapter = @adapter
-      return unless adapter && @auto_size
+      return unless @auto_size
+      fit_lines_to_content
+      destroy_active_cells
+      refresh_after_size_change # the rulers follow through the dimension Sources it bumps; the cells made again
+      mark_needs_clear_and_render_all_layers
+    end
+
+    # Every cell measured, every line sized to what it holds (flush_auto_size)
+    private def fit_lines_to_content : Nil
+      return unless adapter = @adapter
       row_order, col_order = adapter.get_scrollorder
       return if row_order.empty? || col_order.empty?
 
@@ -890,7 +1140,7 @@ module CrymbleUI
       @as_multiline = multiline
       @as_extents_valid = true
 
-      if ENV["CRYMBLE_AUTOSIZE_LOG"]?
+      if Diagnostics.autosize_log?
         STDERR.puts "[autosize] cols=#{col_order.size} rows=#{row_order.size} " \
                     "sticky=(#{sticky_row_count},#{sticky_col_count}) fh=#{fh} " \
                     "floor=#{auto_col_floor_units(fh).round(2)}"
@@ -903,19 +1153,9 @@ module CrymbleUI
       fit_pinned_cols(fh)
       fit_pinned_rows(fh)
 
-      if ENV["CRYMBLE_AUTOSIZE_LOG"]?
+      if Diagnostics.autosize_log?
         STDERR.puts "[autosize] widths AFTER =#{@col_widths.map(&.round(2))}"
       end
-
-      destroy_active_cells
-      @force_cell_update = true
-      refresh_after_size_change
-      # The rulers are CachePolicy::Dynamic: the screen draws their CACHED primitives, and the
-      # sizes they lay labels out from are not Sources, so nothing invalidates them on their
-      # own. Without this the ruler keeps drawing the OLD column pitch under correctly-sized
-      # cells — and a test calling `to_primitives` cannot see it, because that recomputes.
-      mark_ruler_widgets_dirty_for_axis
-      mark_needs_clear_and_render_all_layers
     end
 
     # The sticky chrome is sized FROM the column and row sizes, so it goes stale the moment
@@ -925,8 +1165,9 @@ module CrymbleUI
     # sizes, which is how the sticky column's header label ended up off its column and the strip
     # overlapping the first data column (measured: 143px wide where 64.8 was required).
     #
-    # flush_resize_update does exactly this for the drag; this is the same work for the paths
-    # that change sizes without a gesture.
+    # The drag's alone (flush_resize_update): a fill grid's moves are in flight, so no layout runs per move (the
+    # release's does). Every other line writer - a content-sized grid's move too - leaves the sticky chrome to the
+    # matrix's layout.
     private def refresh_sticky_geometry : Nil
       ruler_w = ruler_col_width_pixels
       ruler_h = ruler_row_height_pixels
@@ -939,30 +1180,9 @@ module CrymbleUI
       if sv = @content_scroll_view
         sv.sticky_row_height = sticky_row_height_pixels + ruler_h
         sv.sticky_col_width = sticky_col_width_pixels + ruler_w
-        sv.update_sticky_layer_bounds
       end
     end
 
-    # Everything derived from @col_widths / @row_heights that cannot see them change.
-    #
-    # A size change is not a Source: the arrays are mutated in place, so nothing marks the
-    # dependents and every consumer must be told. Which consumers exist was knowledge that lived
-    # only inside flush_resize_update, so each new size-changing path rediscovered one the hard way
-    # — sticky chrome, ruler caches, the scroll extents (here). This is the
-    # one place that knows the list; `spec/rendering/size_writer_lint_spec.cr` fails when a writer
-    # appears that does not call it.
-    #
-    # ORDER IS LOAD-BEARING. The totals memoise, so the caches go first or the extents are computed
-    # one change stale. And the clamp must precede `apply_scroll`: that method writes the layer
-    # offset and recomputes the visible cells but does NOT clamp, and `set_scroll_offset_for_sync`
-    # does not either — so calling it first would push an offset past the new end straight back over
-    # `refresh_extents`' work, which is what a SHRINK (the toggle-off handover, an invalidate that
-    # drops rows) does.
-    #
-    # The content layer needs nothing: `Layer#bounds` pulls through `compute_bounds_for_layer`,
-    # which re-runs `effective_content_size` on every read — MEASURED at the narrowed 384px while
-    # the bar was still unpainted, which is how this method learned that the missing piece was the
-    # scrollbar layer's LAYOUT and not any invalidation.
     # Is the geometry we would publish right now INTERMEDIATE?
     #
     # A structural change reinstalls the adapter's own sizes and only then re-measures the content
@@ -979,20 +1199,50 @@ module CrymbleUI
       @auto_size && @auto_size_pending
     end
 
-    private def refresh_after_size_change(sticky : Bool = true) : Nil
+    # Everything derived from @col_widths / @row_heights that cannot see them change: the caches go, and what the
+    # layout derives from the lines - the extents and the bars, the sticky bands, the rulers over the cells' area - is
+    # the layout's: the matrix lays itself out in place when that moved (lay_out_moved_lines). A size change is not a
+    # Source (the arrays are mutated in place), so every writer calls this; `spec/rendering/size_writer_lint_spec.cr`
+    # fails when one appears that does not.
+    private def refresh_after_size_change : Nil
       invalidate_dimension_caches
-      refresh_sticky_geometry if sticky
-      # A re-measure is queued: publishing the intermediate extents would clamp the scroll offset
-      # to a maximum of zero. `flush_auto_size` refreshes with the final geometry moments later.
-      return if remeasure_pending?
-      if sv = @content_scroll_view
-        sv.refresh_extents(Size.new(horizontal_clip? ? sv.viewport_size.width : total_content_width,
-          total_content_height))
-        clamped = Vec2.new(scroll_offset.x.clamp(0.0, max_content_scroll_x),
-          scroll_offset.y.clamp(0.0, max_content_scroll_y))
-        @scroll_offset.set(clamped) unless clamped == scroll_offset
-        apply_scroll
-      end
+      # The lines are not the ones to lay out by while a reload is announced (its flush replaces them and ends here)
+      # or a re-measure is queued (the intermediate lines would clamp the scroll offset to a maximum of zero:
+      # `flush_auto_size` refreshes with the final lines moments later)
+      return if @pending_invalidate_all || remeasure_pending?
+      lay_out_moved_lines
+    end
+
+    # What the layout derives from the lines, for a matrix of `size` (its measure's): ONE derivation, which
+    # perform_layout lays the matrix out by and lay_out_moved_lines compares with what it last laid out by - the size
+    # itself (a matrix sized to its content), the cells' area (the box less the bars' room: the layers, the rulers
+    # over it), the content's extent its chrome view scrolls (the bars, the scroll range), the sticky lines and their
+    # bands' extents (the rulers' room included)
+    private def line_geometry(size : Size) : LineGeometry
+      cells_w, cells_h = effective_content_size(size.width, size.height)
+      LineGeometry.new(size, Size.new(cells_w, cells_h),
+        Size.new(horizontal_clip? ? clip_content_width(size.width) : total_content_width, total_content_height),
+        sticky_row_count, sticky_col_count,
+        sticky_row_height_pixels + ruler_row_height_pixels, sticky_col_width_pixels + ruler_col_width_pixels)
+    end
+
+    private record LineGeometry, size : Size, cells_area : Size, content : Size, sticky_rows : Int32,
+      sticky_cols : Int32, sticky_height : Float64, sticky_width : Float64
+
+    # What its last layout derived from the lines (perform_layout)
+    @laid_out_on : LineGeometry? = nil
+
+    # The lines moved outside the frame's layout (a render-time flush, an input handler's fit): the matrix's own
+    # layout again, where it was last laid out, when what it derives from them moved - one path for every line
+    # writer, no geometry by hand. A size that moved (a shrink_to_content matrix) reaches who laid it out in the same
+    # flush, which lays each level out once (Widget.flush_pending_layouts: an asker whose answer moved is laid out
+    # before what it lays out). Moved from inside a layout (a commit its cell update swept out), the flush is that
+    # layout's, at its end.
+    private def lay_out_moved_lines : Nil
+      return unless (laid = @laid_out_on) && (constraints = @last_constraints)
+      return if laid == line_geometry(matrix_size(constraints))
+      commit_line_sizes                 # tells its layout (and a measure sized to the lines)...
+      Widget.flush_pending_layouts(self) # ...served now, outside a layout
     end
 
     # Grow the column and row a cell sits in so the content now in it fits — WITHOUT tearing the
@@ -1089,59 +1339,33 @@ module CrymbleUI
         end
       end
       return unless changed
-      # `sticky: false` — `flush_fit_cells` re-lays the sticky chrome out at the end of this same
-      # frame, and the drag path's rationale applies here too: doing it per keystroke as well would
-      # pay for two Widget#layout calls that the frame is about to repeat.
-      refresh_after_size_change(sticky: false)
-      @fit_pending = true
+      @fit_pending = true # in flight until the frame's flush: its cells move there (flush_fit_cells)
+      refresh_after_size_change # the sticky chrome and the extents: the layout's, when they moved
       mark_needs_render
     end
 
-    # Re-lay-out the LIVE cells at the geometry `fit_cell_to_content` just changed. The creation
-    # loop cannot do this: it skips cells that are already laid out, which is exactly why a
-    # programmatic size change used to move the model number and leave the pixels alone.
+    # The LIVE cells at the geometry `fit_cell_to_content` just changed: with the fit no longer in flight, the cell update
+    # re-places every live content cell the lines moved (content_cell_rect), the edited one too.
     private def flush_fit_cells : Nil
-      vp_w = @content_layer.try(&.bounds.width) || bounds.width
-      vp_h = @content_layer.try(&.bounds.height) || bounds.height
-      return unless vp_w > 0 && vp_h > 0
-      update_visible_cells(vp_w, vp_h) # recompute geometry (and create any newly-exposed cells)
-      col_sizes = @cached_col_sizes
-      row_sizes = @cached_row_sizes
-      col_cum = @cached_col_physical_cum
-      row_cum = @cached_row_physical_cum
-      return unless col_sizes && row_sizes && col_cum && row_cum
-      sticky_rows_val = sticky_row_count
-      sticky_cols_val = sticky_col_count
-      @active_cells.each do |key, widget|
-        row, col = key
-        # Sticky cells are re-sized and repositioned by the sticky path, which reads the same
-        # size arrays — laying them out here in content space would put them in the wrong place.
-        next if row < sticky_rows_val || col < sticky_cols_val
-        next unless col < col_cum.size && row < row_cum.size
-        layout_cell_at(widget, get_bounding_box(key), col_sizes, row_sizes, placed_col_start(col), placed_row_start(row))
-      end
-      # The blit shift is single-boundary by construction, so this path forgoes it and repaints:
-      # a deliberate cost, and the reason it must not reach for `can_shift`.
-      refresh_sticky_geometry
+      return unless refresh_cells # the live cells at the new lines (and any newly-exposed cells made)
+      # The resize move (ResizeShift) is single-boundary by construction, so this path forgoes it and repaints:
+      # a deliberate cost, and the reason it must not reach for `can_shift`. (The sticky chrome is the layout's:
+      # fit_cell_to_content laid the matrix out when the lines moved it.)
       mark_needs_clear_and_render_all_layers
-      mark_ruler_widgets_dirty_for_axis
 
       # AFTER the cells have been re-laid-out at their new sizes — and this is the site that
-      # matters most. The key wrappers snap too, but they run while `fit_cell_to_content` has only
-      # set @fit_pending: the cell is still its OLD size there, so the caret looks safely inside it
-      # and nothing scrolls. Then the cell grows here, the caret ends up hundreds of pixels below
-      # the viewport, and without this call it stays there (field report: a 865px cell in a 402px
+      # matters most. The key wrappers snap too, but they run while the fit is in flight: the
+      # cell is still its OLD size there, so the caret looks safely inside it and nothing
+      # scrolls. Then the cell grows here, the caret ends up hundreds of pixels below the
+      # viewport, and without this call it stays there (field report: a 865px cell in a 402px
       # matrix, caret at y=845, scroll offset 0).
       snap_to_caret
     end
 
-    # Ruler invalidation without consulting `resize_axis` — this path never sets it, and
-    # `mark_ruler_widgets_dirty` asserts on it precisely so that no non-gesture caller sneaks in.
-    private def mark_ruler_widgets_dirty_for_axis : Nil
-      @col_ruler_widget.try &.invalidate_primitive_cache
-      @row_ruler_widget.try &.invalidate_primitive_cache
-      @corner_ruler_widget.try &.invalidate_primitive_cache
-      @corner_row_strip_widget.try &.invalidate_primitive_cache
+    # Every ruler re-derives: for what they read that is no Source - the viewport's extent (draw_labels' band_hi).
+    # A line size or count is one (row_dims_rev / col_dims_rev), and so is the scroll (ruler_scroll_x / _y).
+    private def mark_rulers_dirty : Nil
+      each_chrome { |widget, _, role| widget.try &.invalidate_primitive_cache if role <= RULER_ROLES }
     end
 
     # Content pixels -> frame-height units, rounded UP. The painted box is
@@ -1228,17 +1452,15 @@ module CrymbleUI
       # extents there. Refreshing them here as well would pay for `update_visible_cells` twice per
       # call — O(n) each, so a caller sizing every row would make it quadratic. The full refresh is
       # for the paths that change a size with NO layout behind them.
-      invalidate_dimension_caches
-      @force_cell_update = true
-      mark_needs_layout
+      invalidate_dimension_caches(cols: false) # the cells made again too (it drops @last_visible_key)
+      commit_line_sizes
     end
 
     # Set custom column width (in frame_height multiples)
     def col_width(col : Int32, width : Float64)
       @col_widths[col] = width
-      invalidate_dimension_caches # caches only — see row_height
-      @force_cell_update = true
-      mark_needs_layout
+      invalidate_dimension_caches(rows: false) # caches only — see row_height
+      commit_line_sizes
     end
 
     # Lightweight drag setters: update size without mark_needs_layout.
@@ -1248,8 +1470,7 @@ module CrymbleUI
       old_px = col_width_pixels(col).to_i32
       @col_widths[col] = width
       @cached_total_width = nil
-      invalidate_dimension_caches
-      @force_cell_update = true
+      invalidate_dimension_caches(rows: false)
       @resize_pending_shift_px += col_width_pixels(col).to_i32 - old_px
     end
 
@@ -1257,8 +1478,7 @@ module CrymbleUI
       old_px = row_height_pixels(row).to_i32
       @row_heights[row] = height
       @cached_total_height = nil
-      invalidate_dimension_caches
-      @force_cell_update = true
+      invalidate_dimension_caches(cols: false)
       @resize_pending_shift_px += row_height_pixels(row).to_i32 - old_px
     end
 
@@ -1288,12 +1508,12 @@ module CrymbleUI
     # any other. Only a grid that genuinely has both kinds gets the exclusion.
     private def sizing_sticky_col_count : Int32
       count = sticky_col_count
-      count < @cols ? count : 0
+      count < @cols.get ? count : 0
     end
 
     private def sizing_sticky_row_count : Int32
       count = sticky_row_count
-      count < @rows ? count : 0
+      count < @rows.get ? count : 0
     end
 
     # Derive sticky count from scroll_order tail.
@@ -1314,19 +1534,6 @@ module CrymbleUI
         end
       end
       count
-    end
-
-    # THE choice between the two sticky passes, in one place: they run either/or per frame, and
-    # which one is picked must not vary by caller — a divergence there is a user-visible jump when
-    # the frame type flips. Three callers had grown their own copy of this if/else.
-    # `cells_destroyed` — a sticky cell went away this frame, so its ink is still on the layer with
-    # nothing obliged to paint over it. It matters only in the reposition branch; see there.
-    private def run_sticky_pass(cells_destroyed : Bool = false) : Nil
-      if sticky_cells_can_use_blit_plan?
-        compute_sticky_blit_plans
-      else
-        reposition_sticky_cells(cells_destroyed)
-      end
     end
 
     # Derive number of sticky rows from row scroll_order (cached to avoid repeated allocation)
@@ -1356,15 +1563,15 @@ module CrymbleUI
     # the sticky extents, the cumulative arrays and every cell position are sums of these, so a band edge and the
     # cells beside it agree however fractional a width is (content-fitted widths are).
     def placed_col_sizes : Array(Int32)
-      @cached_col_sizes ||= (0...@cols).map { |c| col_width_pixels(c).to_i32 }
+      @cached_col_sizes ||= (0...@cols.get).map { |c| col_width_pixels(c).to_i32 }
     end
 
     def placed_row_sizes : Array(Int32)
       @cached_row_sizes ||= begin
         # perf-audit: this O(total rows) rebuild fires on ANY dimension-cache invalidation, including
         # a COLUMN resize (invalidate_dimension_caches clears row sizes too) — visible cells constant.
-        VirtualMatrix.increment_row_cache_rebuild_rows(@rows)
-        (0...@rows).map { |r| row_height_pixels(r).to_i32 }
+        Counters.row_cache_rebuild_rows &+= @rows.get
+        (0...@rows.get).map { |r| row_height_pixels(r).to_i32 }
       end
     end
 
@@ -1379,10 +1586,10 @@ module CrymbleUI
 
     # The whole scroll the grid PAINTS with, per axis: the content layer composites at the floor of the scroll
     # (buffer_origin is whole), and the sticky pass moves the headers by the same value - one quantization, which
-    # every position derived from the scroll reads.
+    # every position derived from the scroll reads. Read from the two axis Sources write_scroll derives (tracked and
+    # gated): a node that reads it re-derives on a whole-pixel step only, never on a sub-pixel one.
     def painted_scroll : Vec2
-      s = scroll_offset
-      Vec2.new(PixelSnap.origin(s.x).to_f64, PixelSnap.origin(s.y).to_f64)
+      Vec2.new(@scroll_x.get, @scroll_y.get)
     end
 
     # Where line `i` is laid out (unscrolled), in the matrix's own space: past the ruler, at its placed start.
@@ -1395,7 +1602,7 @@ module CrymbleUI
     end
 
     # Where column `col` is painted, in the matrix's own space: {its left edge, its pitch}. A sticky column holds
-    # still; any other moves by painted_scroll. The one LINE rule - the sticky pass, the blit plan, their checks
+    # still; any other moves by painted_scroll. The one LINE rule - the sticky pass, its check
     # and the cursor band all place a line through it (a merged span is placed by StickyMath.compound_axis, and
     # cells are asked through painted_rect).
     def painted_col(col : Int32) : {Float64, Float64}
@@ -1500,7 +1707,7 @@ module CrymbleUI
 
     # Get bounding box for a cell
     # Non-merged cells return themselves as the bounding box
-    # ONE owner for the ink rule, run once per frame from `run_sticky_pass`.
+    # ONE owner for the ink rule, run once per frame from `pre_render_flush`.
     #
     # Exactly one line straddles the band's leading edge, which is what makes the rule
     # overlap-free and what bounds its cost: only that line's cells carry a band, so only they
@@ -1512,6 +1719,8 @@ module CrymbleUI
     # decides per widget. Leaving them out would make the rule depend on stickiness — a
     # distinction the user cannot see and did not ask for.
     @ink_bands_changed : Bool = false
+    # Instrumentation: flushes whose ink rule (update_ink_regions) found a cell's ink moved - a spec's "no ink moved"
+    class_property ink_changes : Int64 = 0
     # The LINE SPAN a COMPOUND cell names, in screen coordinates — nil for a cell that names a
     # single line, whose region is simply its own box. This is the test for WHICH KIND of region a
     # cell gets, not for whether it is held: both kinds are, differently (PrimitiveBuilder#
@@ -1597,8 +1806,8 @@ module CrymbleUI
         # THE FACT, from the grid: a compound on a sticky COLUMN that is not in a sticky row has
         # its Y box positioned and clipped by StickyMath.compound_axis (sticky_reposition.cr:110),
         # which is what "pinned" means. Derived here rather than recorded by the sticky pass,
-        # because the two passes interleave — `run_sticky_pass` runs both before and after this one
-        # in different frames, so a set filled by it would be a frame stale half the time.
+        # because the sticky pass runs both before and after this one in different frames, so a set filled by it
+        # would be a frame stale half the time.
         pinned = !span.nil? && col < sticky_col_count && row >= sticky_row_count
         region = ink_region_for(!span.nil?, span_top, span_size, box_top, band_lo, band_hi, pinned, hold)
         next if w.ink_region == region
@@ -1612,19 +1821,20 @@ module CrymbleUI
         #
         # Those 6 are the defect this replaces. The test was "outside the band, so it shows nothing
         # and a stale cache cannot be observed" -- true of the SCREEN, false of the CACHE. The
-        # content layer is a viewport cache whose buffer is the viewport plus `cache_extent` on
-        # each side, and `handle_viewport_cache_scroll` BLIT-SHIFTS that buffer on a recenter,
-        # preserving pixels without re-rendering the cells they came from. A cell that left the
-        # band with its ink moved keeps the old pixels, and they come back into view.
+        # content layer's buffer is the viewport plus `cache_extent` on each side, and a scroll inside
+        # it runs no pass (a recenter MOVES it), preserving pixels without re-rendering the cells they
+        # came from. A cell that left the band with its ink moved keeps the old pixels, and they come
+        # back into view.
         #
         # Asking the WIDGET is what makes this affordable: only it knows its content height, and
-        # the answer is one pixel comparison rather than a repaint. `nil` means it cannot say (no
-        # ink yet, or no region), and then the cell is repainted -- the safe direction.
-        moved = w.responds_to?(:ink_moves_under?) ? w.ink_moves_under?(region) : nil
+        # the answer is one pixel comparison rather than a repaint, derived from what it last drew (a
+        # cell that placed no ink answers false). `nil` means it cannot say (no new region), and then
+        # the cell is repainted -- the safe direction.
+        moved = w.ink_moves_under?(region)
         next if moved == false
-        # The transient signal only. Both the blit plan and the layer's per-widget path re-render
-        # on needs_render?, and that render rebuilds the primitives — so the cache never has to be
-        # dropped explicitly, and a dropped cache that nothing repaints is a stranded cell.
+        # The transient signal only: the mark re-derives the primitives and the cell's layer repaints it (its record
+        # sees the new output) - so the cache never has to be dropped explicitly, and a dropped cache that nothing
+        # repaints is a stranded cell.
         w.mark_needs_render
         changed = true
       end
@@ -1639,15 +1849,16 @@ module CrymbleUI
     # row moving, and a changing offset is the rule. It found the resize jump in four seconds
     # after an hour of guessing.
     private def log_placement(lo : Float64, hi : Float64, changed : Bool) : Nil
-      return unless ENV["CRYMBLE_PLACEMENT_LOG"]?
+      return unless Diagnostics.placement_log?
       banded = @active_cells.count { |_, w| w.ink_region }
       STDERR.puts "[place] cells=#{@active_cells.size} banded=#{banded} changed=#{changed} " \
                   "band=#{lo.round(1)}..#{hi.round(1)} vp_h=#{bounds.height.round(1)} " \
-                  "scroll=#{scroll_offset.y.round(1)}"
+                  "scroll=#{@shown_scroll.y.round(1)}"
       # SCREEN y, so these can be compared with what is on the glass: a content cell's bounds are
       # in the scroll view's content space and a sticky cell's are already the screen.
       @active_cells.each do |key, w|
-        texts = w.to_primitives(w.bounds).select(DrawText)
+        # Placed for the log, not drawn: the cell's remembered ink stays what the frame drew
+        texts = PrimitiveBuilder.not_drawing { w.to_primitives(w.bounds) }.select(DrawText)
         next if texts.empty?
         t = texts.first
         next unless key[0] < 3 || texts.size > 1 || t.text.includes?('\n')
@@ -1662,7 +1873,7 @@ module CrymbleUI
       # missing from this log entirely until #88.
       {row_ruler_widget, col_ruler_widget}.each do |rw|
         next unless rw
-        rw.to_primitives(rw.bounds).each do |p|
+        PrimitiveBuilder.not_drawing { rw.to_primitives(rw.bounds) }.each do |p|
           next unless p.is_a?(DrawText)
           next if p.text.empty?
           STDERR.puts "  ruler #{p.text.inspect} screen_ink=#{(rw.absolute_bounds.y + p.position.y).round(1)}"
@@ -1683,11 +1894,6 @@ module CrymbleUI
       get_bounding_box(cell)[0]
     end
 
-    # Check if cell is top-left of its merged region (should render widget)
-    def is_handle_cell?(cell : Tuple(Int32, Int32)) : Bool
-      cell == get_top_left_cell(cell)
-    end
-
     # Dynamic handle cell: first VISIBLE cell of a merged region.
     # When the top-left scrolls out, the first visible row/col takes over.
     # Finds a merged region's first visible constituent via ShiftedSet (O(1) membership).
@@ -1700,8 +1906,8 @@ module CrymbleUI
       min_col = bounding[0][1]
 
       # First visible row/col at or after the bounding box start — O(shifted run)
-      handle_row = Widgets::VirtualMatrix::StickyMath.first_visible_at_or_after(min_row, shifted_rows, @rows)
-      handle_col = Widgets::VirtualMatrix::StickyMath.first_visible_at_or_after(min_col, shifted_cols, @cols)
+      handle_row = Widgets::VirtualMatrix::StickyMath.first_visible_at_or_after(min_row, shifted_rows, @rows.get)
+      handle_col = Widgets::VirtualMatrix::StickyMath.first_visible_at_or_after(min_col, shifted_cols, @cols.get)
 
       # -1 means no visible element at or after this index
       return nil if handle_row == -1 || handle_col == -1
@@ -1714,6 +1920,40 @@ module CrymbleUI
       {handle_row, handle_col}
     end
 
+    # The key the widget showing `cell` lives under in @active_cells (MATRIX_LAWS, "Cells"): the cell itself; a sticky
+    # merge's top-left (its permanent key); a content merge's dynamic handle - its first constituent not scrolled out,
+    # by the shifted rows and columns `shifted` (default: those the current keys were made with). Nil when no part of a
+    # content merge is visible, or there are no keys. O(the shifted run inside the box), never a scan of the cells.
+    private def widget_key(cell : Tuple(Int32, Int32),
+                           shifted : {ShiftedSet, ShiftedSet}? = @keyed_shifted) : Tuple(Int32, Int32)?
+      bounding = get_bounding_box(cell)
+      return cell if bounding[0] == bounding[1]
+      return bounding[0] if bounding[0][0] < sticky_row_count || bounding[0][1] < sticky_col_count
+      shifted.try { |(rows, cols)| dynamic_handle_cell(cell, rows, cols) }
+    end
+
+    # Whether `widget` lies in one of the cells in view (Widget#holds_cell?: the keyboard reaches it through this grid)
+    def holds_cell?(widget : Widget) : Bool
+      return false unless node = widget.find_ancestor(self_too: true, &.parent.same?(self))
+      @active_cells.each_value.any?(&.same?(node))
+    end
+
+    # The widget that shows `cell` - any constituent of a merged cell names it. Nil when none is instantiated.
+    def widget_showing(cell : Tuple(Int32, Int32)) : Widget?
+      widget_key(cell).try { |key| @active_cells[key]? }
+    end
+
+    # A cell's rank among this grid's own (Widget#tree_place: tree order) is its place in the grid - row, then column -
+    # not its index in the list, which is the order cells came into view (a row scrolled out and back would go last):
+    # after the chrome and an unlisted child, as many as the cells in view before it (no row x column product: no
+    # overflow). O(cells in view), asked only for a chord two widgets of one context show.
+    protected def rank_of(child : Widget) : Int32
+      @active_cells.each do |key, cell|
+        return @children.size + 1 + @active_cells.count { |other, _| other < key } if cell.same?(child)
+      end
+      super
+    end
+
     # Check if cell is the dynamic handle of its merged region
     def is_dynamic_handle_cell?(cell : Tuple(Int32, Int32),
                                 shifted_rows : ShiftedSet,
@@ -1721,31 +1961,13 @@ module CrymbleUI
       cell == dynamic_handle_cell(cell, shifted_rows, shifted_cols)
     end
 
-    # Get cell at a given row/col (returns top-left for merged cells)
-    def cell_at_point(cell : Tuple(Int32, Int32)) : Tuple(Int32, Int32)
-      get_top_left_cell(cell)
-    end
-
-    # Check if a cell is "cursored" (cursor is within its bounding box)
-    def is_cell_cursored?(cell : Tuple(Int32, Int32)) : Bool
-      bounding = get_bounding_box(cell)
-      row_range = bounding[0][0]..bounding[1][0]
-      col_range = bounding[0][1]..bounding[1][1]
-      rc = cursor_rc
-      row_range.includes?(rc[0]) && col_range.includes?(rc[1])
-    end
-
     # === CELL ACCESSORS ===
-
-    def active_cell_count : Int32
-      @active_cells.size
-    end
 
     # Expose active_cells for testing (read-only)
     # A matrix scrolls its CONTENT cells as a ScrollView does its content: they keep their laid-out bounds and
     # their layer composites shifted - which is why a cell editor's popup opened at the unscrolled place until
     # this existed (Wolfgang, double-click on a horizontally scrolled grid). Its STICKY cells it moves itself:
-    # sticky_reposition (and the blit plan's mirror) rewrites their bounds screen-relative on every scroll, and
+    # sticky_reposition rewrites their bounds screen-relative on every scroll, and
     # their layers composite unshifted, so they are painted AT their bounds and shift by nothing - the rulers too
     # (fixed bands that draw their numbers shifted inside). Subtracting the scroll there as well placed every
     # header's dropdown and ghost a scroll away. Their bounds lag a scroll until that pass - and
@@ -1754,7 +1976,7 @@ module CrymbleUI
     # render_layer is not painted by this matrix at all (its inner ScrollView, its overlays).
     def paint_shift_for(child : Widget) : Vec2
       return Vec2.zero unless layer = child.render_layer
-      layer.same?(@content_layer) ? scroll_offset : Vec2.zero
+      layer.same?(@content_layer) ? @shown_scroll : Vec2.zero
     end
 
     # A cell shows within the layer that paints it (the content viewport, or the sticky band / corner it sits
@@ -1765,42 +1987,55 @@ module CrymbleUI
       child.painting_layer.try(&.bounds)
     end
 
-    def active_cells : Hash(Tuple(Int32, Int32), Widget)
-      @active_cells
+    # An ancestor's collapse (a TreeNode section closing) zeros this grid and its cells DIRECTLY, without its
+    # perform_layout, so on re-expand the visible-index key is unchanged and update_visible_cells' early exit would
+    # leave the cells at 0×0 - a blank body. The next update re-runs the creation loop, which re-lays-out every
+    # zeroed cell. (A cell of zero size is otherwise legal - a 0-height row - so the cells' sizes cannot tell.)
+    def zero_bounds!
+      super
+      note_cells_placed # the cells were zeroed with it
+      @last_visible_key = nil
+      {% if flag?(:cache_validation) %} @placed_for = nil {% end %} # the cells were moved behind the sticky pass, rightly
     end
 
-    # Clear (release) widget_backend and background_backend for the cells standing on the CONTENT layer.
-    # Called by layer_renderer's handle_viewport_cache_scroll on full recenter (no overlap).
-    # Without this, the fast-path (cached blit) would blit OLD content
-    # rendered at OLD buffer_origin positions after the buffer recenters. A sticky cell stands on a band the
-    # recenter did not touch: its texture is still good, and a pending blit plan still names it.
-    def clear_all_widget_backends
-      @active_cells.each do |_key, widget|
-        next unless widget.render_layer.same?(content_layer)
-        widget.widget_backend = nil
-        widget.background_backend = nil
+    # A cell pairs with its entry of the pass before by what it stands for, on the content layer and on the sticky
+    # bands (the chrome ScrollView asks here): the {row, col} of its merged region's top-left (@damage_keys), bit 63
+    # set so it never meets an index key; a chrome widget (a ruler on a band, an overlay on its layer) by its role
+    # (chrome_role_key, bit 62). O(1); any other widget (none is expected) falls back to its index (that fallback is a
+    # contract gap of its own, not counted).
+    def damage_key(child : Widget, index : Int32) : UInt64
+      @damage_keys[child]? || chrome_role_key(child) || super
+    end
+
+    # The key namespace of the matrix's chrome (the rulers and the overlays): never a cell's (bit 63) nor an index
+    RULER_KEY_BIT = 1_u64 << 62
+
+    # A chrome widget's key - its role, so a rebuild's new ruler meets the one it replaces - or nil
+    private def chrome_role_key(child : Widget) : UInt64?
+      each_chrome { |widget, _, role| return RULER_KEY_BIT | role.to_u64 if child.same?(widget) }
+      nil
+    end
+
+    # The scroll the sticky bands' cells are painted at, per band: its axis of painted_scroll - the row band moves in
+    # x, the column band in y, the corner not at all (and nothing else this matrix fills does). The chrome
+    # ScrollView, the bands' owner, asks here; a band's pass SLIDES its buffer by the change (LayerRenderer#render_damage).
+    def painted_scroll_for(layer : Layer) : {Int32, Int32}
+      return super unless sv = @content_scroll_view
+      if layer.same?(sv.sticky_row_layer)
+        {PixelSnap.whole(painted_scroll.x, "painted_scroll.x"), 0}
+      elsif layer.same?(sv.sticky_col_layer)
+        {0, PixelSnap.whole(painted_scroll.y, "painted_scroll.y")}
+      else
+        super
       end
     end
 
-    # Prepare for blit-shift recenter (overlap exists).
-    # DON'T touch widget_backend or background_backend — overlap cells keep valid caches
-    # and pass the fast path (cheap blit, no re-render). Background content (solid bg_color)
-    # is position-independent, so old background stays valid after buffer shift.
-    # Only force cell update so edge cells for the newly exposed strip get created.
-    def prepare_backends_for_blit_shift(layer : Layer)
-      @force_cell_update = true
+    private def damage_key_for(row : Int32, col : Int32) : UInt64
+      (1_u64 << 63) | (row.to_u64 << 32) | col.to_u64
     end
 
-    def visible_cell_indices : NamedTuple(rows: Array(Int32), cols: Array(Int32))
-      {rows: @visible_rows, cols: @visible_cols}
-    end
-
-    # Where a cell's box is painted, in the matrix's absolute space - a test helper, asked of the placed cells
-    # (painted_rect, the cell rect without the gap). Raises for a cell nothing of which is painted.
-    def cell_screen_position(row : Int32, col : Int32) : Vec2
-      rect = painted_rect(get_bounding_box({row, col}), pitch: false) ||
-             raise "cell (#{row}, #{col}) is not painted - nothing of it is on screen"
-      absolute_bounds.position + rect.position
+    def active_cells : Hash(Tuple(Int32, Int32), Widget)
+      @active_cells
     end
 
     # === ADAPTER METHODS ===
@@ -1817,10 +2052,12 @@ module CrymbleUI
         on_all: ->{
           @pending_invalidate_all = true
           # Clear proxy focus immediately — cell widgets will be destroyed during
-          # flush_invalidate_all. Without this, @proxy_focused_widget points to a
+          # flush_invalidate_all. Without this, the proxy edit points to a
           # dead widget between invalidation and next render.
           clear_proxy_focus
-          mark_needs_layout
+          # A render, not a layout: the flush lays the matrix out itself when the reload moved its lines
+          # (lay_out_moved_lines) - a layout before it would run on the lines the reload replaces
+          mark_needs_render
           # Rows, columns and the edit proxy are stale until the flush: input queued behind this
           # announce must wait for that frame (EventBatch), and that frame must apply it even if this
           # grid does not paint (App#finish_frame).
@@ -1828,18 +2065,6 @@ module CrymbleUI
           nil
         }
       )
-    end
-
-    # === CURSOR AND NAVIGATION ===
-
-    # Check if row is highlighted (cursor is in this row)
-    def is_row_highlighted?(row : Int32) : Bool
-      cursor_rc[0] == row
-    end
-
-    # Check if column is highlighted (cursor is in this column)
-    def is_col_highlighted?(col : Int32) : Bool
-      cursor_rc[1] == col
     end
 
     # === LAYER ACCESSORS ===
@@ -1869,17 +2094,17 @@ module CrymbleUI
       @drag_overlay_layer.try { |l| yield l }
     end
 
-    # Pull-based layer bounds: content and cursor overlay use effective content size.
-    # A shrink_to_content matrix has FIXED-width content, so during an ancestor
-    # resize it clips to the ancestor's live content rectangle — it shrinks only
-    # once the edge reaches it (not by the ancestor's whole delta), and the
-    # intersection is shrink-only and never negative. A full-size matrix (the
-    # main grid) reflows with the panel, so it keeps the delta-based clip.
+    # Pull-based layer bounds: the content and the overlays stand on the cells' area - the matrix's box less the bars'
+    # room - at the matrix's place. The area is its layout's (perform_layout: effective_content_size), derived once
+    # there, never per pull: every change of what it is derived from lays the matrix out - its box, the lines
+    # (lay_out_moved_lines; a fill grid's drag moves land at the release, a content-sized grid's at each move's
+    # commit), the shrink mode (its measure's input).
     def compute_bounds_for_layer(layer : Layer) : Rect
-      abs = absolute_bounds
-      w, h = effective_content_size(bounds.width, bounds.height)
-      Rect.new(abs.x, abs.y, w, h)
+      Rect.new(absolute_bounds.position, @cells_area)
     end
+
+    # The cells' area of the last layout (compute_bounds_for_layer)
+    @cells_area : Size = Size.zero
 
     # content_layer / cursor_overlay_layer accessors are generated by reconcile_property.
 
@@ -1896,22 +2121,34 @@ module CrymbleUI
     # When true, measure() returns the intrinsic size of all cells + rulers
     # instead of filling the parent's constraint. For embedded VMs in a
     # vstack / tree_node where VM shouldn't take over the whole panel.
-    property shrink_to_content : Bool = false
+    reactive_property shrink_to_content : Bool = false
     # Upper bound on VM height — pairs with shrink_to_content. When the
     # intrinsic content height exceeds this cap, VM sizes to the cap and
     # the vertical scrollbar becomes active.
-    property max_height : Float64? = nil
+    reactive_property max_height : Float64? = nil
 
-    def measure(constraints : BoxConstraints) : Size
-      if @shrink_to_content
-        # Intrinsic size matches VM's own total_content_{width,height} so
-        # the internal scroll_view's content_size equals the viewport_size
-        # (no internal scrollbar needed). Mirrors col_width_pixels /
-        # row_height_pixels which add grid_spacing per cell.
+    # The measure's plan: the size and whether the rulers are shown (their room comes off the cells' area). ONE
+    # computation, kept (KeptPlans). A shrink_to_content measure reads the line sizes through their getters, which
+    # read the commit: every path writing the sizes in place commits them once they are final (a release, a setter,
+    # a flush whose lines moved), which tells the matrix.
+    private record MatrixPlan, size : Size, rulers : Bool
+
+    kept_plans plans : MatrixPlan
+
+
+    def perform_measure(constraints : BoxConstraints) : Size
+      @plans.fetch(plan_key(constraints)) { MatrixPlan.new(matrix_size(constraints), show_rulers) }.size
+    end
+
+    private def matrix_size(constraints : BoxConstraints) : Size
+      if shrink_to_content
+        # Intrinsic size: VM's own total_content_{width,height}, the width plus the vertical bar's gutter (so
+        # clip_content_width hands the ScrollView exactly total_content_width), the height capped by max_height and
+        # the parent. Mirrors col_width_pixels / row_height_pixels which add grid_spacing per cell.
         fh = frame_height
         gs = grid_spacing
-        intrinsic_h = ruler_row_height_pixels + @row_heights.sum { |h| gs + h * fh }
-        intrinsic_w = ruler_col_width_pixels + @col_widths.sum { |w| gs + w * fh }
+        intrinsic_h = ruler_row_height_pixels + row_heights.sum { |h| gs + h * fh }
+        intrinsic_w = ruler_col_width_pixels + col_widths.sum { |w| gs + w * fh }
         # Reserve scrollbar-column width so the right-most cell isn't
         # clipped by the internal ScrollView's vertical scrollbar when
         # content overflows vertically. Cheap to always reserve it — the
@@ -1926,7 +2163,7 @@ module CrymbleUI
         # corrupted the authored @col_widths. @col_widths is never mutated here.
         width = constraints.max_width.finite? ? Math.max(0.0, Math.min(intrinsic_w, constraints.max_width)) : intrinsic_w
         # Height: cap at optional max_height AND the parent's constraint.
-        max_h = @max_height
+        max_h = max_height
         capped_h = max_h ? Math.min(intrinsic_h, max_h) : intrinsic_h
         height = constraints.max_height.finite? ? Math.min(capped_h, constraints.max_height) : capped_h
         Size.new(width, height)
@@ -1941,15 +2178,15 @@ module CrymbleUI
     # A virtual grid scrolls, so its content floor is the ruler/header + ONE data row — not the
     # greedy fill its measure returns. (A shrink_to_content VM already sizes to content, so its
     # measure-based default IS its min.) Mirrors row_height_pixels' per-row sizing.
-    def min_intrinsic_height(width : Float64) : Float64
-      return super if @shrink_to_content
+    def perform_min_intrinsic_height(width : Float64) : Float64
+      return super if shrink_to_content
       # ONE DEFAULT ROW, never row 0's actual height. The floor exists so a grid cannot collapse to
       # nothing; reading the real size made it follow CONTENT, and a 60-line value in row 0 then
       # drove the floor to 888px — WindowPanel grows a panel to its content floor, so the Shape got
       # taller instead of scrolling and the matrix's own scrollbar went off-screen with it.
       # A row taller than the viewport is exactly the case that must scroll, not the case that must
       # fit.
-      first_row = @rows > 0 ? grid_spacing + DEFAULT_ROW_HEIGHT * frame_height : 0.0
+      first_row = rows > 0 ? grid_spacing + DEFAULT_ROW_HEIGHT * frame_height : 0.0
       ruler_row_height_pixels + first_row
     end
 
@@ -1957,41 +2194,48 @@ module CrymbleUI
     # — not the greedy fill its measure returns. (A shrink_to_content VM sizes to content → measure IS its
     # min, so defer to super, mirroring the height guard.) No sticky-col reservation (mirrors the height
     # min's no-sticky-row) and no scrollbar reservation, keeping the dual symmetric.
-    def min_intrinsic_width(height : Float64) : Float64
-      return super if @shrink_to_content
+    def perform_min_intrinsic_width(height : Float64) : Float64
+      return super if shrink_to_content
       # The dual, same reason: measured 3414px of floor in a 1400px window from one content-sized
       # first column, which laid the ScrollView out wider than the screen and put its scrollbar
       # where nothing could click it (hit_test returned nil at the visible bottom edge).
-      first_col = @cols > 0 ? grid_spacing + DEFAULT_COLUMN_WIDTH * frame_height : 0.0
+      first_col = cols > 0 ? grid_spacing + DEFAULT_COLUMN_WIDTH * frame_height : 0.0
       ruler_col_width_pixels + first_col
     end
 
     def perform_layout(constraints : BoxConstraints, position : Vec2)
+      {% if flag?(:verify_bounds) || flag?(:cache_validation) %}
+        # One list: an active cell is this matrix's child - another parent taking it (add_child moves it) leaves the
+        # matrix showing a cell it no longer holds
+        @active_cells.each_value do |cell|
+          next if cell.parent.same?(self)
+          raise "an active cell (#{cell.class.name}##{cell.id}) of matrix #{id} has another parent: a cell is shown by one matrix at a time"
+        end
+      {% end %}
       handle_zoom_change
+      committed_line_sizes # the cells are placed by these
       measured = measure(constraints)
+      plan = @plans.for_layout(plan_key(constraints))
       @bounds = Rect.new(position, measured)
 
       content_x = absolute_bounds.x
       content_y = absolute_bounds.y
       full_width = @bounds.width
       full_height = @bounds.height
-      content_width, content_height = effective_content_size(full_width, full_height)
+      lines = line_geometry(measured)
+      @cells_area = lines.cells_area
+      content_width, content_height = @cells_area.width, @cells_area.height
       setup_content_layer(content_x, content_y, content_width, content_height)
-      setup_cursor_overlay_layer(content_x, content_y, content_width, content_height)
-      setup_drag_overlay_layer(content_x, content_y, content_width, content_height)
-      setup_scroll_view(full_width, full_height)
-      sync_scroll_offsets
-      @content_layer.not_nil!.scroll_offset = scroll_offset
+      setup_overlay_layers(Rect.new(content_x, content_y, content_width, content_height))
+      setup_scroll_view(lines)
+      clamp_shown_scroll
+      show_scroll
 
-      # Invalidate sticky layers so rulers re-render at current viewport bounds
-      if sv = @content_scroll_view
-        [sv.sticky_row_layer, sv.sticky_col_layer, sv.sticky_corner_layer].each do |layer|
-          layer.try &.mark_needs_clear_and_render
-        end
-      end
-
-      if show_rulers
-        create_ruler_widgets(@content_scroll_view.not_nil!)
+      # No band is marked here: a band repaints what its widgets change (a cell placed or re-derived, a ruler whose
+      # axis moved - its record), and a resize of it damages what the resize exposed (LayerRenderer#prepare_layers)
+      # - so a layout that moves nothing in a band repaints none.
+      place_chrome(plan.rulers)
+      if plan.rulers
         # A RULER NUMBER IS PLACED AGAINST THE VIEWPORT'S EXTENT (ruler_widget.cr, draw_labels),
         # so a size change moves it — and marking the sticky layers above does NOT achieve that,
         # whatever its comment says: a layer re-renders from the widgets' CACHED primitives, which
@@ -2005,12 +2249,12 @@ module CrymbleUI
         # Guarded on the size actually changing, because this runs on every layout.
         if @last_ruler_viewport != {full_width, full_height}
           @last_ruler_viewport = {full_width, full_height}
-          mark_ruler_widgets_dirty_for_axis
+          mark_rulers_dirty
         end
       end
 
-      update_visible_cells(content_width, content_height)
-      clamp_cursor
+      update_visible_cells
+      @laid_out_on = lines
     end
 
     # Detect zoom change → scale scroll offset proportionally and invalidate all caches.
@@ -2019,7 +2263,8 @@ module CrymbleUI
       return if @last_zoom_factor == current_zoom
 
       zoom_ratio = current_zoom / @last_zoom_factor
-      @scroll_offset.set(Vec2.new(scroll_offset.x * zoom_ratio, scroll_offset.y * zoom_ratio))
+      @shown_scroll = Vec2.new(@shown_scroll.x * zoom_ratio, @shown_scroll.y * zoom_ratio)
+      write_scroll(@shown_scroll)
       @last_zoom_factor = current_zoom
       # Content sizes do not simply scale: a cell's text scales with zoom but its padding and
       # border do not, so sizes computed at the old zoom no longer fit the content at the new
@@ -2028,29 +2273,18 @@ module CrymbleUI
       invalidate_dimension_caches
       @cached_total_width = nil
       @cached_total_height = nil
-      @force_cell_update = true
 
       # Detach all active cells (sizes changed, need recreation at new dimensions)
       destroy_active_cells
       @layer_widgets_need_sync = true
-
-      # Clear layer backends to erase old pixels rendered at previous zoom's cell sizes
-      @content_layer.try(&.mark_needs_clear_and_render)
-      if sv = @content_scroll_view
-        sv.sticky_row_layer.try(&.mark_needs_clear_and_render)
-        sv.sticky_col_layer.try(&.mark_needs_clear_and_render)
-        sv.sticky_corner_layer.try(&.mark_needs_clear_and_render)
-      end
-      # No buffer_origin pin — needs_clear above makes render_layer recompute it via
-      # recenter_origin! next frame; a raw Vec2.zero write would have been clobbered anyway.
+      # The old zoom's pixels are not this matrix's to clear: every zoom runs LayerRenderer#invalidate_all_rendering
+      # before this layout, which drops every in-tree layer's buffer and record (overlays and sticky bands too), so
+      # each repaints whole.
     end
 
     # Create or update the content layer (viewport-cached, scrollable cell content).
     private def setup_content_layer(x : Float64, y : Float64, w : Float64, h : Float64)
       content_bounds = Rect.new(x, y, w, h)
-      {% if flag?(:DEBUG_BLIT) %}
-        is_new = @content_layer.nil?
-      {% end %}
       @content_layer ||= Layer.new(
         "matrix_content_#{id}",
         content_bounds,
@@ -2058,363 +2292,172 @@ module CrymbleUI
         background_color: content_background_color, # getter (live); pull-based layer keeps it fresh
         owner_widget: self
       )
-      {% if flag?(:DEBUG_BLIT) %}
-        if is_new
-          File.open("/tmp/blit_trace.log", "a") do |f|
-            f.puts ">>> NEW CONTENT LAYER CREATED (scroll=#{scroll_offset.x.round(1)},#{scroll_offset.y.round(1)}) active_cells=#{@active_cells.size}"
-          end
-        end
-      {% end %}
       @content_layer.not_nil!.background_color = content_background_color # cached fallback; pull keeps it live
       @content_layer.not_nil!.viewport_cache = true
-      # This layer repairs its own geometry, so it opts out of the clear note_position_change does
-      # for a moved widget: mark_needs_resize_shift below TRANSLATES the buffer past the resized
-      # line instead, keeping viewport culling and the per-slot skip on. Declared here rather than
-      # inferred from viewport_cache, because being a viewport cache is not what provides the
-      # repair — these two call sites are, and a plain ScrollView has neither.
-      @content_layer.not_nil!.owns_geometry_repair = true
-      @content_layer.not_nil!.tiled_cells = true # grid of tiling cells → eligible for direct-to-layer render
       @content_layer.not_nil!.cache_extent = CACHE_EXTENT
-      @content_layer.not_nil!.scroll_offset = scroll_offset
+      @content_layer.not_nil!.scroll_offset = @shown_scroll
     end
 
-    # Create or update the cursor overlay layer (non-scrolling highlight bands).
-    private def setup_cursor_overlay_layer(x : Float64, y : Float64, w : Float64, h : Float64)
-      overlay_bounds = Rect.new(x, y, w, h)
-      @cursor_overlay_layer ||= Layer.new(
-        "cursor_overlay_#{id}",
-        overlay_bounds,
-        z_index: CURSOR_OVERLAY_Z,
-        background_color: Color.new(0, 0, 0, 0),
-        owner_widget: self
-      )
-      # CursorOverlayWidget is CachePolicy::Never and only paints its current highlight region, so on
-      # a grow (e.g. a sibling section above collapsed → the matrix gained height) the newly-exposed
-      # area keeps the old (smaller) band → the column cursor stops short of the last row. Declare
-      # clear_on_grow; the renderer's size-change handler clears the layer on a grow — a generic
-      # mechanism, not a per-widget guard.
-      @cursor_overlay_layer.not_nil!.clear_on_grow = true
-      @cursor_overlay_layer.not_nil!.blend_mode = @cursor_highlight_delta >= 0 ? BlendMode::Additive : BlendMode::Subtractive
-      @cursor_overlay_layer.not_nil!.skip_rebuild_clear = true
+    # The overlay layers, non-scrolling over the cells' area, each the layer of one overlay widget (each_chrome): the
+    # cursor's (its highlight bands; its blend is pulled, compute_blend_for_layer) and the drag decals'. The decals are
+    # kept apart from the bands because they need Normal blend: the band layer flips to Subtractive in a light theme,
+    # which would invert the fixed salmon decal into teal-green. Each layer repaints damage like every other: a grow (a
+    # sibling section above collapsed) re-lays its one widget out to the new size (place_chrome), which touches its
+    # node - the overlay reaches the new area.
+    private def setup_overlay_layers(area : Rect) : Nil
+      @cursor_overlay_layer ||= Layer.new("cursor_overlay_#{id}", area, z_index: CURSOR_OVERLAY_Z,
+        background_color: Color.new(0, 0, 0, 0), owner_widget: self)
+      drag = @drag_overlay_layer ||= Layer.new("drag_overlay_#{id}", area, z_index: DRAG_OVERLAY_Z,
+        background_color: Color.new(0, 0, 0, 0), owner_widget: self)
+      drag.blend_mode = BlendMode::Normal
+      drag.opacity = DRAG_OVERLAY_OPACITY
+    end
 
-      # Create/register cursor overlay widget at layer-local origin (0,0)
-      overlay_layer = @cursor_overlay_layer.not_nil!
-      unless @cursor_overlay_widget
-        cow = CursorOverlayWidget.new(self)
-        cow.parent = self
-        overlay_constraints = BoxConstraints.tight(Size.new(overlay_bounds.width, overlay_bounds.height))
-        cow.layout(overlay_constraints, Vec2.zero)
-        overlay_layer.widgets << cow
-        @cursor_overlay_widget = cow
-      else
-        cow = @cursor_overlay_widget.not_nil!
-        overlay_constraints = BoxConstraints.tight(Size.new(overlay_bounds.width, overlay_bounds.height))
-        cow.layout(overlay_constraints, Vec2.zero)
+    # THE MATRIX'S CHROME, one row per widget - {widget, band, role}: the rulers on the chrome view's sticky bands (the
+    # column ruler on the row band, the row ruler on the column band, the corner ruler and the corner row strip below
+    # it on the corner), then the overlays, each the one widget of its overlay layer. A widget's role is its row: its
+    # pairing key (chrome_role_key); the first RULER_ROLES rows are the rulers. Each one's size and position are
+    # place_chrome's. Band membership (join_chrome_bands), the role keys and the rulers' dirty marks iterate it.
+    private def each_chrome(&) : Nil
+      sv = @content_scroll_view
+      yield @col_ruler_widget, sv.try(&.sticky_row_layer), 1
+      yield @row_ruler_widget, sv.try(&.sticky_col_layer), 2
+      yield @corner_ruler_widget, sv.try(&.sticky_corner_layer), 3
+      yield @corner_row_strip_widget, sv.try(&.sticky_corner_layer), 4
+      yield @cursor_overlay_widget, @cursor_overlay_layer, 5
+      yield @drag_overlay_widget, @drag_overlay_layer, 6
+    end
+
+    private RULER_ROLES = 4
+
+    # Each chrome widget laid out (made first, once its band is there) to its size at its position - each overlay over
+    # the cells' area, the rulers along the bands while the plan shows them - then on its band
+    private def place_chrome(rulers : Bool) : Nil
+      area = @cells_area
+      @cursor_overlay_widget = lay_chrome(@cursor_overlay_widget, @cursor_overlay_layer, area) { CursorOverlayWidget.new(self) }
+      @drag_overlay_widget = lay_chrome(@drag_overlay_widget, @drag_overlay_layer, area) { DragOverlayWidget.new(self) }
+      if rulers && (sv = @content_scroll_view)
+        ruler_h, ruler_w = ruler_row_height_pixels, ruler_col_width_pixels
+        @col_ruler_widget = lay_chrome(@col_ruler_widget, sv.sticky_row_layer, Size.new(area.width, ruler_h)) do
+          ColumnRulerWidget.new(self)
+        end
+        @row_ruler_widget = lay_chrome(@row_ruler_widget, sv.sticky_col_layer, Size.new(ruler_w, area.height)) do
+          RowRulerWidget.new(self)
+        end
+        if corner = sv.sticky_corner_layer # the corner ruler covers the ruler corner and the pinned columns' headers
+          @corner_ruler_widget = lay_chrome(@corner_ruler_widget, corner,
+            Size.new(ruler_w + sticky_col_width_pixels, ruler_h)) { CornerRulerWidget.new(self) }
+          @corner_row_strip_widget = lay_chrome(@corner_row_strip_widget, corner,
+            Size.new(ruler_w, sticky_row_height_pixels), Vec2.new(0.0, ruler_h)) { CornerRowStripWidget.new(self) }
+        end
       end
+      # Each on its band and routed to it now - not only when cells sync: a grid with no cell to sync (no columns)
+      # still scrolls its row ruler
+      join_chrome_bands
     end
 
-    # Create or update the drag overlay layer — the cell drag source/target
-    # decals. Kept separate from the cursor band overlay because it needs Normal
-    # blend: the band layer flips to Subtractive in a light theme, which would
-    # invert the fixed salmon decal into teal-green. Mirrors the cursor overlay
-    # otherwise (non-scrolling, CachePolicy::Never widget, clear_on_grow).
-    private def setup_drag_overlay_layer(x : Float64, y : Float64, w : Float64, h : Float64)
-      overlay_bounds = Rect.new(x, y, w, h)
-      @drag_overlay_layer ||= Layer.new(
-        "drag_overlay_#{id}",
-        overlay_bounds,
-        z_index: DRAG_OVERLAY_Z,
-        background_color: Color.new(0, 0, 0, 0),
-        owner_widget: self
-      )
-      @drag_overlay_layer.not_nil!.clear_on_grow = true
-      @drag_overlay_layer.not_nil!.blend_mode = BlendMode::Normal
-      @drag_overlay_layer.not_nil!.opacity = DRAG_OVERLAY_OPACITY
-      @drag_overlay_layer.not_nil!.skip_rebuild_clear = true
+    # One chrome widget: made once its band is there (linked; it joins the band in join_chrome_bands), laid out tight
+    private def lay_chrome(widget : W?, band : Layer?, size : Size, at : Vec2 = Vec2.zero, & : -> W) : W? forall W
+      return widget unless band
+      w = widget || yield.tap { |made| link_unlisted(made) }
+      w.layout(BoxConstraints.tight(size), at)
+      w
+    end
 
-      drag_layer = @drag_overlay_layer.not_nil!
-      unless @drag_overlay_widget
-        dow = DragOverlayWidget.new(self)
-        dow.parent = self
-        constraints = BoxConstraints.tight(Size.new(overlay_bounds.width, overlay_bounds.height))
-        dow.layout(constraints, Vec2.zero)
-        drag_layer.widgets << dow
-        @drag_overlay_widget = dow
-      else
-        dow = @drag_overlay_widget.not_nil!
-        constraints = BoxConstraints.tight(Size.new(overlay_bounds.width, overlay_bounds.height))
-        dow.layout(constraints, Vec2.zero)
+    # Each chrome widget on its band (after a cell sync cleared the band lists, or once made), the rulers while shown.
+    # Idempotent. render_layer routes a widget's invalidation (its Dynamic node's on_dirty enqueue) to its band: its
+    # parent is the matrix, so propagate_to_layer would otherwise mark the wrong layer. Re-set here, not only when
+    # made, so it tracks the current band across rebuilds.
+    private def join_chrome_bands : Nil
+      rulers = show_rulers
+      each_chrome do |widget, band, role|
+        next unless (w = widget) && (b = band) && (role > RULER_ROLES || rulers)
+        b.widgets << w unless b.widgets.includes?(w)
+        w.render_layer = b
       end
     end
 
     # Create/configure ScrollView for scrollbar chrome and sticky layer support.
-    private def setup_scroll_view(full_width : Float64, full_height : Float64)
-      scroll_view = @content_scroll_view ||= ScrollView.new(ScrollDirection::Both, id: "#{id}_scrollview").tap(&.hands_wheel_on = true)
-      scroll_view.parent = self
-      @children << scroll_view unless @children.includes?(scroll_view)
+    # The chrome ScrollView: made in one place (the same id, so a rebuild's child reconcile pairs it with its
+    # predecessor), behind the guard (its two callers: copy_state_from - whose auto_copy runs twice - and
+    # setup_scroll_view)
+    private def chrome_scroll_view : ScrollView
+      @content_scroll_view ||= ScrollView.new(ScrollDirection::Both, id: "#{id}_scrollview").tap(&.hands_wheel_on = true)
+    end
 
-      scroll_view.on_scroll_changed do |new_offset|
-        sync_from_scroll_view(new_offset)
-      end
+    # The chrome view laid out over the matrix's box, by what the layout derived from the lines
+    private def setup_scroll_view(lines : LineGeometry)
+      scroll_view = chrome_scroll_view
+      adopt(scroll_view) unless scroll_view.parent.same?(self) # every layout: never reorder its own chrome
 
-      scroll_view.viewport_size = Size.new(full_width, full_height)
-      # When clipping horizontally, pin the scroll content width to the viewport
-      # so no horizontal scrollbar appears and the overflow is simply clipped.
-      content_w = horizontal_clip? ? full_width : total_content_width
-      scroll_view.content_size = Size.new(content_w, total_content_height)
+      scroll_view.viewport_size = lines.size
+      scroll_view.content_size = lines.content
 
       # Sticky layer config (include ruler space for ruler widgets)
-      scroll_view.sticky_rows = sticky_row_count
-      scroll_view.sticky_cols = sticky_col_count
-      scroll_view.sticky_row_height = sticky_row_height_pixels + ruler_row_height_pixels
-      scroll_view.sticky_col_width = sticky_col_width_pixels + ruler_col_width_pixels
+      scroll_view.sticky_row_height = lines.sticky_height
+      scroll_view.sticky_col_width = lines.sticky_width
       scroll_view.sticky_background_color = @content_background_color
 
-      scroll_constraints = BoxConstraints.tight(Size.new(full_width, full_height))
+      scroll_constraints = BoxConstraints.tight(lines.size)
       scroll_view.layout(scroll_constraints, Vec2.new(0.0, 0.0))
     end
 
-    # Bi-directional scroll offset sync between VirtualMatrix and ScrollView.
-    # Clamps to valid range, then pushes or pulls depending on which side changed.
-    private def sync_scroll_offsets
-      scroll_view = @content_scroll_view.not_nil!
-
-      # Same reason as in refresh_after_size_change: mid-re-measure the grid is at its default
-      # size, and clamping against that maximum (zero) would throw away where the user was.
+    # The shown scroll's range against this geometry (a shrink strands it past the end), written back to the view -
+    # not while a re-measure is queued: mid-re-measure the grid is at its default size, and a maximum of zero would
+    # throw away where the user was
+    private def clamp_shown_scroll : Nil
       return if remeasure_pending?
-      # Clamp scroll offset to valid range after resize
-      clamped_x = scroll_offset.x.clamp(0.0, max_content_scroll_x)
-      clamped_y = scroll_offset.y.clamp(0.0, max_content_scroll_y)
-      if clamped_x != scroll_offset.x || clamped_y != scroll_offset.y
-        @scroll_offset.set(Vec2.new(clamped_x, clamped_y))
-      end
-
-      if scroll_offset != @last_synced_scroll_offset
-        # VirtualMatrix changed → push to ScrollView
-        scroll_view.set_scroll_offset_for_sync(scroll_offset)
-      elsif scroll_view.scroll_offset != @last_synced_scroll_offset
-        # ScrollView changed (scrollbar interaction) → pull from ScrollView
-        @scroll_offset.set(scroll_view.scroll_offset)
-      end
-      @last_synced_scroll_offset = scroll_offset
+      clamped = clamped_scroll(@shown_scroll)
+      return if clamped == @shown_scroll
+      @shown_scroll = clamped
+      write_scroll(clamped)
     end
 
-    # Create ruler widgets on sticky layers (called from perform_layout)
-    private def create_ruler_widgets(scroll_view : ScrollView)
-      ruler_h = ruler_row_height_pixels
-      ruler_w = ruler_col_width_pixels
-      content_w = @content_layer.try(&.bounds.width) || bounds.width
-      content_h = @content_layer.try(&.bounds.height) || bounds.height
-
-      # Column ruler on sticky_row_layer
-      if row_layer = scroll_view.sticky_row_layer
-        unless @col_ruler_widget
-          crw = ColumnRulerWidget.new(self)
-          crw.parent = self
-          constraints = BoxConstraints.tight(Size.new(content_w, ruler_h))
-          crw.layout(constraints, Vec2.zero)
-          row_layer.widgets << crw
-          @col_ruler_widget = crw
-        else
-          crw = @col_ruler_widget.not_nil!
-          constraints = BoxConstraints.tight(Size.new(content_w, ruler_h))
-          crw.layout(constraints, Vec2.zero)
-        end
-      end
-
-      # Row ruler on sticky_col_layer
-      if col_layer = scroll_view.sticky_col_layer
-        unless @row_ruler_widget
-          rrw = RowRulerWidget.new(self)
-          rrw.parent = self
-          constraints = BoxConstraints.tight(Size.new(ruler_w, content_h))
-          rrw.layout(constraints, Vec2.zero)
-          col_layer.widgets << rrw
-          @row_ruler_widget = rrw
-        else
-          rrw = @row_ruler_widget.not_nil!
-          constraints = BoxConstraints.tight(Size.new(ruler_w, content_h))
-          rrw.layout(constraints, Vec2.zero)
-        end
-      end
-
-      # Corner ruler on sticky_corner_layer (covers ruler corner + sticky col headers)
-      if corner_layer = scroll_view.sticky_corner_layer
-        corner_w = ruler_w + sticky_col_width_pixels
-        unless @corner_ruler_widget
-          corner = CornerRulerWidget.new(self)
-          corner.parent = self
-          constraints = BoxConstraints.tight(Size.new(corner_w, ruler_h))
-          corner.layout(constraints, Vec2.zero)
-          corner_layer.widgets << corner
-          @corner_ruler_widget = corner
-        else
-          corner = @corner_ruler_widget.not_nil!
-          constraints = BoxConstraints.tight(Size.new(corner_w, ruler_h))
-          corner.layout(constraints, Vec2.zero)
-        end
-
-        # Corner row strip for sticky row labels (below corner ruler)
-        sticky_row_h = sticky_row_height_pixels
-        unless @corner_row_strip_widget
-          strip = CornerRowStripWidget.new(self)
-          strip.parent = self
-          constraints = BoxConstraints.tight(Size.new(ruler_w, sticky_row_h))
-          strip.layout(constraints, Vec2.new(0.0, ruler_h))
-          corner_layer.widgets << strip
-          @corner_row_strip_widget = strip
-        else
-          strip = @corner_row_strip_widget.not_nil!
-          constraints = BoxConstraints.tight(Size.new(ruler_w, sticky_row_h))
-          strip.layout(constraints, Vec2.new(0.0, ruler_h))
-        end
-      end
+    private def clamped_scroll(offset : Vec2) : Vec2
+      Vec2.new(offset.x.clamp(0.0, max_content_scroll_x), offset.y.clamp(0.0, max_content_scroll_y))
     end
 
-    # Re-add ruler widgets to sticky layers after widget lists are cleared.
-    # Called from update_visible_cells and ensure_layer_widgets_synced.
-    private def add_ruler_widgets_to_layers
-      return unless show_rulers
-      sv = @content_scroll_view
-      return unless sv
-
-      # render_layer routes each ruler's invalidation (the Dynamic node's on_dirty
-      # scroll-auto-capture enqueue) to its STICKY layer — the rulers live on the sticky layers but their
-      # parent is the matrix, so propagate_to_layer would otherwise mark the wrong layer. Re-set here (not
-      # just at creation) so it tracks the current sticky layer across rebuilds.
-      if crw = @col_ruler_widget
-        sv.sticky_row_layer.try do |l|
-          l.widgets << crw unless l.widgets.includes?(crw)
-          crw.render_layer = l
-        end
-      end
-      if rrw = @row_ruler_widget
-        sv.sticky_col_layer.try do |l|
-          l.widgets << rrw unless l.widgets.includes?(rrw)
-          rrw.render_layer = l
-        end
-      end
-      if corner = @corner_ruler_widget
-        sv.sticky_corner_layer.try do |l|
-          l.widgets << corner unless l.widgets.includes?(corner)
-          corner.render_layer = l
-        end
-      end
-      if strip = @corner_row_strip_widget
-        sv.sticky_corner_layer.try do |l|
-          l.widgets << strip unless l.widgets.includes?(strip)
-          strip.render_layer = l
-        end
-      end
+    # The shown scroll: the content layer composites at it, and the rulers' axis Sources follow it (each gated: an
+    # equal value wakes nothing). Nothing else is marked - the matrix paints nothing, its content layer repaints
+    # damage (a scroll inside its buffer is the composite's), and the frame wakes by the layer's scroll_rev. A painted
+    # scroll that moved moves the cell under the pointer (point_to_cell reads it): the frame derives the hover again
+    # (Widget.scroll_version, App#follow_pointer_hover) - served late (pre_render_flush), the derivation is owed.
+    private def show_scroll : Nil
+      offset = @shown_scroll
+      @content_layer.try &.scroll_offset = offset
+      moved_x = @scroll_x.set(PixelSnap.origin(offset.x).to_f64)
+      moved_y = @scroll_y.set(PixelSnap.origin(offset.y).to_f64)
+      Widget.scroll_version &+= 1 if moved_x || moved_y
     end
 
-    # Mark the ruler widgets dirty for a NON-scroll change (column/row resize — sizes aren't Sources, so
-    # the Dynamic rulers' auto-capture doesn't cover them). Scroll is handled by auto-capture now. Marks
-    # the sticky layers directly (belt-and-suspenders with the rulers' render_layer routing).
-    private def mark_ruler_widgets_dirty
-      return unless show_rulers
-      # Column/row SIZES aren't Sources, so the Dynamic ruler nodes don't auto-
-      # invalidate on a resize the way they do on a scroll (scroll_offset IS a
-      # Source, auto-captured in to_primitives). invalidate_primitive_cache
-      # touches each node — regenerating its primitives AND enqueuing it to its
-      # (sticky) layer via on_dirty. Merely marking the layer (mark_needs_render)
-      # would re-blit the STALE cached texture — the ruler-static resize bug.
-      #
-      # Only the RESIZED axis's rulers change — a column resize leaves every row size (the row ruler on
-      # sticky_col_layer + the sticky-row corner strip) untouched, so re-generating them each drag frame
-      # is wasted font work AND (with reposition_sticky_cells' per-layer clear) would needlessly wake
-      # their layer. The corner column/row labels only reposition when a STICKY line is resized. Both
-      # callers are the resize path, so resize_axis is always Col/Row (scroll auto-invalidates via the
-      # scroll_offset Source, never through here) — the else asserts that (see the proof there).
-      case resize_axis
-      when ResizeAxis::Col
-        @col_ruler_widget.try &.invalidate_primitive_cache
-        @corner_ruler_widget.try &.invalidate_primitive_cache if resize_index < sticky_col_count
-      when ResizeAxis::Row
-        @row_ruler_widget.try &.invalidate_primitive_cache
-        @corner_row_strip_widget.try &.invalidate_primitive_cache if resize_index < sticky_row_count
-      else
-        # Unreachable: the flush gate @pending_resize_update is set ONLY inside on_mouse_move's
-        # `resize_axis != None` guard and is cleared before drag-end resets resize_axis; the drag-end
-        # direct call also runs before that reset. So resize_axis is always Col/Row here — a None means
-        # a future caller invoked this off the resize path, which must surface, not silently over-invalidate.
-        raise "mark_ruler_widgets_dirty reached with resize_axis=#{resize_axis} (expected Col or Row)"
-      end
+    # THE serve of the scroll, outside any layout (a writer, pre_render_flush): the view's offset is shown and the
+    # cells at it made
+    private def apply_scroll : Nil
+      @shown_scroll = scroll_offset
+      show_scroll
+      refresh_cells
     end
 
-    # The canonical scroll application. Every scroll-changing path writes scroll_offset
-    # then routes through here, so the application — composite (content layer) → optional ScrollView sync
-    # → spatial recenter (update_visible_cells) → render + cross-layer marks — can never diverge between
-    # paths (the duplicated inline blocks in wheel/snap/sync were the prior kludge). sync_to_sv=false for
-    # the inbound sync_from_scroll_view path: the offset came FROM the ScrollView, so syncing back loops.
-    private def apply_scroll(sync_to_sv : Bool = true) : Nil
-      @last_synced_scroll_offset = scroll_offset
-      if layer = @content_layer
-        layer.scroll_offset = scroll_offset
-      end
-      if sync_to_sv && (sv = @content_scroll_view)
-        sv.set_scroll_offset_for_sync(scroll_offset)
-      end
-      vp_w = @content_layer.try(&.bounds.width) || @bounds.width
-      vp_h = @content_layer.try(&.bounds.height) || @bounds.height
-      update_visible_cells(vp_w, vp_h) if vp_w > 0 && vp_h > 0
-      mark_needs_render
-      # Rulers (Dynamic) auto-capture scroll_offset → their nodes enqueue selectively via on_dirty, so
-      # no mark_ruler_widgets_dirty on scroll. The cursor overlay is Never (flash animation, no node) →
-      # still marked explicitly here; so is a drag decal on show, which moves with its cells.
-      mark_cursor_overlay_dirty
-      mark_drag_overlay_dirty if drag_decal_shown?
-    end
-
-    # Sync scroll offset from ScrollView when the user scrolls via the scrollbar (thumb drag /
-    # track). Called via ScrollView.on_scroll_changed — potentially on EVERY mouse-move event.
-    # DEFERRED (5e2f3ee): apply only the cheap compositing offset now and flag the expensive
-    # cell management for pre_render_flush, so a fast multi-event drag coalesces to ONE update
-    # per frame (for the only scroll position the user sees) instead of backing the event loop
-    # up into a multi-second freeze. The offset came FROM the ScrollView, so don't sync back.
-    # Once-per-frame resize work, deferred from on_mouse_move via @pending_resize_update.
+    # Once-per-frame resize work of a fill grid's drag, deferred from on_mouse_move via @pending_resize_update.
     # Geometry first (sticky/corner depend on the new sizes), then reflow the visible
-    # cells, then invalidate the ruler nodes (sizes aren't Sources — see
-    # mark_ruler_widgets_dirty). Coalesced so a fast drag does this ONCE per frame.
+    # cells (the rulers follow the drag setters' dimension Sources). Coalesced so a fast drag does this ONCE per
+    # frame.
     private def flush_resize_update
-      # The sticky work is the same as every non-gesture path's; the drag's own part is the reflow
-      # and the axis-selective ruler mark below. (The extents are NOT refreshed here: live extents
-      # mid-gesture would make a scrollbar appear under the single-boundary blit-shift, so they land
-      # in the mouse-up layout — see refresh_after_size_change.)
+      # The sticky chrome and the reflow, by hand: a move in flight lays nothing out. (The extents are NOT refreshed
+      # here: live extents mid-gesture would make a scrollbar appear under the single-line resize move, so they land
+      # in the mouse-up layout - the release commits the sizes, commit_line_sizes.)
       refresh_sticky_geometry
-      vp_w = @content_layer.try(&.bounds.width) || bounds.width
-      vp_h = @content_layer.try(&.bounds.height) || bounds.height
-      update_visible_cells(vp_w, vp_h) if vp_w > 0 && vp_h > 0
-      mark_ruler_widgets_dirty
-    end
-
-    private def sync_from_scroll_view(new_offset : Vec2)
-      return if scroll_offset == new_offset
-      @scroll_offset.set(new_offset)
-      @last_synced_scroll_offset = new_offset
-      if layer = @content_layer
-        layer.scroll_offset = new_offset # compositor shifts the cached content immediately
-      end
-      @pending_scroll_update = true      # cell create/destroy deferred to pre_render_flush
-      Widget.app?.try &.register_input_flush(self) # ...or to finish_frame, if this grid does not paint
-      mark_needs_render
-      mark_cursor_overlay_dirty
-      mark_drag_overlay_dirty if drag_decal_shown?
-    end
-
-    # A source or target decal is painted (a scroll must move it; with none, the overlay has nothing to redo).
-    private def drag_decal_shown? : Bool
-      !@drag_target_cell.nil? || (!@drag_source_cell.nil? && !@drag_source_provisional)
+      refresh_cells
     end
 
     # === DEFERRED SCROLL FLUSH ===
 
     # The structural state the next input depends on - which cells exist, and the proxy editor on the
-    # cursor cell - for App#finish_frame, which runs it for a grid that did not paint this frame
-    # (occlusion culling, a closed or hidden panel, an empty viewport). A grid that painted ran both
-    # halves inside pre_render_flush already, so here they are no-ops. The resize flush, content
-    # fitting and the auto-size handover stay with painting: they concern geometry nobody sees while
-    # the grid is covered, and a covered grid cannot be resize-dragged.
+    # cursor cell - for App#finish_frame, which runs it for a grid whose flush did not run this frame (none of its
+    # layers was in the frame: a closed or hidden panel, an empty viewport). A grid whose layers had their turn ran
+    # both halves in pre_render_flush already - before its first layer's gate, covered or not - so here they are
+    # no-ops. The resize flush, content fitting and the auto-size handover stay with pre_render_flush: they concern
+    # geometry nobody sees while the grid is not in the frame.
     def flush_before_input : Bool
       scrolled = flush_scroll
       flush_invalidations || scrolled
@@ -2422,19 +2465,21 @@ module CrymbleUI
 
     # Work still waiting to be applied - what finish_frame is for.
     def input_flush_pending? : Bool
-      @pending_invalidate_all || !@pending_cell_invalidations.empty? || @pending_scroll_update
+      @pending_invalidate_all || !@pending_cell_invalidations.empty? || scroll_pending?
     end
 
-    # Deferred scroll flush (5e2f3ee): sync_from_scroll_view only flagged the change and shifted the
-    # compositor; the expensive cell create/destroy runs here, once per frame - not once per queued
-    # mouse event. An empty viewport keeps the flag for when it has a size. True when it ran a pass.
+    # A scroll not yet served: the view's written by its own gestures (a thumb drag, coalesced to once a frame
+    # here), or the cell update a detach pass asked for (update_visible_cells)
+    private def scroll_pending? : Bool
+      @pending_scroll_update || scroll_offset != @shown_scroll
+    end
+
+    # The pending scroll served, once a frame. An empty viewport keeps it for when it has a size. True when it ran a
+    # pass.
     private def flush_scroll : Bool
-      return false unless @pending_scroll_update
-      vp_w = @content_layer.try(&.bounds.width) || bounds.width
-      vp_h = @content_layer.try(&.bounds.height) || bounds.height
-      return false unless vp_w > 0 && vp_h > 0
+      return false unless scroll_pending? && cells_area?
       @pending_scroll_update = false
-      update_visible_cells(vp_w, vp_h)
+      apply_scroll
       true
     end
 
@@ -2447,15 +2492,15 @@ module CrymbleUI
         @pending_cell_invalidations.clear
         flush_invalidate_all
         # Recreate cells immediately (layout may not run if only mark_needs_render)
-        trigger_update_visible_cells
+        refresh_cells
         # Refresh proxy focus: old cell widgets were destroyed, new ones created.
-        # Without this, @proxy_focused_widget points to a dead widget.
+        # Without this, the proxy edit points to a dead widget.
         update_proxy_focus if focused?
         true
       elsif !@pending_cell_invalidations.empty?
         flush_cell_invalidations
         # Recreate destroyed cells
-        trigger_update_visible_cells
+        refresh_cells
         update_proxy_focus if focused?
         true
       else
@@ -2463,10 +2508,23 @@ module CrymbleUI
       end
     end
 
-    # Called by layer_renderer before collecting widgets for rendering.
+    # The renderer's once-per-frame flush, before the gate of this grid's first layer (LayerRenderer#render_all_layers).
     # Flushes deferred scroll/invalidation updates so cells are created/destroyed once per frame,
-    # not on every mouse event during scrollbar thumb drag.
-    def pre_render_flush
+    # not on every mouse event during scrollbar thumb drag; its marks reach the gates of its layers and bands.
+    #
+    # Work is pending when there is a deferred scroll, resize, invalidation, fit or auto-size; a scroll since its last
+    # run or cells placed since (held ink moves: the ink rule); a band a cell marked in place since its last run (a mark
+    # a covered band keeps is not new work). Without any, it returns at once: an idle grid beside activity
+    # elsewhere, or covered, runs no flush - no adapter start_frame, no cell scan.
+    #
+    # First, before that return, the cursor overlay's two unwritten inputs are polled (poll_overlay_inputs); a poll
+    # that changed one counts as work (the overlay's node is stale: its layer is marked), so the flush returns true.
+    def pre_render_flush : Bool
+      polled = poll_overlay_inputs
+      return polled unless scroll_pending? || @pending_resize_update || @pending_invalidate_all ||
+                          !@pending_cell_invalidations.empty? || @fit_pending || !@auto_size_handover.nil? ||
+                          @auto_size_pending || @placed_since_flush || scroll_offset != @flushed_scroll ||
+                          (band_marks != @flushed_band_marks && sticky_band_marked?)
       # The scroll flush must run BEFORE the change-animation scan below, so that it reads the
       # up-to-date @visible_rows/@visible_cols; the invalidation flush after it (today's order).
       repositioned = flush_scroll
@@ -2515,11 +2573,9 @@ module CrymbleUI
           # settled, instead of leaving the surfaces one frame behind a later correction.
           @row_heights, @col_widths = adapter.get_sizes
           destroy_active_cells
-          @force_cell_update = true
           refresh_after_size_change
-          mark_ruler_widgets_dirty_for_axis
           mark_needs_clear_and_render_all_layers
-          trigger_update_visible_cells
+          refresh_cells
           repositioned = true
           update_proxy_focus if focused?
         end
@@ -2531,41 +2587,16 @@ module CrymbleUI
         # Recreate immediately, for the same reason the invalidation path above does: the cells
         # were torn down, and a frame that only marks needs_render would otherwise leave the
         # matrix with no cells at all until some later layout happened to run.
-        trigger_update_visible_cells
+        refresh_cells
         repositioned = true
         update_proxy_focus if focused?
       end
 
-      # LAST: a sticky cell can need a repaint with nothing scheduling one.
-      #
-      # Sticky layers are not viewport_cache — they are painted ONLY by the two passes below, and
-      # every other route to those passes goes through `update_visible_cells`, i.e. a scroll or a
-      # pending update. A cell whose VISUAL state changed IN PLACE therefore marked itself and was
-      # never repainted: leaving an editor drops its caret (needs_render set, primitive cache
-      # dropped — both verified), but the layer kept the texture it last blitted, one drawn while
-      # the caret was showing. The user cleared it by doing something unrelated — Ctrl+0, a click —
-      # because those run a pass (field report 2026-09-05).
-      #
-      # Runs after every flush above so it sees the settled state, and only when sticky lines exist
-      # at all: O(visible) booleans, short-circuited on the first cell that wants painting.
-      # ...unless one of the flushes above already ran a pass for this frame; running it twice is
-      # pure duplicated work on exactly the structural frames that are already the expensive ones.
-      # LAST: a sticky cell can need a repaint with nothing scheduling one.
-      #
-      # Sticky layers are not viewport_cache — they are painted ONLY by the two passes, and every
-      # other route to those goes through `update_visible_cells`, i.e. a scroll or a pending update,
-      # not every frame. A cell whose VISUAL state changed IN PLACE therefore marked itself and was
-      # never repainted: leaving an editor drops its caret, but the layer kept the texture it last
-      # blitted — one drawn while the caret showed. The user cleared it with Ctrl+0 or a click,
-      # because those run a pass (field report 2026-09-05).
-      #
-      # The signal is the LAYER's own flag, not a scan of the cells: `mark_needs_render` already
-      # propagates to the explicit `render_layer` a sticky cell carries (widget.cr propagate_to_layer,
-      # whose comment names this very case), so the mark is O(1) at the source and this is three
-      # boolean reads per frame. Marking alone does not repaint a sticky layer — only a pass
-      # positions and plans its cells — which is why the flag needs answering here rather than
-      # being left to the renderer. Verified: on the frame after an editor closes the row and col
-      # layers read true, and nothing else ran.
+      # LAST: a sticky cell marked IN PLACE (leaving an editor drops its caret; field report 2026-09-05) - the band
+      # repaints it from its record by that mark alone (the bands repaint damage), and the sticky pass below places
+      # the band's cells for this frame's scroll before it does. The signal is the LAYER's own flag, not a scan of
+      # the cells: `mark_needs_render` propagates to the explicit `render_layer` a sticky cell carries (widget.cr
+      # propagate_to_layer), so the mark is O(1) at the source and this is three boolean reads per frame.
       #
       # Skipped when a flush above already ran a pass for this frame: doing it twice is duplicated
       # work on exactly the structural frames that are already the expensive ones.
@@ -2575,89 +2606,143 @@ module CrymbleUI
       # to prevent. Raised here, the mark reaches the layer through the same route, and the
       # answering pass runs before the renderer paints.
       @ink_bands_changed = update_ink_regions
+      VirtualMatrix.ink_changes &+= 1 if @ink_bands_changed # Instrumentation
+      @flushed_scroll = scroll_offset
+      @placed_since_flush = false
 
       # ...and an ink-only change must answer even when a flush above already ran a pass: that
       # pass ran BEFORE the bands were derived, so it cannot have painted them.
-      if @ink_bands_changed || !repositioned
-        sv = @content_scroll_view
-        if sv && (sv.sticky_row_layer.try(&.needs_render?) ||
-                  sv.sticky_col_layer.try(&.needs_render?) ||
-                  sv.sticky_corner_layer.try(&.needs_render?))
-          run_sticky_pass
+      reposition_sticky_cells if (@ink_bands_changed || !repositioned) && sticky_band_marked?
+      @flushed_band_marks = band_marks
+      true
+    end
+
+    # The cursor overlay reads two things no writer of this grid's sets, so they are polled here, once per frame, into
+    # Sources the overlay captures - behind their equality gates, so an unchanged poll touches nothing: whether the
+    # cursor cell draws its own editor caret (the focus, the proxy's state: the flash yields to it - focus leaving for
+    # another panel's widget changes it with no input here), and a DIGEST of the change highlights as drawn - the
+    # visible cells' highlight alphas quantized as the wash paints them (alpha // 2): it changes on every frame a fade
+    # changes a drawn alpha and stays equal through a solid hold (a hold repaints nothing). The digest is the
+    # Source's only writer and is computed only while the adapter has active highlights (an idle grid pays one
+    # call). A collision would skip one fade frame - accepted. True when either Source changed.
+    private def poll_overlay_inputs : Bool
+      caret, digest = @edit_caret_shown.version, @highlight_digest.version
+      @edit_caret_shown.set(cursor_cell_draws_edit_caret?)
+      @highlight_digest.set(drawn_highlight_digest)
+      @edit_caret_shown.version != caret || @highlight_digest.version != digest
+    end
+
+    # FNV-1a over (row, col, drawn alpha) of every visible cell with a highlight; 0 when none is active (non-zero
+    # otherwise: an active animation whose alphas are all still 0 differs from none)
+    private def drawn_highlight_digest : UInt64
+      return 0_u64 unless (adapter = @adapter) && adapter.has_active_highlights?
+      VirtualMatrix.highlight_digests &+= 1 # instrumentation
+      h = 0xcbf29ce484222325_u64
+      @visible_rows.each do |r|
+        @visible_cols.each do |c|
+          alpha = adapter.cell_highlight_alpha(r, c) // 2
+          next if alpha == 0
+          {r, c, alpha.to_i32}.each { |v| h = (h ^ v.to_u32!.to_u64) &* 0x100000001b3_u64 }
         end
       end
+      h | 1_u64
+    end
+
+    private def band_marks : UInt64
+      marks = 0_u64
+      @content_scroll_view.try { |sv| sv.each_band { |band| marks &+= band.render_rev } }
+      marks
+    end
+
+    private def sticky_band_marked? : Bool
+      @content_scroll_view.try { |sv| sv.each_band { |band| return true if band.needs_render? } }
+      false
     end
 
     # Every active cell leaves: the full invalidation, the auto-size re-measure and a zoom change. Each is
     # detached (detach_cell), and taken off the layers it stood on in ONE pass per layer - a layer's list also
-    # holds what is not a cell (rulers, overlays), so it is filtered, never cleared.
+    # holds what is not a cell (rulers, overlays), so it is filtered, never cleared. Every cell leaves whatever the
+    # app's commit of an open edit raised (detach_cell): the first failure is raised after the last cell is released.
     private def destroy_active_cells : Nil
       cells = @active_cells.values
       @active_cells.clear
+      @keyed_shifted = nil
       layers = Set(Layer).new
+      failure = nil.as(Exception?)
       cells.each do |widget|
         widget.render_layer.try { |layer| layers << layer }
-        detach_cell(widget, off_layer: false)
+        CrymbleUI.attempt { detach_cell(widget, off_layer: false, off_list: false) }.try { |ex| failure ||= ex }
       end
       # (every caller also re-lists the layers - sync_cells_to_layers - but a detached cell must not wait for that
-      # on a layer a zero-size viewport keeps from syncing)
+      # on a layer a zero-size viewport keeps from syncing). Off this matrix's list in one pass, too.
       gone = cells.to_set
+      unlist_all(gone)
       layers.each { |layer| layer.widgets.reject! { |widget| gone.includes?(widget) } }
-      Layer.reorder! if release_detached(gone)
+      release_detached(gone)
+      failure.try { |ex| raise ex }
     end
 
     # ONE owner of a cell LEAVING the grid. It is DETACHED, never destroyed: an adapter may hand the same
     # widget back (one that keeps its cell widgets does), and it must then come back whole. So an in-progress edit is
     # committed and proxy focus dropped, and the cell leaves the layer it stood on (off_layer: a detach of
     # every cell does that once per layer), its parent and @children. Its GPU is freed by release_detached,
-    # once the caller knows the cell did not come straight back.
-    private def detach_cell(widget : Widget, off_layer : Bool = true) : Nil
-      if @proxy_focused_widget == widget
-        commit_proxy_edit
-        widget.deactivate_proxy_focus
-        @proxy_focused_widget = nil
-        @proxy_focused_rc = nil
-      end
+    # once the caller knows the cell did not come straight back. Its pixels in the content layer's buffer are its
+    # record entry's: the next pass damages what it showed (it left the record). The commit is the app's (cell_assign)
+    # and may raise: the cell is detached whole all the same - never half (unlinked yet listed) - and the failure
+    # raised after.
+    private def detach_cell(widget : Widget, off_layer : Bool = true, off_list : Bool = true) : Nil
+      assert(!@departing.includes?(widget), "cell #{widget.path_id} detached twice without a release_detached")
+      note_cells_placed
+      @damage_keys.delete(widget)
+      @departing << widget
+      failure = CrymbleUI.attempt { clear_proxy_focus } if proxy_focused_widget.same?(widget)
       if layer = widget.render_layer
         layer.widgets.delete(widget) if off_layer
-        # A sticky layer's blit plan names the textures of the cells standing on it, and this one's is about to
-        # be freed: the plan is void, and the layer renders instead. Not durably in full: a later cell mark narrows
-        # mark_needs_full_render's empty set (see Layer#mark_needs_full_render); the cell update that follows a
-        # detach has healed it where measured.
-        if layer.blit_plan
-          layer.blit_plan = nil
-          layer.blit_plan_render_widgets = nil
-          layer.mark_needs_full_render
-        end
+        # A band that loses a cell repaints what it showed (its record's entry left); the content layer's passes come
+        # with the cell update that detached it
+        layer.mark_needs_render unless layer.same?(@content_layer)
       end
       widget.render_layer = nil
-      widget.parent = nil
-      @children.delete(widget)
+      unlist(widget) if off_list
+      unlink(widget)
+      failure.try { |ex| raise ex }
     end
 
-    # The cells of `cells` still detached have LEFT: every layer of their subtrees is retired (surface disposed,
-    # out of the registry, kept whole for a return) and every widget lets go of what it held (Widget#release_own:
-    # its pull node - its subscription to the global zoom/theme Sources - its surfaces, its slot stamp). True
-    # when one of them held a layer: the composite set changed.
-    private def release_detached(cells : Enumerable(Widget)) : Bool
-      owned = false
+    # The proxy edit is the new matrix's (copy_state_from committed and cleared it): this one forgets it
+    protected def forget_proxy_edit : Nil
+      @proxy_edit = nil
+    end
+
+    # Leaving for good (a rebuild left this matrix out or replaced it, its popup closed, its root was replaced): its
+    # active cells are its adapter's, which may hand them to the next matrix - they leave through the one cell-leave,
+    # destroy_active_cells (a cell is detached, never destroyed - MATRIX_LAWS: an open edit committed - once: a
+    # reconciled successor that took it had this one forget it -, off the list and the layers, layers retired, pull
+    # nodes released). A cell another parent holds is not this matrix's to let go. The next matrix adopts them on its
+    # layout, and their layers rejoin there.
+    def leaving_for_good : Nil
+      @active_cells.reject! { |_, cell| !cell.parent.same?(self) }
+      destroy_active_cells
+    end
+
+    # The cells of `cells` still detached have LEFT this matrix (Widget#leave_tree, the one leave): every layer of
+    # their subtrees is retired (surface disposed, out of the registry - the composite set changed -, kept whole for a
+    # return) and every widget lets go of what it held (Widget#release_own: its pull node - its subscription to the
+    # global zoom/theme Sources - an open list).
+    private def release_detached(cells : Enumerable(Widget)) : Nil
       cells.each do |widget|
-        next unless widget.parent.nil? # handed straight back: it never left
-        widget.each_layer_in_subtree do |layer|
-          layer.retire
-          owned = true
-        end
-        widget.release_subtree
+        assert(@departing.includes?(widget), "release_detached got cell #{widget.path_id}, which detach_cell never detached")
+        @departing.delete(widget)
+        widget.leave_tree(from: self) if widget.parent.nil? # else handed straight back: it never left
       end
-      owned
+      assert(@departing.empty?, "#{@departing.size} detached cell(s) never reached release_detached")
     end
 
     # Full invalidation: re-read dimensions, destroy all active cells
     private def flush_invalidate_all
       if adapter = @adapter
         row_order, col_order = adapter.get_scrollorder
-        @rows = row_order.size
-        @cols = col_order.size
+        @rows.set(row_order.size)
+        @cols.set(col_order.size)
         @row_heights, @col_widths = adapter.get_sizes
       end
 
@@ -2669,28 +2754,17 @@ module CrymbleUI
 
       clear_all_vm_layers_for_invalidate
 
-      @force_cell_update = true
-
-      refresh_after_size_change
+      refresh_after_size_change # the cells made again too (it drops @last_visible_key)
     end
 
     # Clear every VM-owned layer to erase pixels painted under a superseded adapter
-    # state. ONE owner of the layer list — used by flush_invalidate_all (announced
-    # structural changes) and by the reconcile adapter-swap rule in copy_state_from.
-    # The cursor overlay is easy to overlook (CachePolicy::Never, "regenerates fresh")
-    # — but the widget only paints its CURRENT highlight region; everything outside
-    # stays untouched, so old pixels from a wider band persist as a ghost cursor
-    # extending past the new data extent unless cleared here.
-    # (handle_zoom_change still keeps its own near-copy of this list — without the
-    # cursor overlay; routing it through here is a flagged follow-up.)
-    private def clear_all_vm_layers_for_invalidate
+    # state: the one list for flush_invalidate_all (announced structural changes) and
+    # the reconcile adapter-swap rule in copy_state_from.
+    # The overlays are not on the list: each is derived from what it reads (MatrixOverlayWidget) - a structural
+    # change moves the dimension Sources it captured, and its layer repaints the band it painted before as damage.
+    private def clear_all_vm_layers_for_invalidate(view : ScrollView? = @content_scroll_view)
       @content_layer.try(&.mark_needs_clear_and_render)
-      @cursor_overlay_layer.try(&.mark_needs_clear_and_render)
-      if sv = @content_scroll_view
-        sv.sticky_row_layer.try(&.mark_needs_clear_and_render)
-        sv.sticky_col_layer.try(&.mark_needs_clear_and_render)
-        sv.sticky_corner_layer.try(&.mark_needs_clear_and_render)
-      end
+      view.try { |v| v.each_band(&.mark_needs_clear_and_render) }
       @layer_widgets_need_sync = true
     end
 
@@ -2700,37 +2774,50 @@ module CrymbleUI
       @pending_cell_invalidations.clear
 
       detached = [] of Widget
-      cells.each do |key|
-        if widget = @active_cells.delete(key)
+      cells.each do |cell| # any constituent of a merged cell names it (MatrixAdapter#invalidate_cell!)
+        if (key = widget_key(cell)) && (widget = @active_cells.delete(key))
           detach_cell(widget)
           detached << widget
         end
       end
-      Layer.reorder! if release_detached(detached)
+      release_detached(detached)
 
-      @force_cell_update = true unless detached.empty?
+      @last_visible_key = nil unless detached.empty?
     end
 
-    # Trigger update_visible_cells using current content layer dimensions
-    private def trigger_update_visible_cells
-      if layer = @content_layer
-        size = layer.size
-        if size.width > 0 && size.height > 0
-          update_visible_cells(size.width, size.height)
-        end
-      end
+    # The cells over the cells' area (update_visible_cells) - none while it has no size (before the first layout, or
+    # laid out to nothing): true when they were updated
+    private def refresh_cells : Bool
+      return false unless cells_area?
+      update_visible_cells
+      true
+    end
+
+    private def cells_area? : Bool
+      @cells_area.width > 0 && @cells_area.height > 0
     end
 
     # === CELL MANAGEMENT ===
 
-    private def update_visible_cells(viewport_width : Float64, viewport_height : Float64)
-      {% if flag?(:PERF_LOG) || flag?(:CURSOR_PERF) %}
-        _uvc_start = Time.instant
-      {% end %}
+    # The viewport is the cells' area of the last layout (compute_bounds_for_layer: the content layer's extent), read
+    # once: a refit inside this update's detach pass may lay the matrix out again (the next update sees it).
+    private def update_visible_cells : Nil
+      viewport_width, viewport_height = @cells_area.width, @cells_area.height
+      # A DETACH PASS IS CLOSED TO ITS OWN CELL UPDATE (MATRIX_LAWS, "Cells"): while cells are departing, a cell update
+      # asked from inside the pass - a detached cell's commit whose adapter refits the grid - waits for the deferred
+      # cell update (as a scrollbar drag's does), which runs it after the pass has released what it detached.
+      unless @departing.empty?
+        @pending_scroll_update = true
+        Widget.app?.try &.register_input_flush(self)
+        return
+      end
       # === VIEWPORT STICKY MATH with incremental cache ===
       # Strategy: cache cumulative array per-resize (O(n) once), bsearch per-scroll (O(log n)),
-      # full sticky() recompute only when num_shifted or index_beyond changes (boundary crossing).
+      # full sticky_fast() recompute only when num_shifted or index_beyond changes (boundary crossing).
 
+      # What the live content cells are placed by, read with the lines it places them by (a refit inside this
+      # update's detach pass moves them again: the next update sees it)
+      placement = cell_placement
       # Build/use cached sizes arrays (avoid O(n) rebuild per scroll)
       col_sizes = placed_col_sizes
       row_sizes = placed_row_sizes
@@ -2742,8 +2829,8 @@ module CrymbleUI
           @cached_row_scroll_order ||= row_order
           @cached_col_scroll_order ||= col_order
         else
-          @cached_row_scroll_order ||= (0...@rows).to_a
-          @cached_col_scroll_order ||= (0...@cols).to_a
+          @cached_row_scroll_order ||= (0...@rows.get).to_a
+          @cached_col_scroll_order ||= (0...@cols.get).to_a
         end
       end
       col_scroll_order = @cached_col_scroll_order.not_nil!
@@ -2770,13 +2857,13 @@ module CrymbleUI
 
       # Use floor/ceil for correct visibility at sub-pixel offsets.
       # Subtract ruler offsets: StickyMath and col_physical_cum work in column-space
-      # (no ruler), but scroll_offset is in content-space (includes ruler width/height).
-      ruler_x = ruler_col_width_pixels.to_i32
-      ruler_y = ruler_row_height_pixels.to_i32
-      min_x = {(scroll_offset.x.floor.to_i32 - ruler_x), 0_i32}.max # snap-exempt: content-space visible-range
-      max_x = {((scroll_offset.x + viewport_width).ceil.to_i32 - ruler_x), 0_i32}.max # snap-exempt: content-space visible-range
-      min_y = {(scroll_offset.y.floor.to_i32 - ruler_y), 0_i32}.max # snap-exempt: content-space visible-range
-      max_y = {((scroll_offset.y + viewport_height).ceil.to_i32 - ruler_y), 0_i32}.max # snap-exempt: content-space visible-range
+      # (no ruler), but @shown_scroll is in content-space (includes ruler width/height).
+      ruler_x = placement.ruler_w.to_i32
+      ruler_y = placement.ruler_h.to_i32
+      min_x = {(@shown_scroll.x.floor.to_i32 - ruler_x), 0_i32}.max # snap-exempt: content-space visible-range
+      max_x = {((@shown_scroll.x + viewport_width).ceil.to_i32 - ruler_x), 0_i32}.max # snap-exempt: content-space visible-range
+      min_y = {(@shown_scroll.y.floor.to_i32 - ruler_y), 0_i32}.max # snap-exempt: content-space visible-range
+      max_y = {((@shown_scroll.y + viewport_height).ceil.to_i32 - ruler_y), 0_i32}.max # snap-exempt: content-space visible-range
 
       # O(log n) bsearch to determine boundary key
       col_num_shifted = col_cumulative.bsearch_index { |p| p >= min_x } || col_scroll_order.size
@@ -2831,39 +2918,18 @@ module CrymbleUI
       last_phys_col = col_physical_cum.bsearch_index { |p| p > max_x }
       last_phys_row = row_physical_cum.bsearch_index { |p| p > max_y }
       visible_key = {visible_rows, visible_cols, last_phys_col, last_phys_row}
-      # An ancestor collapse (e.g. the enclosing "Perspective" TreeNode section closing) zeros the
-      # matrix's cell bounds DIRECTLY — without going through this matrix's perform_layout — so on
-      # re-expand the visible-index key is UNCHANGED and the early-exit below would leave the cells at
-      # 0×0, where the zero-size collect guard drops the whole body (only a sticky Rank column survives:
-      # blank on SFML, whose culled RenderTexture didn't persist; retained headless). The early-exit's
-      # premise (active cells are validly laid out) is then false, so re-run the creation loop, which
-      # re-lays-out any zeroed cell. O(1) probe of one active cell; a normal scroll/resize is untouched.
-      first = @active_cells.first?
-      cells_zeroed = !first.nil? && (first[1].bounds.width <= 0.0 || first[1].bounds.height <= 0.0)
-      exact_indices_changed = @last_visible_key != visible_key || @force_cell_update || cells_zeroed
-
-      {% if flag?(:DEBUG_BLIT) %}
-        # Log early-exit decisions
-        File.open("/tmp/blit_trace.log", "a") do |f|
-          cell_11_exists = @active_cells.has_key?({1, 1})
-          f.puts "UVC: scroll=#{scroll_offset.x.round(1)},#{scroll_offset.y.round(1)} changed=#{exact_indices_changed} cell_11=#{cell_11_exists}"
-        end
-      {% end %}
+      # (An ancestor's collapse zeros the cells behind this key's back: zero_bounds! drops the key.)
+      # The live content cells stand elsewhere (content_cell_rect) - except while a fit is in flight: its cells move at
+      # the frame's flush (flush_fit_cells), never inside the edited cell's own change handler, where a fit whose lines
+      # moved the layout lays the matrix out
+      lines_moved = @cells_placed_on != placement && !@fit_pending
+      exact_indices_changed = @last_visible_key != visible_key
 
       # Early exit if visible indices haven't changed
       unless exact_indices_changed
-        {% if flag?(:PERF_LOG) %}
-          _uvc_elapsed = (Time.instant - _uvc_start).total_milliseconds
-          if _uvc_elapsed > 0.1
-            File.open("/tmp/uvc_perf.txt", "a") { |f| f.puts "UVC EARLY-EXIT: #{_uvc_elapsed.round(2)}ms scroll=#{scroll_offset.x.round(0)},#{scroll_offset.y.round(0)} active=#{@active_cells.size} sync=#{@layer_widgets_need_sync}" }
-          end
-        {% end %}
-        {% if flag?(:CURSOR_PERF) %}
-          _uvc_elapsed = (Time.instant - _uvc_start).total_milliseconds
-          File.open("/tmp/cursor_perf_tut22.log", "a") { |f| f.puts "  UVC(early-exit): #{_uvc_elapsed.round(2)}ms active=#{@active_cells.size}" }
-        {% end %}
+        place_live_cells(placement) if lines_moved
         # Update visual states for cursor/highlight (lightweight, O(active_cells))
-        run_sticky_pass
+        reposition_sticky_cells
         # Bug 2 fix: Ensure layer.widgets is synced even on early-exit
         # After rebuild, new layer has empty widgets but active_cells may exist
         ensure_layer_widgets_synced
@@ -2872,7 +2938,7 @@ module CrymbleUI
 
       # Update cache AFTER check
       @last_visible_key = visible_key
-      @force_cell_update = false
+      @placed_since_flush = true # cells are placed (boxes may move under the band): the next flush's ink rule
 
       sticky_cols_val = sticky_col_count
       sticky_rows_val = sticky_row_count
@@ -2880,16 +2946,16 @@ module CrymbleUI
       # Compute creation/destruction regions with hysteresis buffering.
       # Creation region (CREATION_BUFFER) ⊂ Destruction region (DESTRUCTION_BUFFER),
       # so cells are created before they become visible and only destroyed well past the edge.
-      creation_cols = compute_region_cached(CREATION_BUFFER, viewport_width, scroll_offset.x,
+      creation_cols = compute_region_cached(CREATION_BUFFER, viewport_width, @shown_scroll.x,
         col_cumulative, col_physical_cum, col_scroll_rank, sticky_cols_val,
         @last_creation_col_key, @last_creation_col_result) { |k, r| @last_creation_col_key = k; @last_creation_col_result = r }
-      creation_rows = compute_region_cached(CREATION_BUFFER, viewport_height, scroll_offset.y,
+      creation_rows = compute_region_cached(CREATION_BUFFER, viewport_height, @shown_scroll.y,
         row_cumulative, row_physical_cum, row_scroll_rank, sticky_rows_val,
         @last_creation_row_key, @last_creation_row_result) { |k, r| @last_creation_row_key = k; @last_creation_row_result = r }
-      destruction_cols = compute_region_cached(DESTRUCTION_BUFFER, viewport_width, scroll_offset.x,
+      destruction_cols = compute_region_cached(DESTRUCTION_BUFFER, viewport_width, @shown_scroll.x,
         col_cumulative, col_physical_cum, col_scroll_rank, sticky_cols_val,
         @last_destruction_col_key, @last_destruction_col_result) { |k, r| @last_destruction_col_key = k; @last_destruction_col_result = r }
-      destruction_rows = compute_region_cached(DESTRUCTION_BUFFER, viewport_height, scroll_offset.y,
+      destruction_rows = compute_region_cached(DESTRUCTION_BUFFER, viewport_height, @shown_scroll.y,
         row_cumulative, row_physical_cum, row_scroll_rank, sticky_rows_val,
         @last_destruction_row_key, @last_destruction_row_result) { |k, r| @last_destruction_row_key = k; @last_destruction_row_result = r }
 
@@ -2912,52 +2978,14 @@ module CrymbleUI
           end
         end
 
-        # Filter to only "handle" cells using dynamic handle (first visible cell of merged region).
-        # For merged cells: when the top-left scrolls out, the first visible cell takes over.
-        # This ensures compound cells remain visible as long as any part is in the viewport.
-        # For NON-merged cells: always use cell itself as handle (dynamic handle only applies
-        # to merged cells where the visible representative shifts as parts scroll out).
-        # Bug 2h: dynamic_handle_cell was returning nil for non-merged cells in the creation
-        # buffer but outside the viewport, preventing their creation → blank rows on cursor-up.
+        # The handle cells: the key each creation cell's widget lives under (widget_key) - a content merge's dynamic
+        # handle (its first visible constituent: when the top-left scrolls out, the next takes over, so a compound
+        # stays shown while any part is in the viewport); a sticky merge's top-left (permanent: a migrating key would
+        # destroy and recreate it as rows scroll, a visible snap); an unmerged cell itself (Bug 2h: never nil, or a
+        # buffered cell outside the viewport is not created - blank rows on cursor-up).
         handle_cells = Set(Tuple(Int32, Int32)).new
-        sticky_rows_val = sticky_row_count
-        sticky_cols_val = sticky_col_count
-        creation_cells.each do |cell|
-          bounding = get_bounding_box(cell)
-          is_merged = bounding[0] != bounding[1]
-
-          if is_merged
-            # For sticky compound cells, always use the top-left as the permanent widget key.
-            # The dynamic handle mechanism (which shifts the key as rows scroll out) causes
-            # destroy+create cycles that produce visual snapping. Sticky cells don't need it
-            # because they aren't subject to viewport_cache buffer limits.
-            is_sticky = (bounding[0][0] < sticky_rows_val || bounding[0][1] < sticky_cols_val)
-            if is_sticky
-              topleft = bounding[0]
-              next if handle_cells.includes?(topleft)
-
-              min_row, min_col = bounding[0]
-              max_row, max_col = bounding[1]
-              rows_intersect = (min_row..max_row).any? { |r| creation_rows.includes?(r) }
-              cols_intersect = (min_col..max_col).any? { |c| creation_cols.includes?(c) }
-              handle_cells << topleft if rows_intersect && cols_intersect
-            else
-              # Content (non-sticky) merged cells: use dynamic handle
-              handle = dynamic_handle_cell(cell, row_shifted, col_shifted)
-              next unless handle  # Merged region entirely invisible
-              next if handle_cells.includes?(handle)  # Already added
-
-              min_row, min_col = bounding[0]
-              max_row, max_col = bounding[1]
-              rows_intersect = (min_row..max_row).any? { |r| creation_rows.includes?(r) }
-              cols_intersect = (min_col..max_col).any? { |c| creation_cols.includes?(c) }
-              handle_cells << handle if rows_intersect && cols_intersect
-            end
-          else
-            # Non-merged cell: cell is its own handle, always include
-            handle_cells << cell
-          end
-        end
+        shifted = {row_shifted, col_shifted}
+        creation_cells.each { |cell| widget_key(cell, shifted).try { |key| handle_cells << key } }
         keep_alive_handles = Set(Tuple(Int32, Int32)).new
         keep_alive_cells.each do |cell|
           bounding = get_bounding_box(cell)
@@ -2978,23 +3006,6 @@ module CrymbleUI
         # Destroy cells that are outside the destruction buffer (larger hysteresis region)
         cells_to_remove = @active_cells.keys.reject { |key| keep_alive_handles.includes?(key) }
         cells_destroyed = cells_to_remove.size > 0
-        {% if flag?(:DEBUG_BLIT) %}
-          # Log when cells are created or destroyed
-          new_cells_set = handle_cells.reject { |h| @active_cells.has_key?(h) }
-          if cells_to_remove.size > 0 || new_cells_set.size > 0
-            File.open("/tmp/blit_trace.log", "a") do |f|
-              f.puts "CELL_CHANGE: scroll=#{scroll_offset}"
-              f.puts "  creating=#{new_cells_set.to_a.sort}" if new_cells_set.size > 0
-              f.puts "  destroying=#{cells_to_remove.to_a.sort}" if cells_to_remove.size > 0
-            end
-          end
-          # Log active cells at scroll=0
-          if scroll_offset.x < 1.0
-            File.open("/tmp/blit_trace.log", "a") do |f|
-              f.puts "ACTIVE_CELLS_AT_0: #{@active_cells.keys.to_a.sort}"
-            end
-          end
-        {% end %}
         # Detached now, RELEASED after the cells are made: a merged cell's handle migrates as the grid scrolls, so
         # its widget can be detached and handed straight back in this update - it never left, and keeps its GPU.
         detached = Set(Widget).new
@@ -3004,17 +3015,12 @@ module CrymbleUI
             detached << widget
           end
         end
-        owners_changed = false
+        @keyed_shifted = shifted # every key left, and every one made below, is this update's (widget_key)
 
-        if ENV["CRYMBLE_STICKY_LOG"]?
-          STDERR.puts "[sticky] LAYOUT path: handles=#{handle_cells.size} row_shifting=#{row_shifting_index} col_shifting=#{col_shifting_index} scroll=#{scroll_offset}"
+        if Diagnostics.sticky_log?
+          STDERR.puts "[sticky] LAYOUT path: handles=#{handle_cells.size} row_shifting=#{row_shifting_index} col_shifting=#{col_shifting_index} scroll=#{@shown_scroll}"
         end
-        compound_visible_sizes, compound_clipped_pos = compute_compound_visible_sizes(
-          handle_cells, visible_cols, visible_rows,
-          col_sizes, row_sizes,
-          col_offset, col_positions, col_shifting_index,
-          row_offset, row_positions, row_shifting_index,
-          row_shifted, col_shifted)
+        col_view, row_view = sticky_axis_views # where a created sticky cell goes: sticky_cell_rect
 
         # Create cells that are newly visible and are handle cells
         # Layout each cell inline when created (fixed content-space position)
@@ -3023,17 +3029,21 @@ module CrymbleUI
         # Track newly created cells for targeted rendering
         new_cells = [] of Widget
         adapter = @adapter.not_nil!
+        live = in_live_tree? # a cell it takes joins the live tree with it (once a pass: O(depth))
         handle_cells.each do |key|
           existing = @active_cells[key]?
-          # Already present AND validly laid out → nothing to do. But a cell whose bounds were
+          row, col = key
+          # Already present AND validly laid out → nothing to do. But a content cell whose bounds were
           # zeroed by an ancestor collapse (TreeNode zeros its children on collapse) survives in
           # @active_cells at 0×0; collect_all_widgets_recursive's zero-size guard then drops it, so
           # it never re-renders → blank rows after collapse → expand → grow (healed only by a zoom,
-          # which rebuilds every cell). Re-use the widget (its cached texture stays valid) and fall
-          # through to re-run layout below, restoring its bounds.
-          next if existing && existing.bounds.width > 0.0 && existing.bounds.height > 0.0
+          # which rebuilds every cell). Re-use the widget and fall through to re-run layout below,
+          # restoring its bounds. An existing STICKY cell is the sticky pass's to place, zeroed or not: a
+          # merged header scrolled wholly under the band is legitimately 0 wide, and re-laying it here on
+          # every cell update would mark its band each time.
+          next if existing && ((existing.bounds.width > 0.0 && existing.bounds.height > 0.0) ||
+                               row < sticky_rows_val || col < sticky_cols_val)
 
-          row, col = key
           # Normalize to canonical top-left, so adapters always receive
           # the correct cell coordinates (not the dynamic handle).
           canonical = get_top_left_cell(key)
@@ -3042,225 +3052,103 @@ module CrymbleUI
           unless existing
             cells_created = true
             new_cells_count += 1
-            cell.parent = self
-            @children << cell
+            adopt(cell)
             @active_cells[key] = cell
+            @damage_keys[cell] = damage_key_for(canonical[0], canonical[1])
           end
           new_cells << cell  # Track for targeted rendering (new or re-laid-out)
 
-          # Layout the NEW cell at its FIXED content-space position.
-          # Use canonical (bounding-box top-left), not the dynamic-handle key:
-          # for a merged cell, the dynamic handle migrates as scroll progresses
-          # while the cell's content-space rect is anchored to its top-left.
-          # Using key.row/col here would slide the cell off its cluster, leaving
-          # cached pixels at the wrong content y after the next scroll cycle.
-          x = placed_col_start(canonical[1])
-          y = placed_row_start(canonical[0])
-          bounding = get_bounding_box(key)
-
-          # Use visible compound size if available (partial scroll shrinking)
-          # Bug A fix: Content cells (non-sticky) use FIXED sizes in content space;
-          # only sticky cells need viewport-relative sizing.
-          is_content_cell = row >= sticky_row_count && col >= sticky_col_count
-          if !is_content_cell && (compound_size = compound_visible_sizes[key]?)
-            cell_width = compound_size[0]
-            cell_height = compound_size[1]
-            # Use clipped position for compound cells
-            if clipped = compound_clipped_pos[key]?
-              x = clipped[0].to_i32
-              y = clipped[1].to_i32
-            end
+          if row < sticky_rows_val || col < sticky_cols_val
+            # A sticky cell: where the sticky pass would put it (the ONE placement rule), so the pass that
+            # follows finds it in place - laid out once, at one size
+            target = sticky_cell_rect(key, col_view, row_view)
+            lay_out_cell(cell, BoxConstraints.tight(target.size), target.position)
           else
-            cell_width = calculate_merged_width(bounding, col_sizes)
-            cell_height = calculate_merged_height(bounding, row_sizes)
+            # A content cell, at its FIXED content-space position. Canonical (bounding-box top-left), not the
+            # dynamic-handle key: for a merged cell, the dynamic handle migrates as scroll progresses while the
+            # cell's content-space rect is anchored to its top-left. Using key.row/col here would slide the cell
+            # off its cluster, leaving cached pixels at the wrong content y after the next scroll cycle.
+            rect = content_cell_rect(get_bounding_box(key), placement)
+            lay_out_cell(cell, BoxConstraints.tight(rect.size), rect.position)
           end
-          cell_constraints = BoxConstraints.tight(Size.new(cell_width - grid_spacing, cell_height - grid_spacing))
-          cell.layout(cell_constraints, Vec2.new(x.to_f64, y.to_f64))
-          # Asked after layout: a ScrollView makes its layer there. A cell an adapter handed back rejoins the
-          # registry it left when it was released; one handed straight back never left it.
+          # A cell an adapter handed back rejoins the tree it left when it was released (Widget#rejoin_tree); one
+          # handed straight back never left it. (A layer it makes or
+          # brings back joins the composite set: Layer#register.)
           unless existing || detached.includes?(cell)
-            cell.each_layer_in_subtree do |owned|
-              owned.register
-              owners_changed = true
-            end
-          end
-          {% if flag?(:DEBUG_BLIT) %}
-            if key == {1, 1}
-              File.open("/tmp/blit_trace.log", "a") do |f|
-                f.puts "CELL_LAYOUT(1,1): x=#{x} y=#{y} col_offset=#{creation_col_offset} col_positions[1]=#{creation_col_positions[1]?} scroll=#{scroll_offset}"
-              end
-            end
-          {% end %}
-        end
-
-        owners_changed = true if release_detached(detached)
-        Layer.reorder! if owners_changed # the composite set changed: the renderer re-collects
-
-        # Re-layout existing content cells during resize drag.
-        # set_col_width_for_drag / set_row_height_for_drag skip mark_needs_layout,
-        # so existing cells keep stale bounds. Update them here (O(active_cells)).
-        if resize_axis != ResizeAxis::None
-          sticky_rows_val = sticky_row_count
-          sticky_cols_val = sticky_col_count
-
-          # Whole pixels the resized line's leading edge moved since the buffer was last composited
-          # (accumulated by the drag setters; telescopes to an exact integer). Consumed once per frame.
-          shift_delta = @resize_pending_shift_px
-          @resize_pending_shift_px = 0
-
-          # A content-layer blit-shift replaces the whole-layer clear for any COLUMN or ROW resize
-          # (widen or shrink, data OR sticky line) with no compound cell straddling the boundary. A sticky
-          # resize shifts the whole data area, which on the content layer is the same single-axis
-          # translation (its sticky region holds no content cells — just background). The sticky-header
-          # layers reflow via their own path. Any disqualifier flips this off and the layer clears as
-          # before. (doc/plans/resize-blit-shift.md.)
-          can_shift = shift_delta != 0 && !resize_axis.none?
-
-          size_changed_cells = [] of Widget
-
-          @active_cells.each do |key, widget|
-            next if new_cells.includes?(widget) # Already laid out above
-            row, col = key
-            # Only content cells — sticky cells handled by reposition_sticky_cells
-            next unless row >= sticky_rows_val && col >= sticky_cols_val
-
-            bounding = get_bounding_box(key)
-
-            # Skip cells entirely unaffected (left of resized col / above resized row)
-            case resize_axis
-            when ResizeAxis::Col
-              next if bounding[1][1] < resize_index # max_col < resized col
-            when ResizeAxis::Row
-              next if bounding[1][0] < resize_index # max_row < resized row
-            end
-
-            # Cells whose span INCLUDES the resized line changed size → re-render.
-            size_changed = case resize_axis
-                           when ResizeAxis::Col
-                             bounding[0][1] <= resize_index && resize_index <= bounding[1][1]
-                           when ResizeAxis::Row
-                             bounding[0][0] <= resize_index && resize_index <= bounding[1][0]
-                           else false
-                           end
-
-            if can_shift && !size_changed
-              # A line entirely PAST the resized one: it only MOVES (by shift_delta along the resize
-              # axis). Translate its bounds WITHOUT invalidation — handle_content_resize_shift moves its
-              # buffer pixels + slot stamp in lockstep, so re-rendering it would be wasted work (the point
-              # of the shift). (layout()'s position-only path would dispose its background + needs_render.)
-              if resize_axis.col?
-                widget.shift_bounds(shift_delta.to_f64, 0.0)
-              else
-                widget.shift_bounds(0.0, shift_delta.to_f64)
-              end
-            else
-              # The resized line (re-renders at its new size) or the clear-path fallback: re-lay-out to
-              # the exact new geometry so a full clear+render is correct.
-              x = placed_col_start(col)
-              y = placed_row_start(row)
-              cell_width = calculate_merged_width(bounding, col_sizes)
-              cell_height = calculate_merged_height(bounding, row_sizes)
-              cell_constraints = BoxConstraints.tight(Size.new(cell_width - grid_spacing, cell_height - grid_spacing))
-              widget.layout(cell_constraints, Vec2.new(x.to_f64, y.to_f64))
-            end
-
-            if size_changed
-              widget.invalidate_primitive_cache
-              size_changed_cells << widget
-            end
-          end
-
-          content = @content_layer
-          if content && can_shift
-            # Dispose the resized line's cached backends so the selective render repaints them fresh
-            # (nil widget_backend → full render path); the surrounding columns are translated by the
-            # buffer blit-shift in handle_content_resize_shift. Nulling background_backend forces a
-            # fresh background capture (else a moved/re-rendered cell re-imprints a stale clipped edge).
-            size_changed_cells.each do |cell|
-              cell.widget_backend = nil
-              cell.background_backend = nil
-            end
-            if resize_axis.col?
-              boundary_local = placed_col_start(resize_index + 1).to_i32
-              content.mark_needs_resize_shift(ResizeShift.new(ShiftAxis::Horizontal, boundary_local, shift_delta, grid_spacing))
-            else
-              boundary_local = placed_row_start(resize_index + 1).to_i32
-              content.mark_needs_resize_shift(ResizeShift.new(ShiftAxis::Vertical, boundary_local, shift_delta, grid_spacing))
-            end
-          else
-            # Clear buffer (erases ghost pixels at old positions) and trigger full render.
-            # Most cells hit the fast path (blit cached widget_backend) — only size-changed
-            # cells do full re-render.
-            content.try(&.mark_needs_clear_and_render)
+            cell.rejoin_tree(live)
           end
         end
 
-        # Re-layout existing COMPOUND cells with updated visible sizes
-        # Only sticky compound cells need re-layout because their visible portion changes with scroll.
-        # Content compound cells have FIXED sizes in content space; buffer_origin handles viewport shift.
-        if compound_visible_sizes.any?
-          sticky_rows_val = sticky_row_count
-          sticky_cols_val = sticky_col_count
-          @active_cells.each do |key, widget|
-            next unless compound_visible_sizes.has_key?(key)
-            next if new_cells.includes?(widget)  # Already laid out above
+        release_detached(detached)
 
-            row, col = key
-            # Bug A fix: Content cells have fixed sizes — only re-layout sticky compound cells
-            next if row >= sticky_rows_val && col >= sticky_cols_val
-            # Use absolute content positions from pre-computed cumulative arrays
-            x = col_physical_cum[col]
-            y = row_physical_cum[row]
+        place_live_cells(placement) if lines_moved
 
-            compound_size = compound_visible_sizes[key]
-            cell_width = compound_size[0]
-            cell_height = compound_size[1]
-            if clipped = compound_clipped_pos[key]?
-              x = clipped[0].to_i32
-              y = clipped[1].to_i32
-            end
-            cell_constraints = BoxConstraints.tight(Size.new(cell_width - grid_spacing, cell_height - grid_spacing))
-            widget.layout(cell_constraints, Vec2.new(x.to_f64, y.to_f64))
-          end
-        end
-        # Update visual states for all cells
-
-        # Reposition sticky cells to account for scroll offset
-        # Sticky layers are non-viewport_cache, so cells need screen-space positions.
-        # The blit-plan now runs during a resize too: the resized line's header (stale-size cached
-        # texture) is routed to render_list by compute_sticky_blit_plans; every other sticky cell merely
-        # moved → its cached texture is blitted at the new position, instead of a full sticky-layer clear
-        # + re-render of every header. (reposition_sticky_cells stays the fallback when nothing blits.)
-        run_sticky_pass(cells_destroyed)
+        # Place the existing sticky cells for this scroll (the ONE placement rule, sticky_cell_rect - the cells
+        # created above were placed by it already)
+        reposition_sticky_cells
 
         # Sync cell widgets to appropriate layers and mark new cells for render
         if cells_created || cells_destroyed || @active_cells.any?
           sync_cells_to_layers(new_cells)
 
           if new_cells_count > 0
-            @@update_visible_cells_call_count += 1
+            @@update_visible_cells_call_count &+= 1
           end
-          if @proxy_focused_widget.nil? && focused?
+          if @proxy_edit.nil? && focused?
             update_proxy_focus
           end
         end
       end
-      {% if flag?(:PERF_LOG) %}
-        _uvc_elapsed = (Time.instant - _uvc_start).total_milliseconds
-        if _uvc_elapsed > 0.1
-          File.open("/tmp/uvc_perf.txt", "a") { |f| f.puts "UVC FULL: #{_uvc_elapsed.round(2)}ms scroll=#{scroll_offset.x.round(0)},#{scroll_offset.y.round(0)} active=#{@active_cells.size} new=#{new_cells_count || 0}" }
-        end
-      {% end %}
-      {% if flag?(:CURSOR_PERF) %}
-        _uvc_elapsed = (Time.instant - _uvc_start).total_milliseconds
-        File.open("/tmp/cursor_perf_tut22.log", "a") { |f| f.puts "  UVC(full): #{_uvc_elapsed.round(2)}ms active=#{@active_cells.size} new=#{new_cells_count || 0} destroyed=#{cells_to_remove.try(&.size) || 0}" }
-      {% end %}
       # Cells enter and leave @children here, not via add_child/remove_child, and this runs from
       # pre_render_flush as well as from perform_layout — so the bottom-up recompute in Widget#layout
       # can miss a cell that appeared after this matrix was laid out. Re-close the dependency over the
       # current cell set: cell_paint is app-supplied, so the library cannot assume a cell never holds a
       # wrapping layout.
       refresh_subtree_layout_dependency
+    end
+
+    # The live content cells follow the lines: where what places them moved (a host's col_width / row_height, a drag's
+    # move, a fit, the rulers' room), every one is put at its content_cell_rect (one the cell update just made stands
+    # there already). O(active cells), only then: a scroll moves none of it. On either path of the cell update - the
+    # visible cells need not change for the cells to move.
+    private def place_live_cells(on : CellPlacement) : Nil
+      @cells_placed_on = on
+      @placed_since_flush = true
+      sticky_rows, sticky_cols = sticky_row_count, sticky_col_count
+      # Whole pixels the dragged line's leading edge moved since the buffer was last composited (accumulated by the
+      # drag setters; telescopes to an exact integer), consumed here. Only a drag in progress moves the buffer by it
+      # (a move and its release in one frame: the release's update lays the moved cells out).
+      shift_delta = resize_axis.none? ? 0 : @resize_pending_shift_px
+      @resize_pending_shift_px = 0
+      translated = false
+      @active_cells.each do |key, widget|
+        next if key[0] < sticky_rows || key[1] < sticky_cols # the sticky pass's (reposition_sticky_cells)
+        bounding = get_bounding_box(key)
+        want = content_cell_rect(bounding, on)
+        have = widget.bounds
+        next if want == have
+        if shift_delta != 0 && want.size == have.size && moved_by_resize_shift?(bounding, have, want, shift_delta)
+          # Past the dragged line, only moved: its pixels and record entry move with the content layer's buffer (the
+          # resize move below), so it is translated, not re-rendered
+          widget.shift_bounds(want.x - have.x, want.y - have.y)
+          translated = true
+        else
+          lay_out_cell(widget, BoxConstraints.tight(want.size), want.position)
+          widget.invalidate_primitive_cache unless want.size == have.size
+        end
+      end
+      note_cells_placed if translated
+      # The content layer MOVES its buffer past the dragged line (widen or shrink, data OR sticky line: a sticky resize
+      # shifts the whole data area, whose sticky region holds no content cells). A frame with no whole-pixel delta
+      # moves nothing; the record's diff repaints what changed.
+      return unless shift_delta != 0 && (content = @content_layer)
+      if resize_axis.col?
+        content.mark_needs_resize_shift(ResizeShift.new(ShiftAxis::Horizontal, placed_col_start(resize_index).to_i32,
+          placed_col_start(resize_index + 1).to_i32, shift_delta))
+      else
+        content.mark_needs_resize_shift(ResizeShift.new(ShiftAxis::Vertical, placed_row_start(resize_index).to_i32,
+          placed_row_start(resize_index + 1).to_i32, shift_delta))
+      end
     end
 
     # Repopulate all layer widget lists from @active_cells, assigning each cell
@@ -3276,13 +3164,13 @@ module CrymbleUI
       sticky_corner_layer = sv.try(&.sticky_corner_layer)
 
       content_layer.widgets.clear
-      sticky_row_layer.try(&.widgets.clear)
-      sticky_col_layer.try(&.widgets.clear)
-      sticky_corner_layer.try(&.widgets.clear)
+      sv.try { |v| v.each_band(&.widgets.clear) }
 
       sticky_rows = sticky_row_count
       sticky_cols = sticky_col_count
 
+      # Each cell onto its layer - whose layer is marked for a pass when it takes any: all of them (deferred sync) or a new one
+      to_mark = new_cells.try { |cells| Set(Widget).new(cells.size).concat(cells) } unless render_all
       @active_cells.each do |key, widget|
         row, col = key
         layer = get_cell_layer(row, col, sticky_rows, sticky_cols,
@@ -3290,33 +3178,11 @@ module CrymbleUI
         layer.try do |l|
           l.widgets << widget
           widget.render_layer = l
+          l.mark_needs_render if render_all || to_mark.try(&.includes?(widget))
         end
       end
-      add_ruler_widgets_to_layers
+      join_chrome_bands
       @layer_widgets_need_sync = false
-
-      # Mark cells for render: either new cells only (creation path) or all cells (deferred sync)
-      cells_to_render = render_all ? @active_cells.values : (new_cells || [] of Widget)
-      cells_to_render.each do |cell|
-        key = @active_cells.key_for?(cell)
-        next unless key
-        row, col = key
-        layer = get_cell_layer(row, col, sticky_rows, sticky_cols,
-                               content_layer, sticky_row_layer, sticky_col_layer, sticky_corner_layer)
-        layer.try(&.mark_needs_render(cell))
-      end
-
-      {% if flag?(:DEBUG_BLIT) %}
-        if scroll_offset.x < 1.0
-          File.open("/tmp/blit_trace.log", "a") do |f|
-            content_count = content_layer.widgets.size
-            f.puts "FINAL_STATE: scroll=#{scroll_offset} active=#{@active_cells.size} content_layer=#{content_count}"
-            if cell_1_1 = @active_cells[{1, 1}]?
-              f.puts "  CELL(1,1): bounds=#{cell_1_1.bounds} has_backend=#{!cell_1_1.widget_backend.nil?}"
-            end
-          end
-        end
-      {% end %}
     end
 
     # Bug 2 fix: Ensure layer.widgets matches @active_cells.
@@ -3357,9 +3223,9 @@ module CrymbleUI
     end
 
     # Whether a press on `cell` now would be the second click of a double-click: the one test
-    # on_mouse_down's branch makes (the test Driver asks it before it presses).
+    # on_mouse_down's branch makes (the test Driver's double_click_cell asks it between its two presses).
     def double_click?(cell : Tuple(Int32, Int32)) : Bool
-      cell == @last_click_cell && Time.instant - @last_click_time < double_click_interval
+      @first_click.second?(cell, double_click_interval)
     end
 
     # Variable size helpers (include grid spacing)
@@ -3378,7 +3244,17 @@ module CrymbleUI
     # no horizontal scroll). The full data grid (shrink_to_content == false)
     # scrolls both ways as usual.
     private def horizontal_clip? : Bool
-      @shrink_to_content
+      shrink_to_content
+    end
+
+    # The content width a clipping grid hands its chrome ScrollView: no wider than the viewport less the vertical
+    # bar's gutter, so the ScrollView finds no content wider than it can show and has no horizontal axis (no bar,
+    # max_scroll_x 0) - for any viewport at least the gutter wide; a narrower one is degenerate (as before). Handing it the full width added a phantom horizontal bar whenever the vertical one was up -
+    # over the bottom 16 px of cells, shortening the content region and the vertical limit by the same 16 px.
+    # Always the gutter, bar or not: no third copy of the ScrollView's bar decision. (VM#scroll_offset= itself does
+    # not clamp x; every scroll path does, and clamp_scroll corrects it at the next layout.)
+    private def clip_content_width(viewport_width : Float64) : Float64
+      {viewport_width - ScrollView::SCROLLBAR_WIDTH, 0.0}.max
     end
 
     private def row_height_pixels(row : Int32) : Float64
@@ -3441,86 +3317,14 @@ module CrymbleUI
       (min_row..max_row).sum { |r| row_sizes[r]? || row_height_pixels(r).to_i32 }.to_f64
     end
 
-    # === Compute visible compound sizes using viewport StickyMath ===
-    #
-    # Compound (merged) cells span multiple rows/columns. When partially scrolled
-    # off-screen, their visible size shrinks. This computes {width, height} for each
-    # compound cell by summing the pixel sizes of its constituent columns/rows that
-    # are currently visible, minus any clipping at the shifting edge.
-    #
-    # Returns: {compound_visible_sizes, compound_clipped_pos}
-    private def compute_compound_visible_sizes(
-        handle_cells : Set(Tuple(Int32, Int32)),
-        visible_cols : Array(Int32), visible_rows : Array(Int32),
-        col_sizes : Array(Int32), row_sizes : Array(Int32),
-        col_offset : Int32, col_positions : Hash(Int32, Int32), col_shifting_index : Int32,
-        row_offset : Int32, row_positions : Hash(Int32, Int32), row_shifting_index : Int32,
-        row_shifted : ShiftedSet, col_shifted : ShiftedSet
-    ) : {Hash(Tuple(Int32, Int32), {Float64, Float64}), Hash(Tuple(Int32, Int32), {Float64, Float64})}
-      compound_visible_sizes = Hash(Tuple(Int32, Int32), {Float64, Float64}).new
-      compound_clipped_pos = Hash(Tuple(Int32, Int32), {Float64, Float64}).new
-
-      visible_col_set = visible_cols.to_set
-      visible_row_set = visible_rows.to_set
-
-      handle_cells.each do |handle_key|
-        bounding = get_bounding_box(handle_key)
-        next if bounding[0] == bounding[1]  # Skip non-merged
-
-        handle = dynamic_handle_cell(handle_key, row_shifted, col_shifted)
-        next unless handle
-
-        w = 0.0
-        h = 0.0
-
-        # Accumulate width from visible columns in bounding box
-        (bounding[0][1]..bounding[1][1]).each do |ci|
-          next unless visible_col_set.includes?(ci)
-
-          pos_x = (col_offset + (col_positions[ci]? || 0)).to_f64
-          pos_clipped_x = pos_x
-          if ci == col_shifting_index
-            pos_clipped_x = {scroll_offset.x, pos_x}.max
-          end
-
-          w += col_sizes[ci].to_f64 + (pos_x - pos_clipped_x)
-
-          if ci == handle[1]
-            pos_clipped_y_for_handle = (row_offset + (row_positions[handle[0]]? || 0)).to_f64
-            if handle[0] == row_shifting_index
-              pos_clipped_y_for_handle = {scroll_offset.y, pos_clipped_y_for_handle}.max
-            end
-            compound_clipped_pos[handle_key] = {pos_clipped_x, pos_clipped_y_for_handle}
-          end
-        end
-
-        # Accumulate height from visible rows in bounding box
-        (bounding[0][0]..bounding[1][0]).each do |ri|
-          next unless visible_row_set.includes?(ri)
-
-          pos_y = (row_offset + (row_positions[ri]? || 0)).to_f64
-          pos_clipped_y = pos_y
-          if ri == row_shifting_index
-            pos_clipped_y = {scroll_offset.y, pos_y}.max
-          end
-
-          h += row_sizes[ri].to_f64 + (pos_y - pos_clipped_y)
-        end
-
-        compound_visible_sizes[handle_key] = {w, h} if w > 0 && h > 0
-      end
-
-      {compound_visible_sizes, compound_clipped_pos}
-    end
-
     # Total content dimensions (cached for performance)
     # Includes ruler offset since content cells are positioned at ruler_offset + col_cum
     private def total_content_width : Float64
-      @cached_total_width ||= ruler_col_width_pixels + (0...@cols).sum { |c| col_width_pixels(c) }
+      @cached_total_width ||= ruler_col_width_pixels + (0...@cols.get).sum { |c| col_width_pixels(c) }
     end
 
     private def total_content_height : Float64
-      @cached_total_height ||= ruler_row_height_pixels + (0...@rows).sum { |r| row_height_pixels(r) }
+      @cached_total_height ||= ruler_row_height_pixels + (0...@rows.get).sum { |r| row_height_pixels(r) }
     end
 
     # Compute content dimensions excluding scrollbar space.
@@ -3544,11 +3348,17 @@ module CrymbleUI
       end
       w -= ScrollView::SCROLLBAR_WIDTH if needs_vscroll && w == full_width
       h -= ScrollView::SCROLLBAR_WIDTH if needs_hscroll && h == full_height
-      {w, h}
+      # A derived size floors at 0: a collapsed (0x0) matrix still "needs" both scrollbars, and -16 x -16 layers
+      # are BAD geometry to the renderer, where an empty one is merely not painted
+      { {w, 0.0}.max, {h, 0.0}.max }
     end
 
-    # Invalidate dimension caches (call when sizes change)
-    private def invalidate_dimension_caches
+    # Invalidate dimension caches (call when sizes change). Every cache is dropped; the dimension Source of each axis
+    # whose line sizes or counts changed (`rows` / `cols`, both by default) moves, which re-derives the rulers that
+    # read that axis's lines (row_dims_rev / col_dims_rev).
+    private def invalidate_dimension_caches(rows : Bool = true, cols : Bool = true)
+      @row_dims_rev.set(@row_dims_rev.version &+ 1) if rows
+      @col_dims_rev.set(@col_dims_rev.version &+ 1) if cols
       @cached_total_width = nil
       @cached_total_height = nil
       @cached_col_sizes = nil
@@ -3581,14 +3391,12 @@ module CrymbleUI
     end
 
     private def max_content_scroll_y : Float64
-      viewport_height = @content_layer.try(&.bounds.height) || @bounds.height
-      (total_content_height - viewport_height).clamp(0.0, Float64::MAX)
+      {total_content_height - @cells_area.height, 0.0}.max
     end
 
     private def max_content_scroll_x : Float64
       return 0.0 if horizontal_clip? # clip horizontally — never scroll sideways
-      viewport_width = @content_layer.try(&.bounds.width) || @bounds.width
-      (total_content_width - viewport_width).clamp(0.0, Float64::MAX)
+      {total_content_width - @cells_area.width, 0.0}.max
     end
 
     # === LAYER OWNER NOTIFICATION HANDLERS ===
@@ -3605,7 +3413,7 @@ module CrymbleUI
     # Reconciliation: transfer state from the old widget instance to this new one.
     #
     # Preserved across rebuilds:
-    #   - @scroll_offset, @cursor_rc (via @[Reconcile] properties + clamping)
+    #   - the scroll (its chrome view's, carried with the view), @cursor_rc (via @[Reconcile] properties; read clamped)
     #   - @col_widths, @row_heights (user's drag-resize state, if grid dims match)
     #   - @last_zoom_factor (prevents false zoom transitions)
     #   - Layer ownership (content_layer.owner_widget → self)
@@ -3613,7 +3421,7 @@ module CrymbleUI
     #
     # Invalidated on rebuild:
     #   - All dimension caches (sizes, cumulative arrays, sticky results)
-    #   - Active cells (force_cell_update triggers fresh creation)
+    #   - Active cells (the dropped visible-index key makes them fresh)
     #   - VM layer buffers: cleared on an adapter-instance swap, or via the pending
     #     flush on an announced (or contract-violating) structural change
     def copy_state_from(old_widget : Widget)
@@ -3621,20 +3429,36 @@ module CrymbleUI
       super
 
       if old = old_widget.as?(VirtualMatrix)
+        # The chrome ScrollView is no DSL child, but it pairs like one: listed here - before App's child reconcile
+        # runs, with its predecessor's id - it is reconciled with the old one (its layers, bands and bar carry by the
+        # own-layer rule; a scrollbar drag in progress keeps its widget) and is in the new tree before the old one is
+        # disposed and the layers are swept. adopt, not add_child: copy_state_from never marks.
+        if old.@content_scroll_view
+          view = chrome_scroll_view
+          adopt(view) unless view.parent.same?(self)
+        end
+
         # The content/cursor/drag layers' owner_widget is re-adopted generically by
         # auto_copy_reconcile_properties (a stale owner drops the layer from
         # Layer.active_layers → invisible, and breaks pull-based bounds). Here we only
-        # re-bind the overlay WIDGETS' back-reference to this new matrix instance.
+        # re-bind the overlay WIDGETS' back-reference to this new matrix instance - a tracked write (their `matrix`
+        # Source): each node re-derives from this instance's Sources.
         {@cursor_overlay_widget, @drag_overlay_widget}.each do |ow|
           ow.try do |w|
             w.matrix = self
-            w.parent = self
+            link_unlisted(w)
           end
         end
+
+        # What the viewport shows: the cells this layout makes are at the scroll the view carries
+        @shown_scroll = old.@shown_scroll
 
         # Fix: Preserve zoom tracking so perform_layout doesn't see false 1.0→1.0
         # transition (new instance defaults @last_zoom_factor = 1.0)
         @last_zoom_factor = old.@last_zoom_factor
+        # The layers carry with their bounds' owner: until this instance's first layout they stand where the old one
+        # laid them out, as its box does
+        @cells_area = old.@cells_area
 
         # Transfer pending invalidation FIRST (e.g. an announce that fired on the old
         # widget before reconciliation rebound the adapter callbacks) — the contract
@@ -3651,7 +3475,10 @@ module CrymbleUI
         # fresh-adapter-per-build apps keep their resize state too. On a dims drift keep
         # the constructor's fresh get_sizes arrays instead: a carried short array would
         # raise IndexError in the scroll clamp below (see fit_custom_sizes' history note).
-        if old.rows == @rows && old.cols == @cols
+        # A pending reload reinstalls the adapter's lines (flush_invalidate_all) - the constructor's are those
+        # already, so the matrix's one layout runs on them - unless content sizing fits them anew on top: then the
+        # carried fit is what the re-fit ends with but for what the reload changed.
+        if old.rows == @rows.get && old.cols == @cols.get && (!@pending_invalidate_all || old.auto_size)
           # DUP, not the array itself: assigning the reference left both matrices sharing ONE
           # buffer (measured — `new.@col_widths.same?(old.@col_widths)`, and a write through the old
           # instance was visible in the new one). Harmless while the old instance is discarded
@@ -3690,16 +3517,17 @@ module CrymbleUI
         if !old.adapter.same?(@adapter)
           # A swapped-in adapter instance has no announce history — deliberate heuristic
           # default: clear everything painted under the old adapter. The sizes carried
-          # above survive (no flush runs, so no get_sizes overwrite).
-          clear_all_vm_layers_for_invalidate
-        elsif (old.rows != @rows || old.cols != @cols) && !@pending_invalidate_all
+          # above survive (no flush runs, so no get_sizes overwrite). The bands are the OLD chrome view's still: they
+          # carry to this matrix's view in the child reconcile that follows, so they are marked there.
+          clear_all_vm_layers_for_invalidate(old.@content_scroll_view)
+        elsif (old.rows != @rows.get || old.cols != @cols.get) && !@pending_invalidate_all
           # Same instance, dims drifted, nothing announced: MatrixAdapter contract
           # violation. Structural changes (dims, sizes, merges, scroll order) must be
           # announced via invalidate_all! at mutation time, before requesting the
           # rebuild that shows them. NOTE: this canary sees DIMS-drifting violations
           # only — a same-dims structural change is invisible at reconcile time.
           msg = "MatrixAdapter contract violation: #{@adapter.class} changed structure " \
-                "(#{old.rows}x#{old.cols} -> #{@rows}x#{@cols}) behind matrix " \
+                "(#{old.rows}x#{old.cols} -> #{@rows.get}x#{@cols.get}) behind matrix " \
                 "'#{id || "unnamed"}' without invalidate_all! — announce structural " \
                 "changes before requesting the rebuild; see VIRTUAL_MATRIX_ARCHITECTURE.md " \
                 "\"Push-Based Adapter Invalidation\""
@@ -3708,9 +3536,9 @@ module CrymbleUI
           {% else %}
             # Release: degrade = late announce, routed through the ONE owner — the
             # pending flush clears every VM layer and re-reads dims + sizes. Pair the
-            # flag with mark_needs_layout exactly like the announce callback (on_all):
-            # the flush only runs when the content layer renders, and this rebuild has
-            # nothing else that reliably wakes it.
+            # flag with a mark (as the announce callback, on_all, pairs it with a render mark):
+            # the flag makes the flush due (pre_render_flush), but only a frame runs it,
+            # and this rebuild has nothing else that reliably wakes one.
             # Gated like every other diagnostic (Widget.enable_warnings): the self-heal below is
             # unconditional, but a spec that provokes the violation on purpose should not print it.
             STDERR.puts "[MATRIX_ADAPTER_CONTRACT] #{msg}" if Widget.enable_warnings
@@ -3721,46 +3549,39 @@ module CrymbleUI
         end
         @cached_total_width = nil
         @cached_total_height = nil
-        invalidate_dimension_caches
-        @force_cell_update = true
+        invalidate_dimension_caches # and the cells are made again (it drops @last_visible_key)
 
         # Clamp cursor to new matrix size if needed
         rc = cursor_rc
-        row = rc[0].clamp(0, {@rows - 1, 0}.max)
-        col = rc[1].clamp(0, {@cols - 1, 0}.max)
+        row = rc[0].clamp(0, {@rows.get - 1, 0}.max)
+        col = rc[1].clamp(0, {@cols.get - 1, 0}.max)
         self.cursor_rc = {row, col}
 
-        # Clamp scroll offset to new grid bounds (e.g. after switching to smaller adapter) — but
-        # NOT while a re-measure is queued. A reconciled instance starts at the ADAPTER's sizes and
-        # only gets its content-measured ones in `flush_auto_size`, later in the same frame; the
-        # maximum here is therefore computed from a grid that is briefly its default size (measured:
-        # 89px of content against a 402px viewport where the real content is 654px), so this clamps
-        # every scrolled position to zero. Inserting a record while scrolled threw the view back to
-        # the top (field report). The flush re-clamps against the final geometry.
-        unless remeasure_pending?
-          @scroll_offset.set(Vec2.new(
-            scroll_offset.x.clamp(0.0, max_content_scroll_x),
-            scroll_offset.y.clamp(0.0, max_content_scroll_y)
-          ))
-        end
+        # The scroll carries with the chrome view (its reconcile, after this) and is clamped to the new grid by the
+        # first layout (clamp_scroll) - not while a re-measure is queued: a reconciled instance starts at the
+        # ADAPTER's sizes (measured: 89px of content against a 402px viewport where the real content is 654px), and
+        # inserting a record while scrolled threw the view back to the top (field report).
 
         # Rebind adapter callbacks to this (new) widget instance
         if adapter = @adapter
           bind_adapter_invalidation(adapter)
         end
 
-        # Tear down the migrated proxy-focus pointer. auto_copy_reconcile_properties
-        # copied @proxy_focused_widget/@proxy_focused_rc from the old widget, but they point
-        # at a cell of the OLD tree — @active_cells is recreated fresh (@force_cell_update
+        # Tear down the migrated proxy edit. auto_copy_reconcile_properties
+        # copied @proxy_edit from the old widget, but it points
+        # at a cell of the OLD tree — @active_cells is recreated fresh (the key dropped
         # above), so the dead pointer can never match a live cell. Every clear-guard is
-        # `if @proxy_focused_widget == <live cell>`, and the re-establish in update_visible_cells
-        # is gated `if @proxy_focused_widget.nil?` — so a non-nil dead pointer is never replaced,
+        # `if proxy_focused_widget.same?(<live cell>)`, and the re-establish in update_visible_cells
+        # is gated `if @proxy_edit.nil?` — so a non-nil dead pointer is never replaced,
         # silently routing forwarded text/keys to the orphan (lost edits). clear_proxy_focus
         # commits the in-flight edit to the (just-rebound) adapter — matching the other proxy
         # teardown paths (flush_invalidate_all, flush_cell_invalidations, zoom) — stops the
-        # orphan's blink timer, and nils the pointers so proxy re-derives onto the live cursor
+        # orphan's blink timer, and drops the record so proxy re-derives onto the live cursor
         # cell on the next update_visible_cells.
         clear_proxy_focus
+        # One owner per edit: the old matrix's record goes too - it is told it leaves for good later (its release
+        # commits only what nobody reconciled), and must not commit this edit a second time
+        old.forget_proxy_edit
 
         # Transfer cursor flash: cancel old timer, restart on new instance if focused.
         # Without this, invalidate_all! → rebuild orphans the timer on the dead instance.

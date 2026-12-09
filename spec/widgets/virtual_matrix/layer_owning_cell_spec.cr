@@ -16,7 +16,7 @@ class LocSwatch < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@width || (constraints.max_width.finite? ? constraints.max_width : 80.0), @height)
   end
 
@@ -61,6 +61,15 @@ class LocTiny
   end
 end
 
+# A LayerBox that takes the place its parent lays it out at, as a grid cell must (a LayerBox places itself at its own
+# x / y; as a cell it would stand at the grid's corner, which the sticky-bounds invariant flags)
+class LocLayerBox < CrymbleUI::LayerBox
+  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+    super
+    @bounds = CrymbleUI::Rect.new(position, @bounds.size)
+  end
+end
+
 # A sticky header row (0) and a sticky column (0); 60 rows by 12 columns, so the grid scrolls both ways. Each cell
 # holds a layer owner of `kind`: a ScrollView (painting its row's colour), a LayerBox, or a whole grid.
 class LocShape
@@ -90,7 +99,7 @@ class LocShape
   private def make(row : Int32, col : Int32) : CrymbleUI::Widget
     case @kind
     when :layer_box
-      CrymbleUI::LayerBox.new(0.0, 0.0, nil, nil).tap(&.add_child(LocSwatch.new(14.0, loc_colour(row))))
+      LocLayerBox.new(0.0, 0.0, nil, nil).tap(&.add_child(LocSwatch.new(14.0, loc_colour(row))))
     when :matrix
       CrymbleUI::VirtualMatrix.new(adapter: LocTiny.new)
     when :text # no layer owner at all: the plain grid
@@ -179,7 +188,7 @@ private def reveal(renderer, app, vm, & : ->) : {Int32, Int32, Bool, Int32}
   moved = CrymbleUI::Layer.order_version != version
   CrymbleUI::LayerRenderer.reset_frame_counters
   renderer.render_frame(app)
-  in_loop = CrymbleUI::LayerRenderer.frame_in_loop_recollect_count
+  in_loop = CrymbleUI::LayerRenderer::FrameCounters.frame_in_loop_recollect_count
   revealed = shown = 0
   vm.active_cells.each_key do |key|
     next if before.includes?(key)
@@ -203,10 +212,12 @@ private def subtree_widgets(widget : CrymbleUI::Widget, into = [] of CrymbleUI::
 end
 
 # THE DETACH CLAIM, around `trigger` and one frame: every cell that left is detached with its GPU freed - each
-# layer of its subtree without a backend and out of that frame's composite list, each widget without its own
-# surfaces - and the registry moved by exactly the layers that left and came (no more, no fewer: a double retire
-# or a missed register shows). What else stands on the grid's layers (rulers, overlays) is still there. Returns
-# how many cells, and how many of their layers, left.
+# layer of its subtree without a backend, the buffer it held disposed, and out of that frame's composite list -
+# and the registry moved by exactly the layers that left and came (no more, no fewer: a double retire or a missed
+# register shows). What else stands on the grid's layers (rulers, overlays) is still there. Returns how many
+# cells, and how many of their layers, left. The positive control: the cells that left HELD something to free - a
+# buffer of a layer of their subtree (every surface the app makes is a layer's) - so "each freed" is not asked of
+# cells that held nothing.
 private def judge_detach(renderer, app, vm, &) : {Int32, Int32}
   before = vm.active_cells.values
   kept = before.to_set
@@ -214,24 +225,30 @@ private def judge_detach(renderer, app, vm, &) : {Int32, Int32}
   sv = vm.content_scroll_view.not_nil!
   grid_layers = [vm.content_layer, sv.sticky_row_layer, sv.sticky_col_layer, sv.sticky_corner_layer].compact
   others = grid_layers.flat_map { |layer| layer.widgets.reject { |w| kept.includes?(w) }.map { |w| {layer, w} } }
+  # The buffers each cell's subtree's layers hold now: the ones of a cell that leaves must be RELEASED - asked of
+  # the surface itself, not only of the layer that dropped it
+  held = before.to_h do |cell|
+    buffers = [] of CrymbleUI::RenderBackend
+    subtree_layers(cell).each { |layer| layer.backend.try { |buffer| buffers << buffer } }
+    {cell, buffers}
+  end
   yield
   renderer.render_frame(app)
   detached = before.select(&.parent.nil?)
+  (detached.sum { |cell| held[cell].size } > 0).should be_true,
+    "the #{detached.size} cells that left held no layer buffer - nothing to free"
   attached = vm.active_cells.values.reject { |w| kept.includes?(w) }
   left = detached.sum { |w| subtree_layers(w).size }
   came = attached.sum { |w| subtree_layers(w).size }
   composited = renderer.cached_layers.not_nil!
   detached.each do |cell|
+    held[cell].each { |surface| surface.disposed?.should be_true }
     subtree_layers(cell).each do |layer|
       layer.backend.should be_nil
       composited.includes?(layer).should be_false
     end
     subtree_widgets(cell).each do |w|
-      w.widget_backend.should be_nil
-      w.background_backend.should be_nil
-      w.rendered_to_layer_at_current_bounds?.should be_false
       w.primitives_node.should be_nil # out of the global zoom/theme Sources' dependents
-      w.@slot_buffer_pos.should be_nil # no slot it could be skipped against when it returns
     end
   end
   CrymbleUI::Layer.registry_size.should eq(registry - left + came)
@@ -633,13 +650,13 @@ describe "a grid cell that owns a layer" do
         CrymbleUI::LayerRenderer.reset_frame_counters
         app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, notches), scrollbar_point(vm))
         renderer.render_frame(app)
-        CrymbleUI::LayerRenderer.frame_layer_recollect_count.should eq(0)
+        CrymbleUI::LayerRenderer::FrameCounters.frame_layer_recollect_count.should eq(0)
       end
       drag_thumb(app, vm, 120.0)
       CrymbleUI::LayerRenderer.reset_frame_counters
       renderer.render_frame(app)
       (vm.scroll_offset.y > 0.0).should be_true # instrument
-      CrymbleUI::LayerRenderer.frame_layer_recollect_count.should eq(0)
+      CrymbleUI::LayerRenderer::FrameCounters.frame_layer_recollect_count.should eq(0)
     end
 
     it "revealing many owners re-collects once in the frame" do
@@ -647,8 +664,8 @@ describe "a grid cell that owns a layer" do
       drag_thumb(app, vm, 120.0)
       CrymbleUI::LayerRenderer.reset_frame_counters
       renderer.render_frame(app)
-      CrymbleUI::LayerRenderer.frame_in_loop_recollect_count.should eq(1)
-      CrymbleUI::LayerRenderer.frame_layer_recollect_count.should eq(1) # and none at the frame's start
+      CrymbleUI::LayerRenderer::FrameCounters.frame_in_loop_recollect_count.should eq(1)
+      CrymbleUI::LayerRenderer::FrameCounters.frame_layer_recollect_count.should eq(1) # and none at the frame's start
     end
   end
   # A cell that left lets go of its subscriptions to the global zoom and theme (its pull node): a grid scrolled
@@ -670,19 +687,28 @@ describe "a grid cell that owns a layer" do
     at_top[2].should eq(at_top[0])
   end
 
-  # Cells an adapter hands back return one notch at a time - frames that do NOT clear the buffer, so a stale slot
-  # stamp would let a returning cell be skipped and show what another cell left there.
+  # Cells an adapter hands back return one notch at a time - frames that do NOT wipe the buffer, so whatever a
+  # returning cell is judged by (a slot stamp, a damage record's pairing) could let it be skipped and show what
+  # another cell left there.
   it "shows each cell an adapter hands back with its own content, returning on frames that keep the buffer" do
     shape = LocShape.new(reuse: true)
     views = (0..60).map { |row| shape.cell_paint(row, 1) } # the instances the adapter hands the grid, every time
     renderer, app, vm = loc_app(LocApp.new(shape))
     left = Set(Int32).new
     judged = clears = 0
+    content = vm.content_layer.not_nil!
     [-1.0, 1.0].each do |notch|
       120.times do
+        # A frame KEEPS the buffer when it neither replaces it, nor clears it whole (a clear of the whole buffer, or
+        # damage covering it all: clear_region over the buffer's area; a recenter's move or strips clear less)
+        backend = content.backend.as(CrymbleUI::Testing::TestRenderBackend)
+        region_px = backend.clear_region_pixels
+        whole_clears = backend.clear_count
         app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, notch), scrollbar_point(vm))
         renderer.render_frame(app)
-        clears += 1 if vm.content_layer.not_nil!.buffer_just_cleared
+        now = content.backend.as(CrymbleUI::Testing::TestRenderBackend)
+        clears += 1 if !now.same?(backend) || now.clear_count > whole_clears ||
+                       now.clear_region_pixels - region_px >= now.width.to_i64 * now.height
         (0..60).each do |row|
           next left << row if views[row].parent.nil?
           next unless left.includes?(row) && (at = shown_point(vm, {row, 1}))

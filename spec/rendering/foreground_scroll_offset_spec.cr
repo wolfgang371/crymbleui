@@ -22,7 +22,7 @@ class FgFiller < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width, 40.0)
   end
 
@@ -75,7 +75,7 @@ describe "foreground primitives inside a scrolled ScrollView" do
     before.not_nil!.should be_close(box.absolute_bounds.y.to_i, 2)
 
     scroll = 60.0
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, scroll))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, scroll)
     renderer.render_frame(app)
 
     # The box scrolled up by `scroll`; its foreground must have gone with it.

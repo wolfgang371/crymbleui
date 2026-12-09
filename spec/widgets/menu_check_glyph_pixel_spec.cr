@@ -36,7 +36,7 @@ describe "checkable MenuItem draws its check-glyph in pixels" do
     app.root_widget = window
 
     renderer.render_frame(app)
-    menu.on_click # open the dropdown
+    menu.trigger_click # open the dropdown
     renderer.render_frame(app)
 
     popup = window.find_all_popups.first

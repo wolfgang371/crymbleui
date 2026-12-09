@@ -1,4 +1,5 @@
 require "./types"
+require "./clock"
 
 module CrymbleUI
     # A scheduled timer, as App#every / App#after return it: `cancel` stops it. Cancelling a timer
@@ -43,9 +44,11 @@ module CrymbleUI
         # Returns timer ID that can be used to cancel
         def schedule(delay : Time::Span, repeating : Bool = false, &block : -> Nil) : Int32
             id = @next_id
-            @next_id += 1
+            # Wraps rather than raises. After 2^32 schedules an id repeats: a live timer outliving 4e9 later ones is
+            # not a real case, but a stale holder's cancel(old_id) would then cancel an unrelated new timer.
+            @next_id &+= 1
 
-            wake_time = Time.instant + delay
+            wake_time = Clock.now + delay
             interval = repeating ? delay : nil
 
             timer = Entry.new(id, wake_time, interval, block)
@@ -80,7 +83,7 @@ module CrymbleUI
         def next_wake_time : Time::Span?
             return nil if @timers.empty?
 
-            now = Time.instant
+            now = Clock.now
             next_timer = @timers.first
             remaining = next_timer.wake_time - now
 
@@ -90,9 +93,11 @@ module CrymbleUI
 
         # Run all expired timers
         # Returns number of timers that fired.
-        # `now` is injectable so the reschedule grid can be tested deterministically.
-        def run_expired_timers(now : Time::Instant = Time.instant) : Int32
+        # The time is Clock's, as schedule's and next_wake_time's: one clock (a spec moves it with Clock.advance). Read
+        # once: a callback that moves the clock changes neither which timers this pass fires nor where they reschedule.
+        def run_expired_timers : Int32
             return 0 if @timers.empty?
+            now = Clock.now
 
             fired_count = 0
 

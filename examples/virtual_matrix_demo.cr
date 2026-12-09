@@ -32,7 +32,7 @@ class VirtualMatrixDemoApp < CrymbleUI::App
 
   {% if flag?(:scroll_autotest) %}
     # IN-PROCESS scroll driver, for measuring REAL SFML frame cost (build with
-    # -Dscroll_autotest -DPERF_LOG -DPROFILE and run under DISPLAY=:0; read /tmp/perf_log.txt).
+    # -Dscroll_autotest and run under DISPLAY=:0 with CRYMBLE_WORKLOG=/tmp/work.tsv; read that per-frame ledger).
     #
     # It drives the app's OWN wheel entry point on the renderer's own loop, which is what makes the
     # numbers real: the frames are rendered by SFML, through the same event path a hand-scroll takes.

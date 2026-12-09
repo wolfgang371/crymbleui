@@ -26,7 +26,7 @@ describe CrymbleUI::Widgets::DirBrowser::MatrixAdapter do
             adapter.on_select_dir = ->(name : String) { selected = name; nil }
 
             btn = adapter.cell_paint(1, 0).as(CrymbleUI::Button)
-            btn.on_click
+            btn.trigger_click
 
             navigated_to.should be_nil, "a single click walked into the directory"
             selected.should eq("../"), "a single click must select it, trailing slash and all"
@@ -38,8 +38,8 @@ describe CrymbleUI::Widgets::DirBrowser::MatrixAdapter do
             navigated_to : String? = nil
             adapter.on_navigate = ->(name : String) { navigated_to = name; nil }
 
-            adapter.cell_paint(1, 0).as(CrymbleUI::Button).on_click
-            adapter.cell_paint(1, 0).as(CrymbleUI::Button).on_click
+            adapter.cell_paint(1, 0).as(CrymbleUI::Button).trigger_click
+            adapter.cell_paint(1, 0).as(CrymbleUI::Button).trigger_click
 
             navigated_to.should eq("..")
         end
@@ -53,7 +53,7 @@ describe CrymbleUI::Widgets::DirBrowser::MatrixAdapter do
             adapter.on_select_file = ->(n : String) { selected = n; nil }
 
             btn = adapter.cell_paint(1, 0).as(CrymbleUI::Button)
-            btn.on_click
+            btn.trigger_click
 
             navigated_to.should be_nil
             selected.should eq("hello.txt")
@@ -72,31 +72,31 @@ describe CrymbleUI::Widgets::DirBrowser::MatrixAdapter do
             adapter.on_accept = ->(n : String) { accepted = n; nil }
 
             btn1 = adapter.cell_paint(1, 0).as(CrymbleUI::Button)
-            btn1.on_click   # first click → just selects
+            btn1.trigger_click   # first click → just selects
 
             # Second click on the same row, well within the double-click
             # window. We re-fetch the button because cell_paint constructs
             # a fresh widget each call (the adapter is what holds state).
             btn2 = adapter.cell_paint(1, 0).as(CrymbleUI::Button)
-            btn2.on_click
+            btn2.trigger_click
 
             accepted.should eq("hello.txt")
         end
 
         # RED FIRST: activation must not expire. The rule is "the first click
         # SELECTS and the second ACTS" — a two-step activation, not a double-click — so a user who
-        # selects a row, looks at it, and clicks again must still get the action. This example
-        # SLEEPS on purpose and that cannot make it flaky: more delay only makes the assertion
-        # more true. It was RED while the predicate consulted the clock.
+        # selects a row, looks at it, and clicks again must still get the action. The clock
+        # moves on between the clicks, past any double-click window (the spec clock: real time
+        # moves nothing). It was RED while the predicate consulted the clock.
         it "a second click on the same row acts however long the user took over it" do
             adapter = CrymbleUI::Widgets::DirBrowser::MatrixAdapter.new
             adapter.items = [{"subdir/", "", "", dir_info}]
             nav_calls : Array(String) = [] of String
             adapter.on_navigate = ->(n : String) { nav_calls << n; nil }
 
-            adapter.cell_paint(1, 0).as(CrymbleUI::Button).on_click
-            sleep 0.6.seconds # longer than the 500 ms window this used to be gated on
-            adapter.cell_paint(1, 0).as(CrymbleUI::Button).on_click
+            adapter.cell_paint(1, 0).as(CrymbleUI::Button).trigger_click
+            CrymbleUI::Clock.advance(1.hour) # longer than the 500 ms window this used to be gated on, or any other
+            adapter.cell_paint(1, 0).as(CrymbleUI::Button).trigger_click
 
             nav_calls.should eq(["subdir"]),
               "the second click did not act — activation is still expiring on wall clock"
@@ -116,14 +116,14 @@ describe CrymbleUI::Widgets::DirBrowser::MatrixAdapter do
             adapter.on_accept = ->(n : String) { accepted = n; nil }
             adapter.on_select_file = ->(n : String) { selected << n; nil }
 
-            adapter.cell_paint(1, 0).as(CrymbleUI::Button).on_click # select hello.txt
-            adapter.cell_paint(2, 0).as(CrymbleUI::Button).on_click # a DIFFERENT row
+            adapter.cell_paint(1, 0).as(CrymbleUI::Button).trigger_click # select hello.txt
+            adapter.cell_paint(2, 0).as(CrymbleUI::Button).trigger_click # a DIFFERENT row
 
             accepted.should be_nil, "clicking a different row completed the previous row's activation"
             selected.should eq(["hello.txt", "other.txt"]), "the second click did not re-select"
 
             # ...and the row now selected still accepts on ITS second click.
-            adapter.cell_paint(2, 0).as(CrymbleUI::Button).on_click
+            adapter.cell_paint(2, 0).as(CrymbleUI::Button).trigger_click
             accepted.should eq("other.txt")
         end
 
@@ -135,8 +135,8 @@ describe CrymbleUI::Widgets::DirBrowser::MatrixAdapter do
             adapter.on_accept = ->(n : String) { accepted = n; nil }
             adapter.on_navigate = ->(n : String) { nav_calls << n; nil }
 
-            adapter.cell_paint(1, 0).as(CrymbleUI::Button).on_click
-            adapter.cell_paint(1, 0).as(CrymbleUI::Button).on_click
+            adapter.cell_paint(1, 0).as(CrymbleUI::Button).trigger_click
+            adapter.cell_paint(1, 0).as(CrymbleUI::Button).trigger_click
 
             accepted.should be_nil, "a directory is never ACCEPTED as the chosen file"
             # Was 2, when every click navigated. The first click now selects, so a double-click

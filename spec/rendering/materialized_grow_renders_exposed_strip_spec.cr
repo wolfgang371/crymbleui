@@ -4,16 +4,16 @@ require "../../src/widgets/button"
 require "../../src/layout/hstack"
 require "../../src/testing/test_renderer"
 
-# / when a materialized (non-viewport_cache) layer GROWS within its over-allocated backend,
-# LayerRenderer#repaint_exposed_on_grow scissored-clears the newly-exposed strip and selectively re-renders
-# only the widgets it uncovered (no full clear, no propagation storm).
+# / when a materialized (non-viewport_cache) layer GROWS within its over-allocated backend, its next damage pass
+# (prepare_layers marks it) repaints the newly-exposed strip from its record - the extent changed - and the widgets
+# it uncovered (no full clear, no propagation storm).
 #
 # NOTE (option X): the original symptom — content CLIPPED beyond a narrow panel, then exposed
 # on widen ("nonappearing buttons during resize") — can no longer occur for non-scrolling content: the
 # panel now floors+grows to its content width, so chrome never clips (that behaviour is covered by
 # spec/rendering/panel_width_floor_spec.cr). The two clip-then-expose tests that proved the old symptom were
-# retired with that change. repaint_exposed_on_grow still earns its keep on the grow path: it clears the
-# newly-exposed MARGIN (stale pixels) and stays storm-free — which the tests below pin.
+# retired with that change. The grow path still has to clear the newly-exposed MARGIN (stale pixels) and stay
+# storm-free — which the tests below pin.
 
 describe "Materialized layer grow services the newly-exposed strip" do
   it "clears the newly-exposed bottom strip on a height grow" do
@@ -90,7 +90,7 @@ describe "Materialized layer grow services the newly-exposed strip" do
     renderer.render_frame(app)
     # Poke a stale color into the over-allocated margin (layer-local x just beyond the old width 400),
     # in a region the coming grow will EXPOSE but no widget covers. Simulates a margin left stale by a
-    # reactive theme recolor (which doesn't reclear the backend). Without the scissored-clear it lingers.
+    # reactive theme recolor (which doesn't reclear the backend). Without the strip's damage clear it lingers.
     stale = CrymbleUI::Color.new(255, 0, 0, 255)
     backend.fill_rect(CrymbleUI::Rect.new(405.0, 40.0, 8.0, 8.0), stale)
     app.handle_mouse_move(CrymbleUI::Vec2.new(right + 30.0, panel.y + 150.0)) # grow: width 400 → 430

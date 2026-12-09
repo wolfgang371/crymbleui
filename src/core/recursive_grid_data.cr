@@ -16,7 +16,7 @@ module CrymbleUI
     class Grid(T)
       @@version = 0  # caching helper
       @@mutex = Mutex.new
-      @version = -1
+      @version : Int32? = nil # nil: never computed (a -1 sentinel would collide with a wrapped @@version)
       @input : Array(Array(T | Grid(T)))
       @offsets = {Array(Int32).new, Array(Int32).new}
       @elements = Array(Tuple(T, Index, Index, Grid(T), Index)).new  # {value, bounding_min, bounding_max, local_grid, local_index}
@@ -30,7 +30,7 @@ module CrymbleUI
       def replace(&) : Nil
         @input = yield(@input).map(&.map(&.as(T | Grid(T))))
         @@mutex.synchronize do
-          @@version += 1
+          @@version &+= 1
         end
       end
 

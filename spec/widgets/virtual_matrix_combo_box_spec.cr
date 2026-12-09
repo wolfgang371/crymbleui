@@ -92,11 +92,12 @@ end
 
 private def setup_combo_matrix(matrix, width = 600, height = 300)
   renderer = CrymbleUI::Testing::TestRenderer.new(width, height)
+  # In a Window, as every app's tree is: an open popup mounts there (with no window it would be made and never shown)
+  window = CrymbleUI::Window.new("combo", width, height)
+  window.add_child(matrix)
   app = TestApp.new
-  app.root_widget = matrix
+  app.root_widget = window
   app.build_tree
-  constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(width.to_f64, height.to_f64))
-  matrix.layout(constraints, CrymbleUI::Vec2.zero)
   renderer.render_frame(app)
   {renderer, app}
 end
@@ -345,10 +346,7 @@ describe "VirtualMatrix ComboBox proxy focus" do
   it "Enter re-opens popup after confirm+invalidate_all (proxy focus survives cell recreation)" do
     adapter = ComboBoxInvalidatingAdapter.new
     matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "inv_matrix")
-    app = TestApp.new
-    app.root_widget = matrix
-    app.build_tree
-    renderer = CrymbleUI::Testing::TestRenderer.new(600, 300)
+    renderer, app = setup_combo_matrix(matrix)
     renderer.settle_rendering(app)
 
     fm = CrymbleUI::Widget.focus_manager
@@ -507,6 +505,7 @@ describe "on_key_down 4-param dispatch (signature regression)" do
 
   it "ComboBox.on_key_down is reached via 4-arg call" do
     cb = CrymbleUI::ComboBox.new(items: ["A", "B"], selected: 0)
+    CrymbleUI::Window.new("combo", 400, 300).add_child(cb) # a combo with no window over it does not open
     widget_ref : CrymbleUI::Widget = cb
     # Enter on collapsed ComboBox via 4-arg call
     result = widget_ref.on_key_down(SF::Keyboard::Key::Enter, false, false, false)
@@ -570,12 +569,14 @@ private def setup_recording_matrix_with_sibling(adapter)
   root = CrymbleUI::VStack.new(spacing: 0.0, padding: 0.0)
   root.add_child(matrix)
   root.add_child(sibling)
+  # In a Window, as every app's tree is: a combo with no window over it does not open
+  window = CrymbleUI::Window.new("combo", 600, 400)
+  window.add_child(root)
 
   renderer = CrymbleUI::Testing::TestRenderer.new(600, 400)
   app = TestApp.new
-  app.root_widget = root
+  app.root_widget = window
   app.build_tree
-  root.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(600.0, 400.0)), CrymbleUI::Vec2.zero)
   renderer.render_frame(app)
 
   {renderer, app, matrix, sibling}
@@ -692,12 +693,14 @@ describe "VirtualMatrix ComboBox Tab/Shift+Tab" do
     root = CrymbleUI::VStack.new(spacing: 0.0, padding: 0.0)
     root.add_child(combo)
     root.add_child(button)
+    # In a Window, as every app's tree is: a combo with no window over it does not open
+    window = CrymbleUI::Window.new("combo", 400, 300)
+    window.add_child(root)
 
     renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
     app = TestApp.new
-    app.root_widget = root
+    app.root_widget = window
     app.build_tree
-    root.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0)), CrymbleUI::Vec2.zero)
     renderer.render_frame(app)
 
     fm = CrymbleUI::Widget.focus_manager
@@ -716,7 +719,7 @@ describe "VirtualMatrix ComboBox Tab/Shift+Tab" do
   # NB: no "Tab after invalidate-while-open" test. A matrix rebuild while a popup is
   # open orphans/closes the popup (see ComboBox#expand's mark_needs_render rationale),
   # and embrace only ever invalidates on SELECT — which collapses first — so the
-  # preserved-open-popup branch in copy_state_from is unreachable here. The on_tab
+  # preserved-open-popup branch in copy_state_from is unreachable here. The Tab (on_key)
   # re-bind there is consistency with the existing on_select/on_cancel/on_click_outside
   # re-binds in the same branch (defensive, untested-by-design like those three).
 
@@ -747,8 +750,9 @@ end
 # ScrollView.
 describe "VirtualMatrix cell editor popup position" do
   it "opens at the cell the user sees, with the matrix scrolled" do
-    matrix = make_combo_matrix
-    renderer, app = setup_combo_matrix(matrix, width: 200, height: 200)
+    # wide enough to scroll, in a window the list fits at the cell's x (else it is clamped into the window)
+    matrix = CrymbleUI::VirtualMatrix.new(ComboBoxTestAdapter.new(3, 12), id: "combo_matrix")
+    renderer, app = setup_combo_matrix(matrix)
 
     fm = CrymbleUI::Widget.focus_manager
     fm.focus(matrix)
@@ -765,6 +769,7 @@ describe "VirtualMatrix cell editor popup position" do
 
     combo.expand
     popup = combo.current_popup.not_nil!
+    (painted.x + popup.bounds.width).should be <= 600.0 # the regime: it fits there
     popup.bounds.x.should be_close(painted.x, 0.5)
   end
 end

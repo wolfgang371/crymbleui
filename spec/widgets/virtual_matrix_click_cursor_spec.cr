@@ -12,7 +12,7 @@ require "../../src/dsl/builder"
 # to that cell even when VirtualMatrix is inside a scrolled ScrollView.
 #
 # ROOT CAUSE: Two bugs conspired:
-# 1. ScrollView.hit_test_with_offset bypassed widget hit_test overrides,
+# 1. ScrollView#hit_test bypassed widget hit_test overrides (it once walked its content's children itself),
 #    so VirtualMatrix's "return self" was ignored and cell widgets got hits.
 # 2. on_mouse_down receives screen-space coordinates from App, but
 #    point_to_cell used content-space absolute_bounds to convert.

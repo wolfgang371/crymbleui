@@ -16,7 +16,7 @@ class FocusableTestWidget < CrymbleUI::Widget
     @bounds
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@bounds.width, @bounds.height)
   end
 
@@ -155,51 +155,69 @@ describe CrymbleUI::FocusNavigator do
     end
   end
 
-  describe "focus_override" do
-    it "uses explicit override when specified for direction" do
-      navigator = CrymbleUI::FocusNavigator.new
+  # The same layouts for each arrow, turned to face it: a widget is placed by its centre's offset AHEAD of the current
+  # one (along the arrow) and ASIDE of it (across), and by its length along and across. The current widget is
+  # 30 along by 100 across, centred on (500, 500). Every coordinate is exact in binary, so each score is too.
+  describe "#find_neighbor, for each arrow" do
+    {% for arrow in [{:up, true, -1.0}, {:down, true, 1.0}, {:left, false, -1.0}, {:right, false, 1.0}] %}
+      describe {{ arrow[0].id.stringify }} do
+        place = ->(id : String, ahead : Float64, aside : Float64, along : Float64, across : Float64) do
+          vertical = {{ arrow[1] }}
+          sign = {{ arrow[2] }}
+          cx, cy = vertical ? {500.0 + aside, 500.0 + sign * ahead} : {500.0 + sign * ahead, 500.0 + aside}
+          w, h = vertical ? {across, along} : {along, across}
+          FocusableTestWidget.new(id, cx - w / 2.0, cy - h / 2.0, w, h)
+        end
+        current = place.call("current", 0.0, 0.0, 30.0, 100.0)
 
-      current = FocusableTestWidget.new("current", 100.0, 100.0)
-      spatial_up = FocusableTestWidget.new("spatial_up", 100.0, 50.0)  # Spatially above
-      override_target = FocusableTestWidget.new("override_id", 200.0, 200.0)  # Far away
+        it "takes a nearer diagonal over a farther aligned one when its offset costs less than the distance it saves" do
+          aligned = place.call("aligned", 100.0, 0.0, 30.0, 100.0)
+          diagonal = place.call("diagonal", 50.0, 80.0, 30.0, 100.0) # 50 + 80 * 0.1 = 58 < 100
+          CrymbleUI::FocusNavigator.new.find_neighbor(current, [current, aligned, diagonal], {{ arrow[0] }}).should eq(diagonal)
+        end
 
-      # Set explicit override for Up direction
-      current.focus_override = CrymbleUI::FocusOverride.new(up: "override_id")
+        it "takes the farther aligned one when the diagonal's offset costs more than the distance it saves" do
+          aligned = place.call("aligned", 100.0, 0.0, 30.0, 100.0)
+          diagonal = place.call("diagonal", 95.0, 80.0, 30.0, 100.0) # 95 + 80 * 0.1 = 103 > 100
+          CrymbleUI::FocusNavigator.new.find_neighbor(current, [current, diagonal, aligned], {{ arrow[0] }}).should eq(aligned)
+        end
 
-      result = navigator.find_neighbor(current, [spatial_up, override_target], :up)
+        it "never takes a widget that only touches the current one's side, on either side" do
+          far = place.call("far", 400.0, 0.0, 30.0, 100.0)
+          touch_low = place.call("touch_low", 20.0, -100.0, 30.0, 100.0)  # its far edge is the current one's near edge
+          touch_high = place.call("touch_high", 20.0, 100.0, 30.0, 100.0) # its near edge is the current one's far edge
+          navigator = CrymbleUI::FocusNavigator.new
+          navigator.find_neighbor(current, [current, touch_low], {{ arrow[0] }}).should be_nil
+          navigator.find_neighbor(current, [current, touch_high], {{ arrow[0] }}).should be_nil
+          navigator.find_neighbor(current, [current, touch_low, touch_high, far], {{ arrow[0] }}).should eq(far)
+        end
 
-      # Should use override, not spatial navigation
-      result.should eq(override_target)
-    end
+        it "takes a widget that overlaps the current one's side by a pixel, on either side" do
+          navigator = CrymbleUI::FocusNavigator.new
+          low = place.call("low", 20.0, -99.0, 30.0, 100.0)
+          high = place.call("high", 20.0, 99.0, 30.0, 100.0)
+          navigator.find_neighbor(current, [current, low], {{ arrow[0] }}).should eq(low)
+          navigator.find_neighbor(current, [current, high], {{ arrow[0] }}).should eq(high)
+        end
 
-    it "falls back to spatial navigation when override ID not found" do
-      navigator = CrymbleUI::FocusNavigator.new
+        it "needs the centre more than DIRECTION_THRESHOLD ahead: exactly 1 px is not ahead, 1.5 px is, behind never" do
+          navigator = CrymbleUI::FocusNavigator.new
+          at_threshold = place.call("at", 1.0, 0.0, 30.0, 100.0)
+          past_threshold = place.call("past", 1.5, 0.0, 30.0, 100.0)
+          behind = place.call("behind", -100.0, 0.0, 30.0, 100.0)
+          navigator.find_neighbor(current, [current, at_threshold], {{ arrow[0] }}).should be_nil
+          navigator.find_neighbor(current, [current, behind], {{ arrow[0] }}).should be_nil
+          navigator.find_neighbor(current, [current, behind, at_threshold, past_threshold], {{ arrow[0] }}).should eq(past_threshold)
+        end
 
-      current = FocusableTestWidget.new("current", 100.0, 100.0)
-      spatial_up = FocusableTestWidget.new("spatial_up", 100.0, 50.0)
-
-      # Set override to non-existent ID
-      current.focus_override = CrymbleUI::FocusOverride.new(up: "nonexistent")
-
-      result = navigator.find_neighbor(current, [spatial_up], :up)
-
-      # Should fall back to spatial navigation
-      result.should eq(spatial_up)
-    end
-
-    it "uses spatial navigation when no override for direction" do
-      navigator = CrymbleUI::FocusNavigator.new
-
-      current = FocusableTestWidget.new("current", 100.0, 100.0)
-      spatial_up = FocusableTestWidget.new("spatial_up", 100.0, 50.0)
-
-      # Set override for different direction
-      current.focus_override = CrymbleUI::FocusOverride.new(down: "some_id")
-
-      result = navigator.find_neighbor(current, [spatial_up], :up)
-
-      # Should use spatial navigation
-      result.should eq(spatial_up)
-    end
+        it "breaks a tie of equal scores by candidate order: the first one wins" do
+          navigator = CrymbleUI::FocusNavigator.new
+          low = place.call("low", 100.0, -20.0, 30.0, 100.0)  # 100 + 20 * 0.1
+          high = place.call("high", 100.0, 20.0, 30.0, 100.0) # the same score
+          navigator.find_neighbor(current, [current, low, high], {{ arrow[0] }}).should eq(low)
+          navigator.find_neighbor(current, [current, high, low], {{ arrow[0] }}).should eq(high)
+        end
+      end
+    {% end %}
   end
 end

@@ -5,7 +5,7 @@ require "../../src/dsl/primitive_builder"
 class TestPrimitiveWidget < CrymbleUI::Widget
   include CrymbleUI::PrimitiveBuilder
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100, 50)
   end
 
@@ -33,25 +33,7 @@ class NeverCacheWidget < CrymbleUI::Widget
     CrymbleUI::CachePolicy::Never
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
-    CrymbleUI::Size.new(100, 50)
-  end
-
-  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
-    @bounds = CrymbleUI::Rect.new(position.x, position.y, 100, 50)
-  end
-
-  def to_primitives(bounds : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
-    [CrymbleUI::FillRect.new(bounds, CrymbleUI::Color.new(255, 255, 255, 255))] of CrymbleUI::DrawPrimitive
-  end
-end
-
-class StaticCacheWidget < CrymbleUI::Widget
-  def cache_policy : CrymbleUI::CachePolicy
-    CrymbleUI::CachePolicy::Static
-  end
-
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100, 50)
   end
 
@@ -176,18 +158,6 @@ describe "Primitive Rendering Infrastructure" do
       # Third call regenerates
       primitives3 = widget.get_primitives(bounds)
       primitives3.should_not be(primitives1)
-    end
-
-    it "Static policy caches forever" do
-      widget = StaticCacheWidget.new
-      bounds = CrymbleUI::Rect.new(0, 0, 100, 50)
-
-      primitives1 = widget.get_primitives(bounds)
-      widget.mark_needs_render  # Try to invalidate
-      primitives2 = widget.get_primitives(bounds)
-
-      # Should be same object (cached forever)
-      primitives1.should be(primitives2)
     end
   end
 end

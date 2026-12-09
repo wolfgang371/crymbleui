@@ -13,9 +13,9 @@ module CrymbleUI
     class_property composite_emits : Int32 = 0
 
     # Bumped when the composite SET or ORDER changes without a layout: a boundary re-z'd (a panel raised, a
-    # LayerBox or popup), or a layer owner attached to or detached from the tree by its container (a grid's
-    # cells). The renderer re-collects after a layout, and compares this at the start of each frame and around
-    # each owner's flush.
+    # LayerBox or popup), or a layer joining or leaving the registry (Layer#register / #unregister: made, retired
+    # with its owner - a grid's cell, a closed popup - or back). The renderer re-collects after a layout, and
+    # compares this at the start of each frame and around each owner's flush.
     class_getter order_version : Int32 = 0
 
     def self.reorder! : Nil
@@ -67,8 +67,8 @@ module CrymbleUI
     # A layer owner, its own layers (in their z order) and its place in tree order.
     private record Group, owner : Widget, layers : Array(Layer), index : Int32
 
-    @nested = Hash(Layer, Array(Group)).new.compare_by_identity
-    @owned = Set(Layer).new.compare_by_identity
+    @nested = Hash(Layer, Array(Group)).new
+    @owned = Set(Layer).new
     @roots = [] of Group
     @tree_popups = [] of Group
     @overlays = [] of Group
@@ -84,7 +84,7 @@ module CrymbleUI
 
     # `painting`: the layer `widget` is painted into; `opened`: inside a Window overlay.
     private def walk(widget : Widget, painting : Layer?, opened = false) : Nil
-      Layer.composite_walk_visits += 1
+      Layer.composite_walk_visits &+= 1
       if own = own_layers(widget)
         group = Group.new(widget, own, @owned.size) # its first layer's position in the walk: tree order
         own.each { |l| @owned << l }
@@ -123,7 +123,7 @@ module CrymbleUI
         groups = @nested.delete(x).not_nil!
         raise CompositeOrderError.new("#{groups.map(&.owner.class).join(", ")} painted into layer #{x.id}, which no widget in the tree owns") if Layer.strict_nesting
         groups.each do |g|
-          Layer.orphaned_nestings += 1
+          Layer.orphaned_nestings &+= 1
           if home = owned_painting_layer(g.owner)
             (@nested[home] ||= [] of Group) << g
           else
@@ -134,17 +134,13 @@ module CrymbleUI
     end
 
     private def owned_painting_layer(owner : Widget) : Layer?
-      node = owner.parent
-      while node
-        {node.layer, node.render_layer}.each { |l| return l if l && @owned.includes?(l) }
-        node = node.parent
-      end
+      owner.each_ancestor { |node| {node.layer, node.render_layer}.each { |l| return l if l && @owned.includes?(l) } }
       nil
     end
 
     private def emit(group : Group) : Nil
       group.layers.each do |layer|
-        Layer.composite_emits += 1
+        Layer.composite_emits &+= 1
         @layers << layer
         emit_sorted(@nested[layer]?, layer.owner_widget)
       end
@@ -170,7 +166,7 @@ module CrymbleUI
     private def assert_complete : Nil
       return if @layers.size == @owned.size
       raise CompositeOrderError.new("composite order emitted #{@layers.size} of #{@owned.size} layers") if Layer.strict_nesting
-      Layer.orphaned_nestings += 1
+      Layer.orphaned_nestings &+= 1
     end
   end
 end

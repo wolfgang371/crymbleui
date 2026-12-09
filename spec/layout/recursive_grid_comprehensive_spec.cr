@@ -887,7 +887,7 @@ describe "RecursiveGrid comprehensive bounds" do
     # Sub-grid border adds 2*6=12 to each dimension.
     # Outer virtual col widths (correct): col0=max(18.4+12, 26.8+12)=38.8, col1=max(35.2+12,18.4+12)=47.2
     # Both outer cells (sub_top, sub_bot) have width=38.8+47.2=86.0
-    # Inside sub_top (content=86-12=74 wide): col0=38.8-12=26.8? No — parent_col_widths gives
+    # Inside sub_top (content=86-12=74 wide): col0=38.8-12=26.8? No — parent_sizes gives
     #   content widths; col0 content=26.8, col1 content=35.2
     # Ground truth from fixed code (bfa3647):
     #   outer: 86.0×72.0
@@ -1422,7 +1422,7 @@ describe "RecursiveGrid comprehensive bounds" do
     # With 1.5× tight: outer = 163.2×210
     # Scale factors:
     #   x_scale = (163.2 - 8) / (62.4 + 42.4) = 155.2 / 104.8 ≈ 1.4809...
-    #   Actually scale_to_fill divides available by total:
+    #   Actually the measure's scaling divides the available extent by the total:
     #   available_w = 163.2 - 0 (no border) - 4*(2-1) = 163.2 - 4 = 159.2
     #   col0_scaled = 62.4 * 159.2 / 104.8 ≈ 94.695..., col1_scaled = 42.4 * 159.2 / 104.8 ≈ 64.504...
     #   available_h = 210 - 4*(3-1) = 210 - 8 = 202

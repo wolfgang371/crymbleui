@@ -72,32 +72,16 @@ module CrymbleUI
       invalidate_all_rendering(@app.try(&.root))
     end
 
-    protected def draw_layer_region(backend : RenderBackend, region : CompositeRegion, opacity : Float64,
-                                    blend_mode : BlendMode) : Nil
-      @window.composite(backend.as(WebBackend), region.src_x, region.src_y, region.width, region.height,
-        region.dest_x, region.dest_y, opacity, blend_mode)
-    end
-
-    # A 1px chrome border as four edge rects (WebBackend#draw_rect), as SFMLRenderer draws it.
-    protected def draw_border_rect(bounds : Rect, color : Color) : Nil
-      @window.draw_rect(bounds, color)
-    end
-
-    # Window-direct primitives through the window's backend: the one web geometry (the one conformance compares).
-    protected def draw_primitives(primitives : Array(DrawPrimitive)) : Nil
-      primitives.each { |primitive| execute_primitive_on_widget_backend(primitive, @window) }
+    protected def window_backend : RenderBackend
+      @window
     end
 
     def create_layer_backend(width : Int32, height : Int32) : RenderBackend
       WebBackend.new(width, height)
     end
 
-    def create_widget_backend(width : Int32, height : Int32) : RenderBackend
+    def create_scratch_backend(width : Int32, height : Int32) : RenderBackend
       WebBackend.new(width, height)
-    end
-
-    def clear_window_background
-      @window.clear(@background_color)
     end
 
     protected def reload_font_for_zoom

@@ -1,3 +1,4 @@
+require "./fixed"
 require "./drag_types"
 require "./draggable"
 require "./drop_target"
@@ -47,13 +48,11 @@ module CrymbleUI
       CachePolicy::Never
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       @size
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      @bounds = Rect.new(position, @size)
-    end
+    include LeafLayout
 
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
       fill = Theme.current.drag_ghost
@@ -82,13 +81,11 @@ module CrymbleUI
       CachePolicy::Never
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       Size.new(constraints.max_width, constraints.max_height)
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      @bounds = Rect.new(position, measure(constraints))
-    end
+    include LeafLayout
 
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
       primitives do
@@ -100,9 +97,14 @@ module CrymbleUI
   # Coordinates drag-and-drop operations
   # Managed by App, similar to FocusManager
   class DragManager
-    # perf-audit: nodes find_drop_target visits walking up from the hit test. Runs on every drag-move
-    # (update_drop_target) - one hit test plus the hit's depth, not the whole tree. Bumped once per node.
-    class_property drop_target_visits : Int32 = 0
+    # DragManager's counters (CounterSet), cumulative and wrapping (`&+=`)
+    module Counters
+      # perf-audit: nodes find_drop_target visits walking up from the hit test. Runs on every drag-move
+      # (update_drop_target) - one hit test plus the hit's depth, not the whole tree. Bumped once per node.
+      class_property drop_target_visits : Int32 = 0
+
+      include CounterSet
+    end
 
     # Ghost layer configuration
     GHOST_Z_INDEX = 9999
@@ -125,7 +127,15 @@ module CrymbleUI
     # Source widget bounds at drag start (for ghost sizing)
     @source_bounds : Rect?
 
+    include LayerHolder
+
     def initialize
+      SurfaceCensus.note_layer_holder(self) # its two slots hold the drag's layers (the surface census)
+    end
+
+    # LayerHolder: the ghost and the highlight slots
+    def holds_layer?(layer : Reference) : Bool
+      @ghost_layer.same?(layer) || @highlight_layer.same?(layer)
     end
 
     # Check if drag is currently active
@@ -134,9 +144,13 @@ module CrymbleUI
     end
 
     # Start tracking a potential drag - a fresh gesture, with no payload yet
-    # Called on mouse_down over a Draggable widget
-    def begin_drag_tracking(widget : Widget, position : Vec2)
+    # Called on mouse_down over a Draggable widget, with the button that pressed: only the Left button drags
+    def begin_drag_tracking(widget : Widget, position : Vec2, button : MouseButton = MouseButton::Left)
       return unless widget.is_a?(Draggable)
+      # A press while a drag is pending or active (a second press with no release between): that drag ends first -
+      # its ghost and highlight released, its source told on_drag_end if it started - so hooks pair and no layer leaks
+      cancel_drag
+      return unless button.left?
 
       @state.phase = DragPhase::Pending
       @state.data = nil
@@ -163,11 +177,11 @@ module CrymbleUI
         false
 
       when DragPhase::Active
-        # Update ghost position
-        update_ghost_position(position)
+        # Hit test for drop targets (a source that no longer acts ends the drag there)
+        follow_pointer(position, root)
 
-        # Hit test for drop targets
-        update_drop_target(position, root)
+        # Update ghost position
+        update_ghost_position(position) if @state.active?
 
         true
       else
@@ -184,23 +198,18 @@ module CrymbleUI
       # Attempt drop if over valid target
       dropped = false
       begin
-        if target = @state.current_target
-          if target.is_a?(DropTarget) && (data = @state.data)
-            if target.accepts_drop?(data)
-              target.on_drop(data, target.to_content(position)) # its own space, as a mouse handler's point
-              dropped = true
-            end
-          end
+        # The question the search asked (accept_reason), asked again: the target may have changed since the last move
+        if (target = @state.current_target) && (data = @state.data) && accept_reason(target, data).nil?
+          target.as(DropTarget).on_drop(data, target.to_content(position)) # its own space, as a mouse handler's point
+          dropped = true
         end
       ensure
         # A target may REFUSE by raising in on_drop (embrace does, for a move it cannot make). The drag is
         # over all the same: the source hears it ended, undropped, and the state and ghost are cleared -
         # else the drag outlived the refusal and the next one could not start.
         begin
-          if source = @state.source_widget
-            if source.is_a?(Draggable) && (data = @state.data)
-              source.on_drag_end(data, dropped)
-            end
+          if (source = @state.source_widget.as?(Draggable)) && (data = @state.data)
+            source.on_drag_end(data, dropped)
           end
         ensure
           cleanup
@@ -215,10 +224,8 @@ module CrymbleUI
 
       # on_drag_end pairs with on_drag_start: a pending drag never announced itself, even when a rebuild
       # gave it a payload.
-      if @state.active? && (source = @state.source_widget)
-        if source.is_a?(Draggable) && (data = @state.data)
-          source.on_drag_end(data, dropped: false)
-        end
+      if @state.active? && (source = @state.source_widget.as?(Draggable)) && (data = @state.data)
+        source.on_drag_end(data, dropped: false)
       end
 
       cleanup
@@ -249,15 +256,12 @@ module CrymbleUI
     # two questions find_drop_target asks, asked of one target: nothing on its way up the tree may
     # prune it (a closed panel, a hidden widget, the source itself), and the target must accept.
     def drop_refusal(target : Widget, source : Widget, data : DragData) : String?
-      node : Widget? = target
-      while node
-        if reason = prune_reason(node, source)
-          return "#{describe(node)} #{reason}"
-        end
-        node = node.parent
+      target.each_ancestor(self_too: true) do |node|
+        reason = prune_reason(node, source)
+        return "#{describe(node)} #{reason}" if reason
       end
       if reason = accept_reason(target, data)
-        "#{describe(target)} #{reason} #{data.data_type}"
+        "#{describe(target)} #{reason} (a #{data.data_type} drag)"
       end
     end
 
@@ -265,8 +269,7 @@ module CrymbleUI
     # the source offers now. The test Driver reads it too, to check what a drag would carry.
     def payload : DragData?
       return @state.data if @state.data
-      source = @state.source_widget
-      source.get_drag_data if source.is_a?(Draggable)
+      (source = @state.source_widget.as?(Draggable)) ? source.get_drag_data : nil
     end
 
     # The widgets a drag in progress holds - what App#rebuild must hand on to their replacements.
@@ -290,8 +293,8 @@ module CrymbleUI
         return @state.reset unless @state.data ||= payload
       end
       @state.update_widget_references { |w| yield w }
-      if old_target.is_a?(DropTarget) && !@state.current_target.same?(old_target)
-        old_target.as(DropTarget).drag_hover = false
+      if (old = old_target.as?(DropTarget)) && !@state.current_target.same?(old)
+        old.drag_hover = false
       end
       return cleanup unless source = @state.source_widget
       return unless @state.active? && (data = @state.data)
@@ -299,11 +302,8 @@ module CrymbleUI
       target = @state.current_target
       if target.nil?
         hide_highlight_layer if old_target
-      elsif target.is_a?(DropTarget) && !target.same?(old_target)
-        dt = target.as(DropTarget)
-        dt.drag_hover = true
-        dt.on_drag_enter(data)
-        place_highlight(target)
+      elsif (dt = target.as?(DropTarget)) && !dt.same?(old_target)
+        enter(dt, data)
       end
     end
 
@@ -316,15 +316,14 @@ module CrymbleUI
     # --- Private Methods ---
 
     private def start_drag
-      source = @state.source_widget
-      return unless source
-      return unless source.is_a?(Draggable)
+      return unless source = @state.source_widget.as?(Draggable)
 
-      draggable = source.as(Draggable)
-
-      data = payload
+      # Starting a drag is its source's act, through the gate (Widget#act): a disabled source drags nothing - a payload
+      # rebind took at a rebuild while pending (a read: get_drag_data has no effect) included
+      data = nil
+      source.act { data = payload }
       if data.nil?
-        # Drag cancelled by source
+        # Drag cancelled by source (or refused by the gate)
         @state.reset
         return
       end
@@ -334,16 +333,12 @@ module CrymbleUI
 
       # Notify the source BEFORE sizing the ghost: a source that did not see the press (a rebuild replaced
       # it) learns here what it drags, and its drag_ghost_bounds must already say so.
-      draggable.on_drag_start(data)
+      source.on_drag_start(data)
 
       # Store source bounds for ghost sizing (use custom drag bounds if provided)
       # Window space throughout: `drag_ghost_bounds` already converts (VirtualMatrix
       # answers where its drag box is painted), and `viewport_bounds` converts for everyone else.
-      @source_bounds = if source.is_a?(Draggable)
-        source.as(Draggable).drag_ghost_bounds || source.viewport_bounds
-      else
-        source.viewport_bounds
-      end
+      @source_bounds = source.drag_ghost_bounds || source.viewport_bounds
 
       # Calculate ghost offset (cursor position relative to widget origin)
       if bounds = @source_bounds
@@ -357,20 +352,18 @@ module CrymbleUI
       create_ghost_layer(source)
     end
 
-    private def create_ghost_layer(source : Widget)
+    private def create_ghost_layer(source : Draggable)
       bounds = @source_bounds
       # Nothing painted, no ghost: a source whose drag box shows nothing (a matrix's committed source
       # scrolled wholly out) says so with an empty rect.
       return unless bounds && bounds.width > 0 && bounds.height > 0
 
-      # Calculate initial ghost position
-      ghost_x = @state.current_position.x - @ghost_offset.x
-      ghost_y = @state.current_position.y - @ghost_offset.y
+      # Calculate initial ghost position - on the layout grid, as every bounds writer outside layout writes (R2)
+      ghost_x = Fixed.snap_f(@state.current_position.x - @ghost_offset.x)
+      ghost_y = Fixed.snap_f(@state.current_position.y - @ghost_offset.y)
 
       # Check if source provides a custom ghost preview
-      custom_preview = if source.is_a?(Draggable)
-        source.as(Draggable).create_ghost_preview
-      end
+      custom_preview = source.create_ghost_preview
 
       # A custom preview takes the source's size; the default ghost answers its own (room for its label), labelling
       # itself as the source shows its text
@@ -397,7 +390,7 @@ module CrymbleUI
       )
 
       layer.widgets << ghost_widget
-      layer.mark_needs_full_render
+      layer.mark_needs_render
 
       @ghost_layer = layer
     end
@@ -427,9 +420,9 @@ module CrymbleUI
       layer = @ghost_layer
       return unless layer
 
-      # Update ghost position (O(1) - only bounds change, no re-render)
-      ghost_x = position.x - @ghost_offset.x
-      ghost_y = position.y - @ghost_offset.y
+      # Update ghost position (O(1) - only bounds change, no re-render), on the layout grid (R2)
+      ghost_x = Fixed.snap_f(position.x - @ghost_offset.x)
+      ghost_y = Fixed.snap_f(position.y - @ghost_offset.y)
 
       layer.bounds = Rect.new(
         ghost_x,
@@ -457,18 +450,21 @@ module CrymbleUI
       new_target = find_drop_target(position, root, @state.source_widget, data)
       if new_target != @state.current_target
         retarget(new_target, data)
-      elsif new_target && new_target.is_a?(DropTarget)
+      elsif target = new_target.as?(DropTarget)
         # Same target: where the pointer is over it - and where it is now (it may have moved or scrolled)
-        new_target.as(DropTarget).on_drag_over(data, new_target.to_content(position))
-        place_highlight(new_target)
+        target.on_drag_over(data, target.to_content(position))
+        place_highlight(target)
       end
     end
 
     # The pointer is at `position` - a move, the release, or (once a frame) still while the tree moved
     # under it (a scroll, a re-layout): the drop target, its highlight and on_drag_over follow what is under
-    # it now. Only while a drag is active.
+    # it now. Only while a drag is active. A drag is its source's act for as long as it lasts: a source that no
+    # longer acts (disabled mid-drag, by a rebuild or in place) ends it here, cancelled - no drop, on_drag_end
+    # undropped - as Escape does.
     def follow_pointer(position : Vec2, root : Widget) : Nil
       return unless @state.active?
+      return cancel_drag unless @state.source_widget.try(&.acts?)
       @state.current_position = position
       update_drop_target(position, root)
     end
@@ -476,11 +472,10 @@ module CrymbleUI
     # The one placement rule for a target's highlight: shown over the part of the target that shows now,
     # in its colour, if it wants one (highlight_opacity > 0) and any of it shows; else hidden. Re-placed only
     # when one of those changed.
-    private def place_highlight(target : Widget) : Nil
-      dt = target.as(DropTarget)
-      opacity = dt.highlight_opacity
+    private def place_highlight(target : DropTarget) : Nil
+      opacity = target.highlight_opacity
       return hide_highlight_layer unless opacity > 0.0 && (visible = target.visible_bounds)
-      color = dt.highlight_color
+      color = target.highlight_color
       layer, widget = @highlight_layer, @highlight_widget
       return if layer && widget && layer.composite_anchor.same?(target) && layer.bounds == visible &&
                 layer.opacity == opacity && widget.color == color
@@ -494,24 +489,29 @@ module CrymbleUI
       old_target = @state.current_target
       return if new_target == old_target
 
-      # Leave old target
-      if old_target && old_target.is_a?(DropTarget)
-        dt = old_target.as(DropTarget)
-        dt.drag_hover = false
-        dt.on_drag_leave(data)
+      if old = old_target.as?(DropTarget)
+        leave(old, data)
       end
-
-      # Enter new target
-      if new_target && new_target.is_a?(DropTarget)
-        dt = new_target.as(DropTarget)
-        dt.drag_hover = true
-        dt.on_drag_enter(data)
-        place_highlight(new_target)
+      if target = new_target.as?(DropTarget)
+        enter(target, data)
       else
         hide_highlight_layer # onto nothing - a gap between drop zones
       end
 
       @state.current_target = new_target
+    end
+
+    # The drag enters `target`: hovered, told, highlighted
+    private def enter(target : DropTarget, data : DragData) : Nil
+      target.drag_hover = true
+      target.on_drag_enter(data)
+      place_highlight(target)
+    end
+
+    # The drag leaves `target`: hovered no more, told
+    private def leave(target : DropTarget, data : DragData) : Nil
+      target.drag_hover = false
+      target.on_drag_leave(data)
     end
 
     # The drop target under `position`: where a click there would land - the hit test, so z order,
@@ -524,16 +524,15 @@ module CrymbleUI
     # click processing).
     private def find_drop_target(position : Vec2, root : Widget, source : Widget?, data : DragData) : Widget?
       target = nil
-      node = root.hit_test(position)
-      while node
-        DragManager.drop_target_visits += 1 # perf-audit: bump once per node visited
+      return nil unless hit = root.hit_test(position)
+      hit.each_ancestor(self_too: true) do |node|
+        Counters.drop_target_visits &+= 1 # perf-audit: bump once per node visited
         if prune_reason(node, source)
           return nil unless node == source
           target = nil # inside the source: not a place to drop it
         elsif target.nil? && accept_reason(node, data).nil?
           target = node
         end
-        node = node.parent
       end
       target
     end
@@ -543,16 +542,17 @@ module CrymbleUI
     # same grid).
     private def prune_reason(widget : Widget, source : Widget?) : String?
       return "is the drag source" if widget == source && !widget.is_a?(DropTarget)
-      return "is closed" if widget.responds_to?(:closed?) && widget.closed?
       return "is not shown" if widget.skip_render?
       nil
     end
 
     # Why `widget` itself would not take `data`, or nil if it would. Asked per node while a drag
-    # moves, so the answers are fixed strings; drop_refusal adds the detail.
+    # moves, so the answers are fixed strings; drop_refusal adds the detail. Taking a drop is the
+    # target's act: a disabled widget takes none (Widget#acts?) - no highlight, no on_drop.
     private def accept_reason(widget : Widget, data : DragData) : String?
       return "is not a drop target" unless widget.is_a?(DropTarget)
-      return "does not accept" unless widget.as(DropTarget).accepts_drop?(data)
+      return "is disabled" unless widget.acts?
+      return "does not accept" unless widget.accepts_drop?(data)
       nil
     end
 
@@ -562,12 +562,8 @@ module CrymbleUI
 
     private def cleanup
       # Clear target highlight
-      if target = @state.current_target
-        if target.is_a?(DropTarget) && (data = @state.data)
-          dt = target.as(DropTarget)
-          dt.drag_hover = false
-          dt.on_drag_leave(data)
-        end
+      if (target = @state.current_target.as?(DropTarget)) && (data = @state.data)
+        leave(target, data)
       end
       # The drag's two layers are its own - ownerless, their widgets in no tree - so released here, entirely
       @highlight_layer.try(&.release(nil))

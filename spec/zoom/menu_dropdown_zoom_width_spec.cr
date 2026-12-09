@@ -25,7 +25,7 @@ describe "Menu dropdown width on zoom (while open)" do
 
     renderer.render_frame(app) # first layout captures the menu items
 
-    menu.on_click # open the dropdown
+    menu.trigger_click # open the dropdown
     menu.open?.should be_true
     renderer.render_frame(app)
 

@@ -14,10 +14,8 @@ class ComboBoxScrollbarFilterApp < CrymbleUI::App
     items = (1..20).map { |i| "Item #{i}" }
     combo = CrymbleUI::ComboBox.new(items: items, selected: 0, width: 200.0, id: "combo")
 
-    vstack.children << combo
-    combo.parent = vstack
-    window.children << vstack
-    vstack.parent = window
+    vstack.add_child(combo)
+    window.add_child(vstack)
 
     window
   end

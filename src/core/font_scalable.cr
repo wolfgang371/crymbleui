@@ -4,7 +4,7 @@ module CrymbleUI
   # Mixin for widgets that support font scaling.
   #
   # Provides:
-  # - `font_scale` property (Int32, default 0) with auto layout invalidation
+  # - `font_scale` property (Int32, default 0): read by a measure, so a write re-lays the widget out
   # - `font_size` method that calculates pixel size from scale
   #
   # ## Usage
@@ -25,7 +25,7 @@ module CrymbleUI
   module FontScalable
     macro included
       # Font scale (relative sizing: 0 = base, +1 = larger, -1 = smaller)
-      reactive_property font_scale : Int32 = 0, layout: true
+      reactive_property font_scale : Int32 = 0
     end
 
     # Calculated font size in pixels (respects global zoom)

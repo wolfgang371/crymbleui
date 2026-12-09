@@ -27,7 +27,7 @@ private def focus_fixture(scroll : Float64)
   window.add_child(root)
   app.root_widget = window
   renderer.render_frame(app)
-  sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, scroll))
+  sv.scroll_offset = CrymbleUI::Vec2.new(0.0, scroll)
   renderer.render_frame(app)
   {app, window, sv, outside}
 end

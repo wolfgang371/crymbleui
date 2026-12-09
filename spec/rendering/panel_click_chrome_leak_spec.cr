@@ -18,7 +18,7 @@ class PanelChromeTestApp < CrymbleUI::App
 
   def root_widget=(widget : CrymbleUI::Widget)
     @root_widget = widget
-    @root = widget
+    self.root = widget
   end
 end
 

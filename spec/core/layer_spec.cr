@@ -34,9 +34,9 @@ describe CrymbleUI::Layer do
       layer.children.should be_empty
     end
 
-    it "starts with NeedsLayout state" do
+    it "starts marked for a pass" do
       layer = CrymbleUI::Layer.new("test", CrymbleUI::Rect.zero)
-      layer.state.should eq(CrymbleUI::WidgetState::NeedsLayout)
+      layer.marked?.should be_true
     end
   end
 
@@ -62,32 +62,27 @@ describe CrymbleUI::Layer do
   end
 
   describe "#mark_needs_render" do
-    it "marks layer state as NeedsRender" do
+    it "marks a clean layer for a pass" do
       layer = CrymbleUI::Layer.new("test", CrymbleUI::Rect.zero)
-      layer.state = CrymbleUI::WidgetState::Clean
+      layer.clear_render_state
 
-      layer.mark_needs_full_render
+      layer.mark_needs_render
 
-      layer.state.should eq(CrymbleUI::WidgetState::NeedsRender)
+      layer.marked?.should be_true
+      layer.needs_render?.should be_true
     end
   end
 
   describe "#needs_render?" do
-    it "returns true when state is NeedsRender" do
+    it "returns true when marked by a layout" do
       layer = CrymbleUI::Layer.new("test", CrymbleUI::Rect.zero)
-      layer.state = CrymbleUI::WidgetState::NeedsRender
+      layer.clear_render_state
+      layer.mark_needs_layout
       layer.needs_render?.should be_true
     end
 
-    it "returns true when state is NeedsLayout" do
+    it "returns false when clean and not first render" do
       layer = CrymbleUI::Layer.new("test", CrymbleUI::Rect.zero)
-      layer.state = CrymbleUI::WidgetState::NeedsLayout
-      layer.needs_render?.should be_true
-    end
-
-    it "returns false when state is Clean and not first render" do
-      layer = CrymbleUI::Layer.new("test", CrymbleUI::Rect.zero)
-      layer.state = CrymbleUI::WidgetState::Clean
       layer.clear_render_state  # Simulate that first render already happened
       layer.needs_render?.should be_false
     end
@@ -96,19 +91,21 @@ describe CrymbleUI::Layer do
   describe "#clear_render_state" do
     it "marks layer as clean" do
       layer = CrymbleUI::Layer.new("test", CrymbleUI::Rect.zero)
-      layer.state = CrymbleUI::WidgetState::NeedsRender
+      layer.mark_needs_render
 
       layer.clear_render_state
 
-      layer.state.should eq(CrymbleUI::WidgetState::Clean)
+      layer.marked?.should be_false
     end
   end
 end
 
 describe "Window layer integration" do
   describe "root layer creation" do
-    it "creates root layer on initialization" do
+    it "creates its root layer at its first layout (never in the constructor: a rebuild's successor takes it over)" do
       window = CrymbleUI::Window.new("Test", 800, 600)
+      window.root_layer.should be_nil
+      window.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0)), CrymbleUI::Vec2.zero)
 
       root = window.root_layer
       root.should_not be_nil
@@ -316,6 +313,7 @@ describe "Window layer integration" do
   describe "Popup layer integration" do
     it "creates its internal layer lazily on first layout" do
       popup = CrymbleUI::Popup.new(width: 200.0, height: 100.0)
+      in_a_window(popup) # a popup lies in a window
       popup.layer.should be_nil # lazy: no layer until laid out
 
       popup.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0)), CrymbleUI::Vec2.new(100.0, 50.0))
@@ -326,6 +324,7 @@ describe "Window layer integration" do
 
     it "respects custom z_index from initialization" do
       popup = CrymbleUI::Popup.new(width: 200.0, height: 100.0, z_index: 1500)
+      in_a_window(popup) # a popup lies in a window
       popup.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0)), CrymbleUI::Vec2.new(100.0, 50.0))
 
       popup.compositing_z_index.should eq(1500) # its z among the overlays
@@ -333,6 +332,7 @@ describe "Window layer integration" do
 
     it "updates layer bounds during layout" do
       popup = CrymbleUI::Popup.new(width: 200.0, height: 100.0)
+      in_a_window(popup) # a popup lies in a window
       constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
       position = CrymbleUI::Vec2.new(100.0, 50.0)
 
@@ -348,6 +348,7 @@ describe "Window layer integration" do
 
     it "populates layer with popup only (not children, to prevent double-rendering)" do
       popup = CrymbleUI::Popup.new(width: 200.0, height: 100.0)
+      in_a_window(popup) # a popup lies in a window
       menu_item = CrymbleUI::MenuItem.new("Open") { }
 
       popup.add_child(menu_item)

@@ -7,7 +7,7 @@ require "../../src/testing/test_render_backend"
 # (RenderBackend#assert_inside); the SFML half cannot run without a GL context, this one pins it.
 
 private def backend : CrymbleUI::Testing::TestRenderBackend
-  CrymbleUI::Testing::TestRenderBackend.new(20, 10)
+  CrymbleUI::Testing::TestRenderBackend.fixture(20, 10)
 end
 
 describe "get_pixels bounds" do

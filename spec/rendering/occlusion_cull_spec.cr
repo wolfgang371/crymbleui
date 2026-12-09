@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "weak_ref"
 require "../../src/testing/test_renderer"
 require "../../src/widgets/window"
 require "../../src/widgets/window_panel"
@@ -72,6 +73,21 @@ private def back_pixels_visible?(renderer) : Bool
   end
 end
 
+# `n` covered frames, each after a rebuild (a new back button) whose button is marked; returns weak references to
+# every button a rebuild discarded. Each frame must skip the back layer (instrument).
+private def occlusion_cover_and_rebuild(app, renderer, n : Int32) : Array(WeakRef(CrymbleUI::Widget))
+  refs = [] of WeakRef(CrymbleUI::Widget)
+  n.times do
+    refs << WeakRef(CrymbleUI::Widget).new(app.find("back_btn").not_nil!)
+    app.rebuild
+    dirty_back(app)
+    frame(renderer, app)
+    back_rendered?(app).should be_false # instrument: covered, skipped
+  end
+  app.find("back_btn").not_nil!.same?(refs.last.value).should be_false # instrument: the rebuilds made new buttons
+  refs
+end
+
 describe "Occlusion culling" do
   it "skips a fully covered layer that would otherwise have rendered" do
     renderer = CrymbleUI::Testing::TestRenderer.new(500, 400)
@@ -82,7 +98,7 @@ describe "Occlusion culling" do
     dirty_back(app)
     frame(renderer, app)
 
-    CrymbleUI::LayerRenderer.frame_layers_occluded.should be > 0
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layers_occluded.should be > 0
     back_rendered?(app).should be_false
   end
 
@@ -136,24 +152,38 @@ describe "Occlusion culling" do
     back_pixels_visible?(renderer).should be_true
   end
 
-  it "clears a skipped layer's dirty-widget set, so it cannot pin discarded widget generations" do
-    # The skip path bypasses render_layer, and @dirty_widgets is only emptied by that method's
-    # clear_render_state. Left alone, an occluded layer accumulates every widget ever marked on it
-    # and keeps whole dead generations alive: measured 28 -> 90 MB of heap over a few hundred
-    # rebuilds, while GPU memory fell. What it named is repainted on reveal by a full clear and render
-    # (needs_clear) - see hidden_layer_reveal_spec.
+  it "keeps no discarded widget generation alive while the layer is skipped, and the reveal paints them right" do
+    # The skip path bypasses render_layer, so nothing a pass releases is released while the layer is covered.
+    # Anything the layer collects per mark (a set of widgets to repaint) must therefore be dropped on the skip too:
+    # held, an occluded layer accumulates every widget ever marked on it and keeps whole discarded generations
+    # alive - measured 28 -> 90 MB of heap over a few hundred rebuilds, while GPU memory fell. Here: a rebuild per
+    # covered frame (a new button each), each generation's button marked; after them, the discarded buttons are
+    # collectable. The reveal then repaints the layer wholesale (see hidden_layer_reveal_spec): the window equals a
+    # fresh render of the revealed state.
     renderer = CrymbleUI::Testing::TestRenderer.new(500, 400)
     app = OcclusionApp.new
     app.build_tree
     renderer.settle_rendering(app)
-
     back_layers(app).should_not be_empty
 
-    5.times do
-      dirty_back(app)
-      frame(renderer, app)
-    end
+    discarded = occlusion_cover_and_rebuild(app, renderer, 12)
+    GC.collect
+    GC.collect
+    alive = discarded.count { |r| !r.value.nil? }
+    alive.should be <= 3, "#{alive} of #{discarded.size} discarded back buttons still alive while covered"
 
-    back_layers(app).each { |l| l.dirty_widgets.should be_empty }
+    move_front_to(app, 260.0)
+    frame(renderer, app)
+    back_pixels_visible?(renderer).should be_true
+    fresh_renderer = CrymbleUI::Testing::TestRenderer.new(500, 400)
+    fresh = OcclusionApp.new
+    fresh.build_tree
+    move_front_to(fresh, 260.0)
+    fresh_renderer.settle_rendering(fresh)
+    w, h = 500, 400
+    a = renderer.backend.capture_region_pixels(0, 0, w, h)
+    b = fresh_renderer.backend.capture_region_pixels(0, 0, w, h)
+    diff = a.zip(b).count { |(x, y)| x != y }
+    diff.should eq(0), "the revealed window: #{diff} px differ from a fresh render"
   end
 end

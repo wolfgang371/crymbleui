@@ -26,11 +26,12 @@ module CrymbleUI
   # # [A, D1]
   # # [C, D2]
   # ```
+  # A cell moved away (add_child of it elsewhere) is still placed by the grid's own structure: unsupported for now.
   class RecursiveGrid < Widget
     include PrimitiveBuilder
 
     # Spacing between cells
-    reactive_property spacing : Float64 = 0.0, layout: true
+    reactive_property spacing : Float64 = 0.0
 
     # Border width in pixels
     BORDER_WIDTH = 2.0
@@ -39,17 +40,37 @@ module CrymbleUI
     @grid : RecursiveGridData::Grid(Widget)
 
     # Border color (nil = no border)
-    # Source-backed: getter auto-captures, setter re-layouts (border affects padding)
-    reactive_property border_color : Color?, layout: true
+    # Source-backed: its measure reads it (the border padding), so a write re-lays the grid out
+    reactive_property border_color : Color?
 
     # Cell background color (nil = no auto-wrap)
     # When set, non-RecursiveGrid cells are wrapped in VStack with this background
     # Source-backed: getter auto-captures, setter only re-renders (no layout)
     reactive_property cell_background_color : Color?
 
-    # Cached row heights and column widths (computed during measure)
+    # The row heights and column widths the last layout laid the cells out by: its kept plan's, or the ones its
+    # parent handed it. Layout state - written by perform_layout only (measure is side-effect-free: it keeps a plan)
     @row_heights : Array(Float64) = [] of Float64
     @col_widths : Array(Float64) = [] of Float64
+
+    # A measure's plan: the size, the column widths and row heights scaled to it, the border padding and the
+    # spacing read. ONE computation: measure keeps it (KeptPlans), perform_layout lays the cells out by it.
+    private record GridPlan, size : Size, cols : Array(Float64), rows : Array(Float64), padding : Float64,
+      spacing : Float64
+
+    kept_plans plans : GridPlan
+
+    # ...and its two pass memos back what their questions asked
+    protected def kept_plan_backs?(token : UInt64) : Bool
+      previous_def || token == @natural_widths_serial || token == @heights_serial
+    end
+
+    # What measure's two passes found, each with the key it holds for (`measure_key`; the row heights also with the
+    # width they were measured at): the natural column widths (pass 1) and the row heights before scaling (pass 2)
+    @natural_widths : Array(Float64) = [] of Float64
+    @natural_widths_key : {UInt64, UInt64}? = nil
+    @heights : Array(Float64) = [] of Float64
+    @heights_key : {UInt64, UInt64, Float64}? = nil
 
     # Track nested RecursiveGrid widgets (maps inner_grid -> widget)
     @nested_widgets : Hash(RecursiveGridData::Grid(Widget), RecursiveGrid)
@@ -58,9 +79,14 @@ module CrymbleUI
     @has_direct_leaves : Bool = false
     @level1_grids_with_leaves : Set(RecursiveGridData::Grid(Widget)) = Set(RecursiveGridData::Grid(Widget)).new
 
-    # Parent-provided sizes for column alignment in nested grids
-    protected setter parent_col_widths : Array(Float64)? = nil
-    protected setter parent_row_heights : Array(Float64)? = nil
+    # The column widths and row heights a parent hands this grid so its cells line up with the other rows / columns
+    # (the all-nested case; whether a grid is handed them is fixed by its parent's structure, and a grid keeps its
+    # parent - moving a cell is unsupported, see the class doc). An INPUT of this grid's layout, kept: a layout with
+    # other sizes cannot be skipped, one with the same may be.
+    # A change is compared by value: a float that differs by a hair costs one more layout, never a wrong skip. A plan
+    # input its measure reads, so a write tells the grid (the layout input channel): a kept plan of the old sizes
+    # never answers, and a layout with other sizes is not skipped.
+    reactive_property parent_sizes : {Array(Float64), Array(Float64)}? = nil
 
     # Border padding (border line + visual padding inside)
     # Extra padding creates visible gap between border and content
@@ -166,155 +192,218 @@ module CrymbleUI
       "recursive_grid"
     end
 
-    # Measure total size needed for grid
-    def measure(constraints : BoxConstraints) : Size
+    # Measure total size needed for grid: the column widths and row heights perform_layout lays the cells out by,
+    # kept as its plan. Pass 1: every cell's natural width (`natural_width`), for the column widths, which are then
+    # scaled to the width the grid gets (up or down: a nested grid's accumulated border padding can exceed its
+    # cell). Pass 2: every cell at the width it is LAID OUT at - its scaled span, by the same mapping layout uses -
+    # for the row heights (`heights_at`), scaled likewise to the height. A cell whose height follows its width (a
+    # flow in a scaled-down column) is then as tall as its row. Side-effect-free: fresh arrays (or the passes' own,
+    # never written into) in the plan, nothing a layout at other constraints reads.
+    def perform_measure(constraints : BoxConstraints) : Size
+      @plans.fetch(plan_key(constraints)) { sizes_at(constraints) }.size
+    end
+
+    private def sizes_at(constraints : BoxConstraints) : GridPlan
       rows, cols = @grid.size
       padding = border_padding
-      return Size.new(padding * 2, padding * 2) if rows == 0 || cols == 0
+      gap = spacing
+      if rows == 0 || cols == 0
+        return GridPlan.new(Size.new(padding * 2, padding * 2), [] of Float64, [] of Float64, padding, gap)
+      end
+      # Handed its sizes, it is laid out TIGHT: its plan is those sizes at the tight size - its cells are the
+      # parent's to measure (it did, for the sizes)
+      if (handed = parent_sizes) && constraints.is_tight?
+        return GridPlan.new(Size.new(constraints.max_width, constraints.max_height), handed[0], handed[1], padding, gap)
+      end
 
-      # Initialize row heights and column widths
-      @row_heights = Array.new(rows, 0.0)
-      @col_widths = Array.new(cols, 0.0)
+      width = constraints.constrain(Size.new(natural_width, 0.0)).width
+      col_widths = scaled(@natural_widths, width, padding)
+      heights = heights_at(width, col_widths)
+      height = constraints.constrain(Size.new(0.0, total(heights, padding))).height
+      GridPlan.new(Size.new(width, height), col_widths, scaled(heights, height, padding), padding, gap)
+    end
 
-      child_constraints = BoxConstraints.loose(Size.new(
-        constraints.max_width,
-        constraints.max_height
-      ))
+    # The key both passes' results hold for: what they read - every cell below, this grid's own properties, the zoom and the font.
+    # A write to a property it reads, or an answer it asked for that moved, bumps this grid's layout revision (the
+    # layout input channel: the grid is the reader of its fields, the asker of its cells' answers); a zoom (or a font)
+    # marks the root only, so it is keyed by its epoch (Widget.measure_epoch) - the facts the layout skip trusts. So a nested grid asked again - by its parent's other pass,
+    # by its own layout, by the next layout - answers from what it found, and a grid's measure costs one walk of its
+    # cells per change, not one per question an ancestor asks (which doubled per nesting level).
+    private def measure_key : {UInt64, UInt64}
+      {@layout_rev, Widget.measure_epoch}
+    end
 
+    # Pass 1: the natural column widths (@natural_widths) and the grid's natural width - what measure(unbounded)
+    # answers. A nested grid among the cells answers its pass 1 alone (asked through measure, it would run its
+    # pass 2 at its natural width as well).
+    def perform_natural_width : Float64
+      rows, cols = @grid.size
+      padding = border_padding
+      return padding * 2 if rows == 0 || cols == 0
+
+      key = measure_key
+      unless @natural_widths_key == key
+        widths = Array.new(cols, 0.0)
+        @natural_widths_serial = backed_by_new_token do
+          measured_cells do |widget, bmin, bmax, extra, _owner, _obmin, _obmax|
+            natural = widget.natural_width # a query: held with this grid as its asker
+            w = natural + extra * 2
+            span = bmax[1] - bmin[1] + 1
+            (bmin[1]..bmax[1]).each { |c| widths[c] = Math.max(widths[c], w / span) }
+          end
+        end
+        @natural_widths = widths
+        @natural_widths_key = key
+      end
+      total(@natural_widths, padding)
+    end
+
+    # Pass 2: the row heights (not yet scaled) with every cell at the width it is laid out at when the grid is
+    # `width` wide - by `col_widths`, the natural ones scaled to that width (so the width keys them).
+    private def heights_at(width : Float64, col_widths : Array(Float64)) : Array(Float64)
+      key = {*measure_key, width}
+      return @heights if @heights_key == key
+
+      rows = @grid.size[0]
+      col_offsets = compute_offsets(col_widths)
+      heights = Array.new(rows, 0.0)
+      # a level-1 grid's cells come in a run: its content-column offsets once per run
+      run_owner = nil
+      run_offsets = col_offsets
+      @heights_serial = backed_by_new_token do
+      measured_cells do |widget, bmin, bmax, extra, owner, obmin, obmax|
+        if owner && !owner.same?(run_owner)
+          run_owner = owner
+          run_offsets = @nested_widgets[owner].compute_offsets(compute_inner_col_widths(owner, obmin, obmax, col_widths))
+        end
+        w = if owner
+              span_width(run_offsets, @nested_widgets[owner].spacing, obmin[1], bmin, bmax)
+            else
+              span_width(col_offsets, spacing, 0, bmin, bmax)
+            end
+        c = BoxConstraints.new(min_width: w, max_width: w, min_height: 0.0, max_height: Float64::INFINITY)
+        h = widget.measure(c).height + extra * 2
+        span = bmax[0] - bmin[0] + 1
+        (bmin[0]..bmax[0]).each { |r| heights[r] = Math.max(heights[r], h / span) }
+      end
+      end
+      @heights = heights
+      @heights_key = key
+      heights
+    end
+
+    # The two passes' memos outlive a kept plan (each plan of the same revision reads them, asking no cell again): the
+    # cells' answers they hold back the memo itself, kept while it is
+    @natural_widths_serial : UInt64 = 0_u64
+    @heights_serial : UInt64 = 0_u64
+
+    private def backed_by_new_token(& : ->) : UInt64
+      serial = Widget.next_serial
+      outer = Widget.frame
+      Widget.frame = outer.copy_with(backing: serial)
+      begin
+        Widget.computing_under(serial) { yield }
+      ensure
+        Widget.frame = outer
+      end
+      serial
+    end
+
+    # The cells the grid measures, each with the border padding its size carries and the level-1 grid whose
+    # layout places it (nil: this grid's own). A direct leaf and a nested grid as a whole; in the all-nested case
+    # (no direct leaves) each level-1 grid's own leaves, and its sub-grids, individually, with that grid's border
+    # padding added - so this grid's columns account for the full cell (content + border both sides), and the
+    # level-1 grid is handed them back (`parent_sizes`, the content widths) for its cells to line up.
+    private def measured_cells(&)
       if @has_direct_leaves
-        # Standard: measure direct leaves + nested grids as wholes
         @grid.elements do |widget, bmin, bmax, local_grid, _local_index|
           next unless local_grid == @grid
-          measure_child_with_span(widget, bmin, bmax, child_constraints)
+          yield widget, bmin, bmax, 0.0, nil, bmin, bmax
         end
         @grid.grids do |level, grid, bmin, bmax|
           next unless level == 1 && @nested_widgets.has_key?(grid)
-          measure_child_with_span(@nested_widgets[grid], bmin, bmax, child_constraints)
+          yield @nested_widgets[grid].as(Widget), bmin, bmax, 0.0, nil, bmin, bmax
         end
       else
-        # All-nested: measure level-1 grid leaves individually for column alignment.
-        # We must add the sub-grid's border_padding to each leaf's measured size so
-        # that the outer @col_widths correctly accounts for the full cell width
-        # (content + border on both sides). This ensures that when parent_col_widths
-        # is passed back to sub-grids, compute_inner_col_widths can subtract the
-        # border to give the correct content-only widths.
-
-        # Pre-collect level-1 grid bounds for containment checks on deeper grids
-        level1_bounds = Array({RecursiveGridData::Index, RecursiveGridData::Index, Float64}).new
-        @grid.grids do |level, grid, bmin, bmax|
-          next unless level == 1 && @level1_grids_with_leaves.includes?(grid)
-          bp = @nested_widgets[grid]?.try(&.border_padding) || 0.0
-          level1_bounds << {bmin, bmax, bp}
-        end
-
-        @grid.elements do |widget, bmin, bmax, local_grid, _local_index|
-          next unless @level1_grids_with_leaves.includes?(local_grid)
-          sub_bp = @nested_widgets[local_grid]?.try(&.border_padding) || 0.0
-          measure_child_with_span_plus_border(widget, bmin, bmax, child_constraints, sub_bp)
-        end
-        # Measure sub-grids (level 2+) within level-1 grids that have leaves.
-        # The leaf measurement above only sees direct elements; nested RecursiveGrid
-        # widgets are invisible without this, causing under-allocation and overflow.
-        @grid.grids do |level, grid, bmin, bmax|
-          next unless level >= 2 && @nested_widgets.has_key?(grid)
-          level1_bounds.each do |(l1_bmin, l1_bmax, bp)|
-            if bmin[0] >= l1_bmin[0] && bmax[0] <= l1_bmax[0] &&
-               bmin[1] >= l1_bmin[1] && bmax[1] <= l1_bmax[1]
-              measure_child_with_span_plus_border(@nested_widgets[grid], bmin, bmax, child_constraints, bp)
-              break
-            end
+        @grid.grids do |level, l1, l1_bmin, l1_bmax|
+          next unless level == 1 && @level1_grids_with_leaves.includes?(l1)
+          bp = @nested_widgets[l1]?.try(&.border_padding) || 0.0
+          @grid.elements do |widget, bmin, bmax, local_grid, _local_index|
+            next unless local_grid == l1
+            yield widget, bmin, bmax, bp, l1, l1_bmin, l1_bmax
+          end
+          # its sub-grids (level 2+), invisible to the leaf walk: without them its columns are under-allocated
+          @grid.grids do |sub_level, sub, bmin, bmax|
+            next unless sub_level >= 2 && @nested_widgets.has_key?(sub)
+            next unless bmin[0] >= l1_bmin[0] && bmax[0] <= l1_bmax[0] && bmin[1] >= l1_bmin[1] && bmax[1] <= l1_bmax[1]
+            next unless first_level1_holding(bmin, bmax).same?(l1)
+            yield @nested_widgets[sub].as(Widget), bmin, bmax, bp, l1, l1_bmin, l1_bmax
           end
         end
         @grid.grids do |level, grid, bmin, bmax|
           next unless level == 1 && @nested_widgets.has_key?(grid)
           next if @level1_grids_with_leaves.includes?(grid)
-          measure_child_with_span(@nested_widgets[grid], bmin, bmax, child_constraints)
+          yield @nested_widgets[grid].as(Widget), bmin, bmax, 0.0, nil, bmin, bmax
         end
       end
-
-      # Calculate total size with spacing and border padding
-      total_width = @col_widths.sum + spacing * (cols - 1).clamp(0, Int32::MAX) + padding * 2
-      total_height = @row_heights.sum + spacing * (rows - 1).clamp(0, Int32::MAX) + padding * 2
-
-      constraints.constrain(Size.new(total_width, total_height))
     end
 
-    # Helper to measure a child and distribute its size across spanned cells
-    private def measure_child_with_span(widget : Widget, bmin : RecursiveGridData::Index, bmax : RecursiveGridData::Index, constraints : BoxConstraints)
-      r1, c1 = bmin
-      r2, c2 = bmax
-
-      child_size = widget.measure(constraints)
-
-      # Calculate number of spanned rows/cols
-      row_span = r2 - r1 + 1
-      col_span = c2 - c1 + 1
-
-      # Distribute width across spanned columns
-      width_per_col = child_size.width / col_span
-      (c1..c2).each do |c|
-        @col_widths[c] = Math.max(@col_widths[c], width_per_col)
+    # The first level-1 grid with leaves (in the grid's order) that contains the span: a sub-grid is measured once,
+    # for the first one that holds it
+    private def first_level1_holding(bmin : RecursiveGridData::Index, bmax : RecursiveGridData::Index) : RecursiveGridData::Grid(Widget)?
+      @grid.grids do |level, l1, l1_bmin, l1_bmax|
+        next unless level == 1 && @level1_grids_with_leaves.includes?(l1)
+        if bmin[0] >= l1_bmin[0] && bmax[0] <= l1_bmax[0] && bmin[1] >= l1_bmin[1] && bmax[1] <= l1_bmax[1]
+          return l1
+        end
       end
-
-      # Distribute height across spanned rows
-      height_per_row = child_size.height / row_span
-      (r1..r2).each do |r|
-        @row_heights[r] = Math.max(@row_heights[r], height_per_row)
-      end
+      nil
     end
 
-    # Like measure_child_with_span but adds border_padding to the measured size.
-    # Used in the all-nested path so that outer @col_widths accounts for the
-    # sub-grid's border (content size + 2*bp per dimension).
-    private def measure_child_with_span_plus_border(widget : Widget, bmin : RecursiveGridData::Index, bmax : RecursiveGridData::Index, constraints : BoxConstraints, extra_border_padding : Float64)
-      r1, c1 = bmin
-      r2, c2 = bmax
+    # The width layout gives a cell spanning columns bmin..bmax, from the column offsets of the grid that places it
+    # (this one's, or a level-1 grid's content columns, whose first column here is `first`) and that grid's spacing
+    private def span_width(offsets : Array(Float64), gap : Float64, first : Int32,
+                           bmin : RecursiveGridData::Index, bmax : RecursiveGridData::Index) : Float64
+      n = offsets.size - 1
+      k1 = bmin[1] - first
+      k2 = {bmax[1] - first, n - 1}.min
+      offsets[k2 + 1] - offsets[k1] - (k2 < n - 1 ? gap : 0.0)
+    end
 
-      child_size = widget.measure(constraints)
+    # The grid's extent along an axis from its cells' sizes: their sum, the spacing between, the border padding
+    private def total(sizes : Array(Float64), padding : Float64) : Float64
+      sizes.sum + spacing * (sizes.size - 1).clamp(0, Int32::MAX) + padding * 2
+    end
 
-      row_span = r2 - r1 + 1
-      col_span = c2 - c1 + 1
-
-      # Include the sub-grid's border_padding in the outer allocation so that
-      # the outer @col_widths correctly reflects the full cell size (content + border)
-      width_per_col = (child_size.width + extra_border_padding * 2) / col_span
-      (c1..c2).each do |c|
-        @col_widths[c] = Math.max(@col_widths[c], width_per_col)
-      end
-
-      height_per_row = (child_size.height + extra_border_padding * 2) / row_span
-      (r1..r2).each do |r|
-        @row_heights[r] = Math.max(@row_heights[r], height_per_row)
-      end
+    # `sizes` scaled to fill `extent`, up or down, in a fresh array (`sizes` itself when it already fits, or there
+    # is nothing to scale)
+    private def scaled(sizes : Array(Float64), extent : Float64, padding : Float64) : Array(Float64)
+      natural = total(sizes, padding)
+      sum = sizes.sum
+      return sizes if extent == natural || natural <= padding * 2 || sum <= 0
+      available = {extent - padding * 2 - spacing * (sizes.size - 1).clamp(0, Int32::MAX), 0.0}.max
+      sizes.map { |v| v * available / sum }
     end
 
     # Layout children in grid positions
     def perform_layout(constraints : BoxConstraints, position : Vec2)
-      if pcw = @parent_col_widths
-        # Parent-provided widths for column alignment — skip re-measuring and scaling
-        @col_widths = pcw
-        @row_heights = @parent_row_heights || @row_heights
-        size = Size.new(constraints.max_width, constraints.max_height)
-        @bounds = Rect.new(position, size)
-        @parent_col_widths = nil
-        @parent_row_heights = nil
-      else
-        size = measure(constraints)
-        @bounds = Rect.new(position, size)
-        scale_to_fill(size)
-      end
+      # Its size from measure (laid out TIGHT by a parent handing it sizes, measure(tight) is the tight size), the
+      # cells by the plan measure kept - or by the column widths and row heights its parent handed it, for alignment
+      @bounds = Rect.new(position, measure(constraints))
+      plan = @plans.for_layout(plan_key(constraints))
+      @col_widths, @row_heights = plan.cols, plan.rows
 
       rows, cols = @grid.size
       return if rows == 0 || cols == 0
 
-      padding = border_padding
-      row_offsets = compute_offsets(@row_heights)
-      col_offsets = compute_offsets(@col_widths)
+      padding = plan.padding
+      row_offsets = compute_offsets(@row_heights, plan.spacing)
+      col_offsets = compute_offsets(@col_widths, plan.spacing)
 
       # Layout direct leaf widgets
       @grid.elements do |widget, bmin, bmax, local_grid, _local_index|
         next unless local_grid == @grid
-        layout_child_with_span(widget, bmin, bmax, row_offsets, col_offsets, rows, cols, padding)
+        layout_child_with_span(widget, bmin, bmax, row_offsets, col_offsets, rows, cols, padding, plan.spacing)
       end
 
       # Layout nested RecursiveGrid widgets
@@ -322,57 +411,34 @@ module CrymbleUI
         next unless level == 1 && @nested_widgets.has_key?(grid)
         widget = @nested_widgets[grid]
 
-        # All-nested case: pass column widths for alignment
+        # All-nested case: pass the column widths and row heights for alignment
         if !@has_direct_leaves && @level1_grids_with_leaves.includes?(grid)
-          widget.parent_col_widths = compute_inner_col_widths(grid, bmin, bmax)
-          widget.parent_row_heights = compute_inner_row_heights(grid, bmin, bmax)
+          widget.parent_sizes = {compute_inner_col_widths(grid, bmin, bmax, @col_widths),
+                                 compute_inner_row_heights(grid, bmin, bmax)}
         end
 
-        layout_child_with_span(widget, bmin, bmax, row_offsets, col_offsets, rows, cols, padding)
-      end
-    end
-
-    # Scale col/row sizes proportionally to match allocated space.
-    # Scales both UP (fill extra space) and DOWN (fit tight constraints).
-    # Without downscaling, nested grids overflow their parent when the child's
-    # natural size exceeds the allocated cell (accumulated border_padding at
-    # deep nesting levels can exceed the available space).
-    private def scale_to_fill(size : Size)
-      rows, cols = @grid.size
-      return if rows == 0 || cols == 0
-      padding = border_padding
-      natural_width = @col_widths.sum + spacing * (cols - 1).clamp(0, Int32::MAX) + padding * 2
-      natural_height = @row_heights.sum + spacing * (rows - 1).clamp(0, Int32::MAX) + padding * 2
-
-      if size.width != natural_width && natural_width > padding * 2
-        available = (size.width - padding * 2 - spacing * (cols - 1).clamp(0, Int32::MAX)).clamp(0.0, Float64::MAX)
-        total = @col_widths.sum
-        @col_widths = @col_widths.map { |w| w * available / total } if total > 0
-      end
-      if size.height != natural_height && natural_height > padding * 2
-        available = (size.height - padding * 2 - spacing * (rows - 1).clamp(0, Int32::MAX)).clamp(0.0, Float64::MAX)
-        total = @row_heights.sum
-        @row_heights = @row_heights.map { |h| h * available / total } if total > 0
+        layout_child_with_span(widget, bmin, bmax, row_offsets, col_offsets, rows, cols, padding, plan.spacing)
       end
     end
 
     # Map outer virtual columns to inner grid columns.
     # Returns content widths (without the sub-grid's border_padding) so that
-    # when used as parent_col_widths, the inner @col_widths represent exactly
+    # when used as parent_sizes, the inner @col_widths represent exactly
     # the column sizes within the sub-grid's content area.
     private def compute_inner_col_widths(grid : RecursiveGridData::Grid(Widget),
                                           bmin : RecursiveGridData::Index,
-                                          bmax : RecursiveGridData::Index) : Array(Float64)
+                                          bmax : RecursiveGridData::Index,
+                                          col_widths : Array(Float64)) : Array(Float64)
       bp = @nested_widgets[grid]?.try(&.border_padding) || 0.0
       c1 = bmin[1]; c2 = bmax[1]
       inner_cols = grid.size[1]
       (0...inner_cols).map do |k|
         if k < inner_cols - 1
-          @col_widths[c1 + k]
+          col_widths[c1 + k]
         else
           # Last col absorbs remaining outer cols + spacings, minus sub-grid border
           start = c1 + k
-          (start..c2).sum { |c| @col_widths[c] } + spacing * (c2 - start) - 2.0 * bp
+          (start..c2).sum { |c| col_widths[c] } + spacing * (c2 - start) - 2.0 * bp
         end
       end
     end
@@ -399,7 +465,7 @@ module CrymbleUI
     # Helper to layout a child at its spanned position
     private def layout_child_with_span(widget : Widget, bmin : RecursiveGridData::Index, bmax : RecursiveGridData::Index,
                                        row_offsets : Array(Float64), col_offsets : Array(Float64),
-                                       rows : Int32, cols : Int32, padding : Float64)
+                                       rows : Int32, cols : Int32, padding : Float64, gap : Float64)
       r1, c1 = bmin
       r2, c2 = bmax
 
@@ -408,8 +474,8 @@ module CrymbleUI
       y = row_offsets[r1] + padding
 
       # Calculate size from span (including spacing within span)
-      width = col_offsets[c2 + 1] - col_offsets[c1] - (c2 < cols - 1 ? spacing : 0.0)
-      height = row_offsets[r2 + 1] - row_offsets[r1] - (r2 < rows - 1 ? spacing : 0.0)
+      width = col_offsets[c2 + 1] - col_offsets[c1] - (c2 < cols - 1 ? gap : 0.0)
+      height = row_offsets[r2 + 1] - row_offsets[r1] - (r2 < rows - 1 ? gap : 0.0)
 
       # Layout widget with tight constraints at calculated position
       child_constraints = BoxConstraints.tight(Size.new(width, height))
@@ -437,10 +503,10 @@ module CrymbleUI
 
     # Compute cumulative offsets from sizes (prefix sum with spacing)
     # Spacing is only added between cells, not after the last cell
-    private def compute_offsets(sizes : Array(Float64)) : Array(Float64)
+    protected def compute_offsets(sizes : Array(Float64), gap : Float64 = spacing) : Array(Float64)
       offsets = [0.0]
       sizes.each_with_index do |size, i|
-        spacing_after = (i < sizes.size - 1) ? spacing : 0.0
+        spacing_after = (i < sizes.size - 1) ? gap : 0.0
         offsets << offsets.last + size + spacing_after
       end
       offsets

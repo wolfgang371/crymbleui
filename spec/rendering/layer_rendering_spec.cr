@@ -42,6 +42,7 @@ describe "Layer Rendering" do
 
       # Size 220×160 is within buffer of 250×200
       layer.backend_needs_resize?(220.0, 160.0).should be_false
+      layer.release(nil) # a bare layer no widget owns: the example releases its surface
     end
 
     it "backend_needs_resize returns true when size exceeds buffer" do
@@ -55,6 +56,7 @@ describe "Layer Rendering" do
 
       # Size 400×300 exceeds buffer of 250×200
       layer.backend_needs_resize?(400.0, 300.0).should be_true
+      layer.release(nil) # a bare layer no widget owns: the example releases its surface
     end
   end
 
@@ -107,41 +109,40 @@ describe "Layer Rendering" do
   end
 
   describe "Selective Layer Rendering" do
-    it "layer reports needs_render when state is NeedsRender" do
+    it "layer reports needs_render when marked" do
       app = TestApp.new
       layer = CrymbleUI::Layer.new("test", CrymbleUI::Rect.zero, z_index: 0)
 
-      layer.state = CrymbleUI::WidgetState::NeedsRender
+      layer.mark_needs_render
       layer.needs_render?.should be_true
 
-      layer.state = CrymbleUI::WidgetState::Clean
       layer.clear_render_state  # Simulate that first render already happened
       layer.needs_render?.should be_false
     end
 
-    it "mark_needs_render propagates to parent layer" do
+    it "mark_needs_render marks that layer only, not its parent layer" do
       app = TestApp.new
       parent = CrymbleUI::Layer.new("parent", CrymbleUI::Rect.zero, z_index: 0)
       child = CrymbleUI::Layer.new("child", CrymbleUI::Rect.zero, z_index: 1)
 
-      child.parent = parent
-      parent.state = CrymbleUI::WidgetState::Clean
-      child.state = CrymbleUI::WidgetState::Clean
+      child.parent = parent # one-list: a Layer's parent, not a widget's
+      parent.clear_render_state
+      child.clear_render_state
 
-      child.mark_needs_full_render
+      child.mark_needs_render
 
       child.needs_render?.should be_true
-      parent.needs_render?.should be_true
+      parent.needs_render?.should be_false
     end
 
     it "clear_render_state marks layer as clean" do
       app = TestApp.new
       layer = CrymbleUI::Layer.new("test", CrymbleUI::Rect.zero, z_index: 0)
 
-      layer.state = CrymbleUI::WidgetState::NeedsRender
+      layer.mark_needs_render
       layer.clear_render_state
 
-      layer.state.should eq(CrymbleUI::WidgetState::Clean)
+      layer.marked?.should be_false
       layer.needs_render?.should be_false
     end
   end

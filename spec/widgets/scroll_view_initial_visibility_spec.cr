@@ -5,7 +5,7 @@ require "../../src/widgets/window"
 
 describe "ScrollView initial visibility" do
   describe "Item 9 visibility (showcase_demo bug)" do
-    it "all visible items have render backends on initial render without click" do
+    it "all visible items show on initial render without click" do
       # This test reproduces the bug where the last item (Item 9) only shows
       # after first click on the panel
       renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
@@ -40,10 +40,12 @@ describe "ScrollView initial visibility" do
           item_bounds.y + item_bounds.height > viewport_bounds.y
       end
 
-      # Each visible item should have been rendered (has widget_backend)
+      # Each visible item left ink on the layer that paints it (its damage repaint).
+      # painted_ink? reads the layer's buffer: no buffer is no ink, never a pass.
+      visible_items.includes?(content.children[9]).should be_true # instrument: Item 9 (the bug's) is among them
       visible_items.each_with_index do |item, idx|
-        item.widget_backend.should_not be_nil,
-          "Item #{idx} should have widget_backend on initial render (before any click)"
+        item.painting_layer.should be(scroll_view.content_layer) # instrument: read off the ScrollView's own layer
+        painted_ink?(item).should be_true, "Item #{idx} shows no ink on initial render (before any click)"
       end
     end
 

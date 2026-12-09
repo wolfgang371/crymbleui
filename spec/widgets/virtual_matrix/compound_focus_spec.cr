@@ -252,7 +252,7 @@ describe CrymbleUI::VirtualMatrix do
 
       # Now scroll right so col 1 is out of view — dynamic handle shifts to {1, 2}
       # col_width_pixels = GRID_SPACING + DEFAULT_COLUMN_WIDTH * frame_height = 3 + 5*20 = 103px
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       # Scroll past col 1: need scroll > col0_width + col1_width = 206px
       # But cells only re-created when old ones are destroyed (destruction buffer)
       # Force cell update by scrolling far enough, then back

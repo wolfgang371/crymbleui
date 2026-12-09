@@ -4,9 +4,19 @@ require "../../src/core/layer"
 
 # Helper module for viewport_cache compositor tests
 module ViewportCacheTestHelper
+  # The bare layers an example makes: no widget owns them and no drag holds them, so the example releases them when it
+  # ends (the surface census would flag their surfaces otherwise)
+  class_getter made = [] of CrymbleUI::Layer
+
+  def self.release_layers : Nil
+    made.each(&.release(nil))
+    made.clear
+  end
+
   def self.create_viewport_cache_layer(width : Int32, height : Int32, scroll_x : Float64 = 0.0, scroll_y : Float64 = 0.0)
     bounds = CrymbleUI::Rect.new(0, 0, width.to_f64, height.to_f64)
     layer = CrymbleUI::Layer.new("viewport_cache_test", bounds)
+    made << layer
     layer.viewport_cache = true
     layer.scroll_offset = CrymbleUI::Vec2.new(scroll_x, scroll_y)
     # NEW: buffer_origin must be set so viewport samples from correct buffer position
@@ -18,6 +28,8 @@ module ViewportCacheTestHelper
 end
 
 describe "Viewport cache compositor blitting" do
+  after_each { ViewportCacheTestHelper.release_layers }
+
   describe "non-wrapped case (scroll offset within bounds)" do
     it "blits normally when scroll_offset is zero" do
       renderer = CrymbleUI::Testing::TestRenderer.new(200, 200)

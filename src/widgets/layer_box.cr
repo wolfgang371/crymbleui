@@ -1,3 +1,4 @@
+require "../core/fixed"
 require "../core/widget"
 require "../core/layer"
 require "../core/layer_owner"
@@ -10,10 +11,14 @@ module CrymbleUI
         include PrimitiveBuilder
         include LayerOwner
 
-        reactive_property x : Float64, layout: true
-        reactive_property y : Float64, layout: true
-        reactive_property width : Float64?, layout: true   # nil = fill available width from constraints
-        reactive_property height : Float64?, layout: true  # nil = fill available height from constraints
+        # The box's place when it is not aligned (window space), and the user's explicit size (nil: fill a bounded
+        # axis, wrap the content on an unbounded one - an aligned box wraps its content). Layout never writes them:
+        # what it resolves is the box's bounds. The size is read by its measure (the layout input channel); the
+        # place only by its layout's `place` (the placement channel).
+        reactive_property x : Float64
+        reactive_property y : Float64
+        reactive_property width : Float64?
+        reactive_property height : Float64?
 
         getter z_index : Int32
 
@@ -22,11 +27,12 @@ module CrymbleUI
         end
         reactive_property background_color : Color = Color.new(0, 0, 0, 0)  # Fully transparent by default
 
-        # Alignment properties for automatic positioning
-        property alignment : Alignment = Alignment::None
-        property width_spec : SizeSpec = nil
-        property height_spec : SizeSpec = nil
-        property margin : Float64 = 0.0
+        # Alignment properties for automatic positioning: read by its measure and its place, so a write lays it out
+        # again (the layout input channel, the placement channel)
+        reactive_property alignment : Alignment
+        reactive_property width_spec : SizeSpec
+        reactive_property height_spec : SizeSpec
+        reactive_property margin : Float64
 
         # @internal_layer provided by LayerOwner mixin
 
@@ -38,17 +44,21 @@ module CrymbleUI
 
         def initialize(x : Float64, y : Float64, width : Float64?, height : Float64?,
                        @z_index : Int32 = 1, id : String? = nil,
-                       @alignment : Alignment = Alignment::None,
-                       @width_spec : SizeSpec = nil,
-                       @height_spec : SizeSpec = nil,
-                       @margin : Float64 = 0.0)
+                       alignment : Alignment = Alignment::None,
+                       width_spec : SizeSpec = nil,
+                       height_spec : SizeSpec = nil,
+                       margin : Float64 = 0.0)
+            @alignment = Source(Alignment).new(alignment)
+            @width_spec = Source(SizeSpec).new(width_spec)
+            @height_spec = Source(SizeSpec).new(height_spec)
+            @margin = Source(Float64).new(margin)
             @x = Source(Float64).new(x)
             @y = Source(Float64).new(y)
             @width = Source(Float64?).new(width)
             @height = Source(Float64?).new(height)
             super(id: id)
             # The compositing layer is created LAZILY on first perform_layout (not here) so a
-            # reconcile reuses the carried @[Reconcile] layer — mirroring ScrollView/VirtualMatrix.
+            # reconcile reuses the carried layer (the own-layer rule) — mirroring ScrollView/VirtualMatrix.
         end
 
         # layer getter provided by LayerOwner mixin
@@ -58,18 +68,63 @@ module CrymbleUI
             absolute_bounds
         end
 
-        def measure(constraints : BoxConstraints) : Size
-            # Use explicit dimensions if set, otherwise use constraints
-            w = width || constraints.max_width
-            h = height || constraints.max_height
-            Size.new(w, h)
+        def perform_measure(constraints : BoxConstraints) : Size
+            box_size(constraints)
         end
 
+        private def aligned? : Bool
+            alignment != Alignment::None
+        end
+
+        # The box's size, ONE rule for measure and perform_layout, within the room the constraints leave (an
+        # aligned box: less its margin on each side): a spec (a percent of a bounded axis, pixels), else the
+        # explicit dimension, else an unaligned box fills a bounded axis; whatever is still open is the content's
+        # natural extent as perform_layout stacks it - the widest child at the height decided, the sum of their
+        # heights at that width (0 for an empty box). On the layout grid (R1), so the content is laid out at it.
+        private def box_size(constraints : BoxConstraints) : Size
+            inset = aligned? ? 2 * margin : 0.0
+            room_w = {constraints.max_width - inset, 0.0}.max
+            room_h = {constraints.max_height - inset, 0.0}.max
+            w = asked(width_spec, width, constraints.max_width).try { |v| Layout.on_grid({v, room_w}.min) }
+            h = asked(height_spec, height, constraints.max_height).try { |v| Layout.on_grid({v, room_h}.min) }
+            w ||= Layout.on_grid({stacked_width(h || room_h), room_w}.min)
+            h ||= Layout.on_grid({stacked_height(w), room_h}.min)
+            constraints.constrain(Size.new(w, h))
+        end
+
+        # What one axis is asked to be before its content is asked: the spec, the explicit size, or - unaligned,
+        # on a bounded axis - the bound it fills. A percent of an unbounded axis asks nothing.
+        private def asked(spec : SizeSpec, explicit : Float64?, max : Float64) : Float64?
+            case spec
+            when Percent then return spec.value * max if max.finite?
+            when Float64 then return spec
+            end
+            explicit || (max.finite? && !aligned? ? max : nil)
+        end
+
+        # Each child measured with the height perform_layout will leave it (what the children above took is gone).
+        private def stacked_width(max_height : Float64) : Float64
+            widest = 0.0
+            left = max_height
+            children.each do |child|
+                size = child.measure(BoxConstraints.new(max_width: Float64::INFINITY, max_height: {left, 0.0}.max))
+                widest = {widest, size.width}.max
+                left -= size.height
+            end
+            widest
+        end
+
+        private def stacked_height(width : Float64) : Float64
+            loose = BoxConstraints.new(max_width: width, max_height: Float64::INFINITY)
+            children.sum(0.0, &.measure(loose).height)
+        end
+
+        # Laid out once, in the area the constraints and the position describe (Window: the panel area): its size
+        # (box_size), its place - aligned in that area, inside its margin, else at its own x, y - then the
+        # children stacked at that size.
         def perform_layout(constraints : BoxConstraints, position : Vec2)
-            # Use explicit dimensions if set, otherwise fill available space from constraints
-            actual_width = width || constraints.max_width
-            actual_height = height || constraints.max_height
-            @bounds = Rect.new(x, y, actual_width, actual_height)
+            size = measure(constraints)
+            @bounds = Rect.new(place(size, Rect.new(position, Size.new(constraints.max_width, constraints.max_height))), size)
 
             # Lazily create the compositing layer on first layout; carried across reconciles.
             layer = (@internal_layer ||= Layer.new("layer_#{id}", Rect.zero, owner_widget: self))
@@ -77,16 +132,10 @@ module CrymbleUI
             layer.widgets.clear
             children.each { |child| layer.widgets << child }
 
-            # Stack children vertically (default vstack behavior)
+            # Stack children vertically (default vstack behavior), each at its natural width within the box
             current_y = 0.0
             children.each do |child|
-                # Allow children their natural width
-                child_constraints = BoxConstraints.new(
-                    min_width: 0.0,  # Allow natural width
-                    max_width: actual_width,  # But constrain to layer width
-                    min_height: 0.0,
-                    max_height: actual_height - current_y
-                )
+                child_constraints = BoxConstraints.new(max_width: size.width, max_height: {size.height - current_y, 0.0}.max)
                 child.layout(child_constraints, Vec2.new(0.0, current_y))
                 current_y += child.bounds.height
             end
@@ -118,92 +167,31 @@ module CrymbleUI
             end
         end
 
-        # Clip children to LayerBox bounds (prevents overflow)
-        def clip_children : Rect?
-            absolute_bounds
+        # Where the box goes in `area`: by its alignment, `margin` from each edge it is aligned to (centred axes
+        # take none); unaligned, at its own x, y. An unbounded axis has no far edge and no centre: the box sits at
+        # its start, inside its margin.
+        private def place(size : Size, area : Rect) : Vec2
+            column, row = case alignment
+                          in .none?          then return Vec2.new(x, y)
+                          in .top_left?      then {:start, :start}
+                          in .top_center?    then {:center, :start}
+                          in .top_right?     then {:end, :start}
+                          in .middle_left?   then {:start, :center}
+                          in .center?        then {:center, :center}
+                          in .middle_right?  then {:end, :center}
+                          in .bottom_left?   then {:start, :end}
+                          in .bottom_center? then {:center, :end}
+                          in .bottom_right?  then {:end, :end}
+                          end
+            Vec2.new(along(column, area.x, area.width, size.width), along(row, area.y, area.height, size.height))
         end
 
-        # Called by Window.perform_layout on window resize
-        # Recalculates position based on alignment and percentage sizes
-        def constrain_to_window_bounds(window_bounds : Rect)
-            return if @alignment == Alignment::None
-
-            # Resolve sizes from specs (percentage, pixel, or measure children)
-            actual_width = resolve_size(@width_spec, width, window_bounds.width, :width)
-            actual_height = resolve_size(@height_spec, height, window_bounds.height, :height)
-
-            # Calculate position based on alignment
-            new_x, new_y = calculate_aligned_position(@alignment, actual_width, actual_height, window_bounds, @margin)
-            self.x = new_x
-            self.y = new_y
-            self.width = actual_width
-            self.height = actual_height
-
-            # Sync bounds
-            @bounds = Rect.new(new_x, new_y, actual_width, actual_height)
-            mark_needs_layout
-        end
-
-        private def resolve_size(spec : SizeSpec, fallback : Float64?, max : Float64, dimension : Symbol) : Float64
-            case spec
-            when Percent
-                spec.value * max
-            when Float64
-                spec
-            else
-                # No spec: use fallback OR measure children for natural size
-                return fallback if fallback
-                measure_children_natural_size(dimension, max)
-            end
-        end
-
-        private def measure_children_natural_size(dimension : Symbol, max : Float64) : Float64
-            return max if children.empty?
-
-            # Measure children with loose constraints to get their natural sizes
-            loose = BoxConstraints.new(max_width: max, max_height: max)
-
-            # For vertical stacking (default), width is max of children, height is sum
-            if dimension == :width
-                max_width = 0.0
-                children.each do |child|
-                    size = child.measure(loose)
-                    max_width = size.width if size.width > max_width
-                end
-                max_width > 0 ? max_width : max
-            else
-                total_height = 0.0
-                children.each do |child|
-                    size = child.measure(loose)
-                    total_height += size.height
-                end
-                total_height > 0 ? total_height : max
-            end
-        end
-
-        private def calculate_aligned_position(alignment : Alignment, w : Float64, h : Float64,
-                                                bounds : Rect, margin : Float64) : {Float64, Float64}
-            case alignment
-            when Alignment::TopLeft
-                {bounds.x + margin, bounds.y + margin}
-            when Alignment::TopCenter
-                {bounds.x + (bounds.width - w) / 2.0, bounds.y + margin}
-            when Alignment::TopRight
-                {bounds.x + bounds.width - w - margin, bounds.y + margin}
-            when Alignment::MiddleLeft
-                {bounds.x + margin, bounds.y + (bounds.height - h) / 2.0}
-            when Alignment::Center
-                {bounds.x + (bounds.width - w) / 2.0, bounds.y + (bounds.height - h) / 2.0}
-            when Alignment::MiddleRight
-                {bounds.x + bounds.width - w - margin, bounds.y + (bounds.height - h) / 2.0}
-            when Alignment::BottomLeft
-                {bounds.x + margin, bounds.y + bounds.height - h - margin}
-            when Alignment::BottomCenter
-                {bounds.x + (bounds.width - w) / 2.0, bounds.y + bounds.height - h - margin}
-            when Alignment::BottomRight
-                {bounds.x + bounds.width - w - margin, bounds.y + bounds.height - h - margin}
-            else
-                {x, y}  # None - keep current position
+        private def along(where : Symbol, start : Float64, room : Float64, extent : Float64) : Float64
+            return start + margin unless room.finite?
+            case where
+            when :center then start + (room - extent) / 2.0
+            when :end    then start + room - extent - margin
+            else              start + margin
             end
         end
     end

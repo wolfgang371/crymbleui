@@ -50,7 +50,7 @@ describe CrymbleUI::VirtualMatrix do
       matrix, _, constraints = setup_scroll_alignment_matrix(adapter, 600.0, 400.0)
 
       # Scroll horizontally past one column
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       scroll_x = col_w * 1.5  # 1.5 columns scrolled
       matrix.scroll_offset = CrymbleUI::Vec2.new(scroll_x, 0.0)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
@@ -77,7 +77,7 @@ describe CrymbleUI::VirtualMatrix do
       matrix, _, constraints = setup_scroll_alignment_matrix(adapter, 600.0, 400.0)
 
       # Scroll vertically past one row
-      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
+      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
       scroll_y = row_h * 1.5
       matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, scroll_y)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
@@ -109,8 +109,8 @@ describe CrymbleUI::VirtualMatrix do
       original_y = corner_cell.not_nil!.bounds.y
 
       # Scroll both directions
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
-      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
       matrix.scroll_offset = CrymbleUI::Vec2.new(col_w * 2, row_h * 2)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
 

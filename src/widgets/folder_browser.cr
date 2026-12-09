@@ -95,6 +95,42 @@ module CrymbleUI
       move_to(Path[path].expand)
     end
 
+    # A path as a user types or pastes it - the one reading: "\\" is "/" on every OS; "~" is the home folder; on POSIX a
+    # leading drive ("C:") stands for the root ("C:\\Users\\x" is "/Users/x", "C:" "/", "C:foo" "/foo"), on Windows it is
+    # kept; relative to this folder; normalized. Spaces and one pair of quotes around it are not part of it (Explorer's
+    # "Copy as path" quotes). (A UNC "\\\\server\\share" reads, on POSIX, as "//server/share": a folder
+    # that does not open, like any missing one.)
+    def typed_path(text : String) : Path
+      typed = unquoted(text).gsub('\\', '/')
+      {% unless flag?(:win32) %}
+        if typed =~ /\A[A-Za-z]:(.*)\z/m
+          typed = "/" + $1.lchop('/')
+        end
+      {% end %}
+      Path.new(Path[typed].expand(@path, home: true).parts) # parts: no trailing separator
+    end
+
+    # The typed text without the spaces and the one pair of matching quotes around it
+    private def unquoted(text : String) : String
+      bare = text.strip
+      bare.size >= 2 && bare[0] == bare[-1] && (bare[0] == '"' || bare[0] == '\'') ? bare[1...-1].strip : bare
+    end
+
+    # Go where a typed path says: a folder (it names one, or it ends in a separator) - there; anything else - its
+    # folder, and the last part is returned (a file's name, listed or not). Both through `goto`: a folder that does not
+    # open RAISES File::Error with the browser unmoved, and a host's goto reports it.
+    def enter_path(text : String) : String?
+      target = typed_path(text)
+      bare = unquoted(text)
+      if bare.ends_with?('/') || bare.ends_with?('\\') || Dir.exists?(target)
+        goto(target)
+        nil
+      else
+        goto(target.parent)
+        target.basename
+      end
+    end
+
     def select_row(name : String) : Nil
       @selected_name = name
       @selected_index = @items.index(&.name.== name) || -1
@@ -188,27 +224,33 @@ module CrymbleUI
 
     # The disk part: what the folder holds (folders as "name/"), and the way up.
     private def read : Nil
-      @disk_reads += 1
+      @disk_reads &+= 1
       @held = [] of Entry
       if @path.parts.empty? # above the drives (Windows)
         @parent = nil
-        @held = drives.map { |d| Entry.new(d, File.info(d)) }
+        # a drive gone since `drives` was read is not listed
+        @held = drives.compact_map { |d| stat(Path[d]).try { |info| Entry.new(d, info) } }
         return
       end
       begin
         Dir.each_child(@path) do |name|
-          info = File.info?(@path / name) # follows links: a link to a folder is a folder
+          info = stat(@path / name) # follows links: a link to a folder is a folder
           @held << Entry.new(info.directory? ? "#{name}/" : name, info) if info
         end
       rescue File::Error
-        # unreadable: listed empty, the way up stays
+        # the folder cannot be opened, or reading it fails: what was read is listed, the way up stays
       end
-      parent = begin
-        File.info?(@path / "..")
-      rescue File::Error # a folder without search permission: no way up through it
-        nil
-      end
+      parent = stat(@path / "..") # a folder without search permission: no way up through it
       @parent = parent && @path.parent != @path ? Entry.new(PARENT, parent) : nil
+    end
+
+    # What a path is, following links - nil when it cannot be told: it does not exist, a link dangles or loops (ELOOP),
+    # a folder on the way may not be searched (EACCES). An entry that cannot be stat'ed is not listed: it could be
+    # neither opened nor sorted, and the error costs that entry only.
+    private def stat(path : Path) : File::Info?
+      File.info?(path)
+    rescue File::Error
+      nil
     end
 
     # The memory part: filter and sort what was read; keep the highlighted row if still listed
@@ -279,7 +321,7 @@ module CrymbleUI
       # Enter for a panel holding a `folder_grid`. Enter reaches a panel shortcut BEFORE the focused
       # grid (KeyboardDispatch), while the arrow keys move the grid's OWN cursor - so the row to act
       # on is the one under that cursor when the grid has the focus, else the browser's selection.
-      def folder_grid_enter(browser : FolderBrowser, id : String) : Nil
+      private def folder_grid_enter(browser : FolderBrowser, id : String) : Nil
         row = -1
         if (vm = Widget.app?.try(&.find(id))).is_a?(VirtualMatrix) && Widget.focus_manager?.try(&.focused?(vm))
           row = vm.cursor_rc[0] - 1 # row 0 is the header

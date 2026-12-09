@@ -1,0 +1,101 @@
+#!/bin/bash
+# crymble-x87-scan - the build-time scan for x87 tail-jump leaks: a release binary with one must not ship.
+# Installed into an app's bin/ by `shards install` (crymble-ui's shard.yml lists it under executables); run it from
+# the app's root, as `shards build` is run. On Windows it runs under Git Bash (`shell: bash` on the GitHub runners).
+#
+#   bin/crymble-x87-scan [--min N] <binary> <its .ll>
+#        scans the LLVM IR the SHIPPING build wrote: add `--emit llvm-ir` to that very build (`shards build` wants
+#        `--emit=llvm-ir`); the .ll lands beside the binary, named after it without its extension.
+#        0 clean, or not applicable (a target with no x87 stack); 1 hits, each caller named; 2 blind: the .ll is
+#        missing, newer than the binary or more than 10 minutes older (not from the same build), or the module has
+#        1000 functions or tail calls or fewer (--min N lowers that floor for a small program), it holds a tail call
+#        whose callee or type the scan cannot read, or it is 32-bit x86.
+#   bin/crymble-x87-scan --control <binary> <its .ll>
+#        the positive control: 0 when the scan finds at least 1 hit, else 2 (the scan is blind). Build the repro,
+#        `--control-source`, with the compiler and flags of the shipping build and run this on it.
+#   bin/crymble-x87-scan --control-source
+#        prints the path of the positive control's source (crymble-ui's spec/fixtures/x87_tailcall_repro.cr)
+#   bin/crymble-x87-scan --self-test
+#        runs the checked-in fixtures (crymble-ui's spec/fixtures/x87_scan/) against their expected outcomes
+#
+# The scanner is src/tools/x87_scan.cr, built on first use into a cache ($XDG_CACHE_HOME/crymble-x87-scan, else
+# lib/.cache/crymble-x87-scan) under a name carrying a checksum of its source, so a changed source gets its own
+# build whatever the files' times say. Any failure of this script itself exits 2 (blind), never 1 (a hit).
+set -Eeuo pipefail
+trap 'exit 2' ERR
+
+die() { echo "crymble-x87-scan: $*" >&2; exit 2; }
+usage() { awk 'NR > 1 && /^#/ {sub(/^# ?/, ""); print; next} NR > 1 {exit}' "$0"; }
+case "${1:-}" in
+  "" | -h | --help | help)
+    usage
+    [ $# -gt 0 ] || exit 2
+    exit 0
+    ;;
+esac
+
+case "$(uname -s)" in
+  MINGW* | MSYS* | CYGWIN*) EXE=.exe ;;
+  *) EXE= ;;
+esac
+# A directory's absolute path; on Windows as D:/x/y, which the native crystal.exe and Git Bash both read.
+abs_dir() { if [ -n "$EXE" ]; then (cd "$1" && pwd -W); else (cd "$1" && pwd); fi; }
+
+# crymble-ui itself: this repository when run inside it, the app's lib/crymble-ui, or the tree this script is in.
+if [ -f shard.yml ] && grep -q '^name: *crymble-ui *$' shard.yml; then
+  CUI=$(abs_dir .)
+elif [ -d lib/crymble-ui ]; then
+  CUI=$(abs_dir lib/crymble-ui)
+else
+  here=$(abs_dir "$(dirname "${BASH_SOURCE[0]}")/..")
+  [ -f "$here/src/tools/x87_scan.cr" ] ||
+    die "run me from an app's root (where shard.yml and lib/crymble-ui are; 'shards install' first)"
+  CUI=$here
+fi
+SRC=$CUI/src/tools/x87_scan.cr
+FIXTURES=$CUI/spec/fixtures/x87_scan
+REPRO=$CUI/spec/fixtures/x87_tailcall_repro.cr
+[ -f "$SRC" ] || die "$SRC is missing - is lib/crymble-ui a crymble-ui with the scanner?"
+
+case "${1:-}" in
+  --control-source)
+    [ $# -eq 1 ] || die "--control-source takes no arguments"
+    [ -f "$REPRO" ] || die "$REPRO is missing"
+    echo "$REPRO"
+    exit 0
+    ;;
+esac
+
+CACHE=${XDG_CACHE_HOME:+$XDG_CACHE_HOME/crymble-x87-scan}
+CACHE=${CACHE:-lib/.cache/crymble-x87-scan}
+SUM=$(cksum < "$SRC" | cut -d' ' -f1)
+SCANNER=$CACHE/crymble-x87-scan-$SUM$EXE
+
+# Built once per source. Into a temp name first, so a concurrent run never sees half a binary; builds of other
+# sources are removed once this one is in place.
+if [ ! -x "$SCANNER" ]; then
+  command -v crystal > /dev/null || die "no crystal compiler on PATH (the scanner is built with it on first use)"
+  mkdir -p "$CACHE"
+  tmp=$CACHE/build.$$
+  log=$CACHE/build.$$.log
+  if ! crystal build --no-debug "$SRC" -o "$tmp$EXE" > "$log" 2>&1; then
+    cat "$log" >&2
+    rm -f "$tmp$EXE" "$tmp".* "$log"
+    die "building the scanner ($SRC) failed"
+  fi
+  mv -f "$tmp$EXE" "$SCANNER"
+  rm -f "$tmp".* "$log" # the compiler's leftovers (a .pdb on Windows)
+  for old in "$CACHE"/crymble-x87-scan*; do
+    [ "$old" = "$SCANNER" ] || rm -f "$old"
+  done
+fi
+
+case "$1" in
+  --self-test)
+    [ $# -eq 1 ] || die "--self-test takes no arguments"
+    exec "$SCANNER" --self-test "$FIXTURES"
+    ;;
+  *)
+    exec "$SCANNER" "$@"
+    ;;
+esac

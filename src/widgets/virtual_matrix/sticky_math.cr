@@ -1,3 +1,5 @@
+require "../../core/diagnostics"
+
 module CrymbleUI::Widgets::VirtualMatrix
   # Pure math functions for sticky header behavior.
   module StickyMath
@@ -36,14 +38,9 @@ module CrymbleUI::Widgets::VirtualMatrix
       end
     end
 
-    # Whether `compound_axis` traces each disposition it computes. Read ONCE, at load: the log sits
-    # on the render path — per compound cell, per frame — and an ENV lookup there would be a cost
-    # every user pays so that nobody can read the trace.
-    LOG_DISPOSITIONS = !ENV["CRYMBLE_STICKY_LOG"]?.nil?
-
     # Everything pass-constant a compound-cell axis disposition needs: built once
-    # per axis per pass, so the four call sites (X/Y in the layout pass and the
-    # blit-plan fast path) cannot transpose axis inputs. `scroll_q` is the
+    # per axis per pass (VirtualMatrix#sticky_axis_views), so its call sites (X/Y in
+    # sticky_cell_rect) cannot transpose axis inputs. `scroll_q` is the
     # caller's CONTENT-SPACE-QUANTIZED scroll (its hoisted per-pass local) —
     # compound_axis is pure and cannot introduce a second quantization basis.
     # `park` is the caller's off-screen sentinel (the widget-layer constant is
@@ -58,13 +55,11 @@ module CrymbleUI::Widgets::VirtualMatrix
       shifted : ShiftedSet?,
       park : Float64
 
-    # ONE disposition for a compound (merged) cell's scrolling axis — THE shared
-    # implementation for the layout pass (reposition_sticky_cells) and the
-    # blit-plan fast path (both through sticky_cell_rect). The two passes run
-    # either/or per frame, so any divergence is a user-visible header width/pin
-    # JUMP when the frame type flips (they were born divergent: the fast path
-    # scanned purely physically and counted shifted-out, compacted-away
-    # constituents — one full column pitch too wide on every grouped pivot).
+    # ONE disposition for a compound (merged) cell's scrolling axis — THE
+    # implementation behind sticky_cell_rect, the one placement rule of a sticky
+    # cell. (Two passes once placed sticky cells and were born divergent: a fast
+    # path scanned purely physically and counted shifted-out, compacted-away
+    # constituents — one full column pitch too wide on every grouped pivot.)
     #
     # Scans constituents bb_lo..bb_hi: skips shifted-out ones (once the grid
     # compacts, their raw physical positions are meaningless) and physically
@@ -146,91 +141,13 @@ module CrymbleUI::Widgets::VirtualMatrix
       # reposition_sticky_cells alone, so it went silent on every frame the blit path served — i.e.
       # exactly the frames a scrolling field report is about. `reason` is read from the branch
       # actually taken rather than recomputed, so the instrument cannot disagree with the code.
-      if LOG_DISPOSITIONS
+      if CrymbleUI::Diagnostics.sticky_log? # read once (Diagnostics): per compound cell, per frame
         STDERR.puts "[compound] bb=#{bb_lo}..#{bb_hi} visible=#{visible_count} last_live=#{last_live} " \
                     "scroll=#{view.scroll_q.round(1)} vp=#{view.viewport_extent.round(1)} " \
                     "sticky_extent=#{view.sticky_extent.round(1)} " \
                     "-> pos=#{result[0].round(1)} extent=#{result[1].round(1)} #{reason}"
       end
       result
-    end
-
-    # Returns the min scroll position (in pixels) such that element `index` is barely fully visible.
-    # The left/upper border of the element is on the left/upper side of the window.
-    def self.visibility_range_min(index : Int32, sizes_pixel : Array(Int32), scroll_order : Array(Int32)) : Int32
-      num_shifted_2_scrolled_pixel_min = scroll_order.map { |el| sizes_pixel[el] }.accumulate { |x, y| x + y }
-      i = scroll_order.index(index).not_nil!
-      num_shifted_2_scrolled_pixel_min[i] - sizes_pixel[index]
-    end
-
-    # Returns the max scroll position (in pixels) such that element `index` is barely fully visible.
-    # The right/lower border of the element is on the right/lower side of the window.
-    # Returns 0 if no scrolling is needed.
-    def self.visibility_range_max(index : Int32, sizes_pixel : Array(Int32), scroll_order : Array(Int32), window_pixel : Int32) : Int32
-      num_shifted_2_scrolled_pixel_max = sizes_pixel.accumulate { |x, y| x + y }
-      max_pos = num_shifted_2_scrolled_pixel_max[index] - window_pixel
-      {max_pos, 0}.max
-    end
-
-    # Computes mapping from cell indices to first visible cell and visibility counts.
-    # Returns: {nums, firsts}
-    # - nums[i]: count of visible elements <= i (has length num+1, with leading 0)
-    # - firsts[i]: first visible element >= i (or -1 if none)
-    def self.calc_visibles(num : Int32, indices_with_beyond : Set(Int32)) : {Array(Int32), Array(Int32)}
-      nums = ([0] + (0...num).map { |i| indices_with_beyond.includes?(i) ? 1 : 0 })
-        .accumulate { |a, el| a + el }
-      indices_array = indices_with_beyond.to_a.sort
-      firsts = (nums[0...-1]).map { |el| indices_array[el]? || -1 }
-      {nums, firsts}
-    end
-
-    # Main sticky algorithm that computes visible indices given scroll state.
-    # This has linear runtime.
-    #
-    # Arguments:
-    # - sizes_pixel: size per element (column/row) in pixels, includes spacing
-    # - scroll_order: indices in order they scroll out (first = scrolls out first)
-    # - min_pos_pixel: left/top position of the viewport
-    # - max_pos_pixel: right/bottom position of the viewport
-    #
-    # Returns:
-    # - offset: total pixel offset of shifted-out elements
-    # - positions: Hash mapping visible index → pixel position
-    # - shifting_index: the (global) index of the currently shifting element
-    # - indices: which rows/cols are visible (paint order)
-    # - indices_with_beyond: visible indices including those just beyond viewport
-    def self.sticky(sizes_pixel : Array(Int32), scroll_order : Array(Int32), min_pos_pixel : Int32, max_pos_pixel : Int32) : {Int32, Hash(Int32, Int32), Int32, Array(Int32), Set(Int32)}
-      raise ArgumentError.new("sizes_pixel and scroll_order must have same size") unless sizes_pixel.size == scroll_order.size
-
-      num_shifted_2_scrolled_pixel = scroll_order.map { |el| sizes_pixel[el] }.accumulate { |x, y| x + y }
-
-      # How many elements are already fully shifted out
-      num_shifted = num_shifted_2_scrolled_pixel.bsearch_index { |p| p >= min_pos_pixel } || scroll_order.size
-
-      indices = (0...sizes_pixel.size).to_set
-      offset = 0
-      shifting_index = scroll_order[num_shifted]? || scroll_order.last
-
-      num_shifted.times do |i|
-        el = scroll_order[i]
-        indices.delete(el) # All those are already fully shifted out
-        offset += sizes_pixel[el]
-      end
-
-      indices_with_beyond = indices.dup
-
-      indices_array = indices.to_a.sort
-
-      # Build positions hash: index -> accumulated pixel position
-      positions = Hash(Int32, Int32).new
-      accumulated = 0
-      indices_array.each do |idx|
-        positions[idx] = accumulated
-        accumulated += sizes_pixel[idx]
-      end
-      positions[-1] = accumulated # Dummy element at end
-
-      {offset, positions, shifting_index, indices_array, indices_with_beyond}
     end
 
     # Fast viewport sticky — O(V + log N), independent of how far you've scrolled.
@@ -318,7 +235,7 @@ module CrymbleUI::Widgets::VirtualMatrix
       end
       positions[-1] = physical_cum[n] - offset # Sentinel
 
-      @@work += sticky_band + {last_idx - content_start + 1, 0}.max # O(visible) cells examined
+      @@work &+= sticky_band + {last_idx - content_start + 1, 0}.max # O(visible) cells examined
 
       {offset, positions, shifting_index, visible, shifted}
     end
@@ -350,7 +267,7 @@ module CrymbleUI::Widgets::VirtualMatrix
       sticky_band = {sticky_count, n}.min
       sticky_band.times { |idx| result << idx unless shifted.includes?(idx) }
       (content_start..last_idx).each { |idx| result << idx unless shifted.includes?(idx) }
-      @@work += sticky_band + {last_idx - content_start + 1, 0}.max # O(visible) cells examined
+      @@work &+= sticky_band + {last_idx - content_start + 1, 0}.max # O(visible) cells examined
       result
     end
 

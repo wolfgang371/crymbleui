@@ -23,11 +23,11 @@ class FccBox < CrymbleUI::LayerBox
     layer.not_nil!.background_color = @fill # opaque: an occluder
   end
 
-  def pre_render_flush
-    if job = @flush
-      @flush = nil
-      job.call
-    end
+  def pre_render_flush : Bool
+    return false unless job = @flush
+    @flush = nil
+    job.call
+    true
   end
 
   def to_primitives(bounds : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
@@ -83,7 +83,7 @@ describe "a flush that changes what the frame composites" do
     cover.recolour(COVER) # it renders this frame, so its flush runs
     CrymbleUI::LayerRenderer.reset_frame_counters
     renderer.render_frame(app)
-    (CrymbleUI::LayerRenderer.frame_layers_occluded > 0).should be_true # instrument: decided covered before the loop
+    (CrymbleUI::LayerRenderer::FrameCounters.frame_layers_occluded > 0).should be_true # instrument: decided covered before the loop
     pixel(renderer, under).should eq(NEW)
   end
 
@@ -101,7 +101,7 @@ describe "a flush that changes what the frame composites" do
     mover.recolour(OLD)
     CrymbleUI::LayerRenderer.reset_frame_counters
     renderer.render_frame(app)
-    (CrymbleUI::LayerRenderer.frame_layers_occluded > 0).should be_true # instrument: decided covered before the loop
+    (CrymbleUI::LayerRenderer::FrameCounters.frame_layers_occluded > 0).should be_true # instrument: decided covered before the loop
     pixel(renderer, under).should eq(NEW)
     ids = CrymbleUI::LayerRenderer.rendered_layer_ids
     (ids.index!(under.layer.not_nil!.id) < ids.index!(cover.layer.not_nil!.id)).should be_true
@@ -122,7 +122,7 @@ describe "a flush that changes what the frame composites" do
     spawner.recolour(OLD)
     CrymbleUI::LayerRenderer.reset_frame_counters
     renderer.render_frame(app)
-    CrymbleUI::LayerRenderer.frame_in_loop_recollect_count.should eq(1) # instrument: collected in the loop
+    CrymbleUI::LayerRenderer::FrameCounters.frame_in_loop_recollect_count.should eq(1) # instrument: collected in the loop
     renderer.cached_layers.not_nil!.includes?(born.layer.not_nil!).should be_true
     CrymbleUI::LayerRenderer.rendered_layer_ids.includes?(born.layer.not_nil!.id).should be_false
     born.layer.not_nil!.backend.should_not be_nil # collected, so prepared like every layer of the frame

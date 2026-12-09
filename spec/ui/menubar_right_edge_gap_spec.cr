@@ -22,7 +22,7 @@ class MenubarRightEdgeTestApp < CrymbleUI::App
   # Fix: Also set inherited @root so render_all_layers executes
   def root_widget=(widget : CrymbleUI::Widget)
     @root_widget = widget
-    @root = widget
+    self.root = widget
   end
 end
 

@@ -13,7 +13,7 @@ private class Tall < CrymbleUI::Widget
     super()
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width.finite? ? constraints.max_width : 300.0, @height)
   end
 
@@ -129,13 +129,13 @@ describe "a cell drag whose grid scrolls under a still pointer" do
     app.handle_mouse_move(from + CrymbleUI::Vec2.new(0.0, 12.0))
     app.handle_mouse_move(at)
     app.handle_mouse_move(at) # the first move enters the grid; this one names the cell
-    before = vm.@drag_target_cell
+    before = vm.drag_target_cell
     before.should_not be_nil # instrument
     3.times { app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), at) }
     ui.settle
     grid = ui.find("grid").as(CrymbleUI::VirtualMatrix)
     grid.scroll_offset.y.should be > 0.0 # instrument: the grid scrolled under the pointer
-    shown = grid.@drag_target_cell
+    shown = grid.drag_target_cell
     shown.should_not eq(before) # the decal names the cell now under the pointer
     app.handle_mouse_up(at)
     adapter.moves.last[1].should eq(shown)

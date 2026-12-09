@@ -26,7 +26,18 @@ Layer "panel_<id>" (WindowPanel's internal layer)
 
 ### Key Points
 
-**Widget tree (`@children`):**
+**Widget tree (`@children`):** one list per widget - a widget is in at most one parent's `@children`, once, its
+parent's (widget.cr's `adopt`, `unlist`, `unlist_all`, `unlink`, `link_unlisted` - and `clear_children` and the
+dispose walk, which empty a list - are the only writers; `parent=` is protected; `add_child` of a widget another
+parent lists moves it). A parent link with no list membership is legal: a Window's overlays, a closed
+Menu's items, a VirtualMatrix's overlay and ruler widgets. Such a link makes a widget a parent as a listed child does,
+so a widget's empty `@children` never says it is nobody's ancestor. No link closes a chain - neither the parent chain
+nor the act chain (`acts_within`: the parent; a popup's anchor first): both writers of a parent link, `adopt` and
+`link_unlisted`, refuse a child that is the widget itself, one of its ancestors, or one whose next act link after the add (the adopting
+widget; a popup child keeps its anchor) acts within it - so an anchored popup may be linked under a widget that acts
+within it - before anything changes (`Widget#refuse_cycle`); `Popup#anchor=` refuses an anchor inside the popup, and
+clearing the anchor while the popup's parent acts within it (the parent would become its next link). A widget no link ever
+named as parent or anchor is on no chain, so a freshly built child is linked without a walk - every walk ends.
 - Window has WindowPanel as child
 - WindowPanel.@children = `[@chrome, @content]`; Chrome is first (renders first), Content is second
 - BlackRectWidget (user-added child) lives under `@content`; `add_child` redirects all user additions to `@content`
@@ -35,14 +46,14 @@ Layer "panel_<id>" (WindowPanel's internal layer)
 - WindowPanel creates an internal layer (`@internal_layer`)
 - During layout, WindowPanel populates `layer.widgets` with its internal `Chrome` and `Content` widgets (see `WindowPanel#perform_layout` in window_panel.cr)
 - User-added children live under `Content`; they are NOT explicitly added to `layer.widgets`
-- User children are collected recursively during rendering via `collect_all_widgets_recursive`
+- User children are walked recursively during rendering (the damage walk, `LayerRenderer#collect_damage_entries`)
 
 **Rendering order:**
-1. Renderer calls `collect_all_widgets_recursive(layer.widgets)`
+1. The layer's pass walks `layer.widgets` (`LayerRenderer#record_damage_entries`)
 2. Starts with `layer.widgets` = `[Chrome, Content]`
-3. Recursively collects: `Chrome`, then `Content` → `BlackRectWidget`
+3. Recursively walks: `Chrome`, then `Content` → `BlackRectWidget`
 4. Result: `[Chrome, Content, BlackRectWidget]` (parent-first order)
-5. Renders in this order, so parent captures background before children render
+5. Repaints in this order, so a child is painted after its parent in every damage rect
 
 ## General Structure
 
@@ -60,14 +71,16 @@ Layer "panel_<id>" (WindowPanel's internal layer)
 
 **Layout logic** (see `Window#perform_layout`, window.cr):
 ```crystal
-# Separate children
-menubar = children.find { |c| c.is_a?(MenuBar) }
-panels = children.select { |c| c.is_a?(WindowPanel) }
-content = children.reject { |c| c.is_a?(MenuBar) || c.is_a?(WindowPanel) }
+# Separate children: the docked bars (Widget#docked_edge: a MenuBar Top, a StatusBar Bottom), the layered
+# widgets (WindowPanel, LayerBox, Popup: they answer compositing_z_index), the content
+menubar = children.find(&.docked_edge.top?)
+statusbar = children.find(&.docked_edge.bottom?)
+layered = children.select { |c| c.responds_to?(:compositing_z_index) }
+content = children.reject { |c| !c.docked_edge.none? || c.responds_to?(:compositing_z_index) }
 
-# Layout menubar at top
-# Layout content below menubar → added to root_layer.widgets
-# Layout panels (they position themselves absolutely)
+# Layout menubar at top, statusbar at bottom
+# Layout content between them → added to root_layer.widgets
+# Layout panels (they place themselves in the panel area, between the bars)
 ```
 
 ### WindowPanel Class (src/widgets/window_panel.cr)
@@ -81,7 +94,7 @@ content = children.reject { |c| c.is_a?(MenuBar) || c.is_a?(WindowPanel) }
 WindowPanel includes `LayerOwner`, the required mixin for any widget that owns a rendering layer. The mixin provides:
 - `can_skip_layout?` — returns `false` while the widget has a live layer, preventing stale `layer.widgets`
 - `compute_bounds_for_layer` — default implementation; WindowPanel overrides it to return `Rect(x, y, width, height)`
-- `on_ancestor_raised` — default no-op; overridden when the widget's layers must repaint after its panel is raised (order follows the panel's z by itself)
+- (`on_ancestor_raised` is Widget's, not the mixin's: every descendant of a raised panel hears it, a no-op by default; overridden when the widget's layers must repaint after its panel is raised - order follows the panel's z by itself)
 
 Any new layer-owning widget must `include LayerOwner` and create its layer in `initialize`.
 
@@ -119,61 +132,32 @@ self.width  = panel_min_width  if width  < panel_min_width
 
 ## Rendering Process (src/rendering/layer_renderer.cr)
 
-### Full Render
+Every layer repaints damage (RENDERING_LAWS, "A layer repaints damage"). A pass walks the layer ONCE, from
+`layer.widgets`, parent-first (`LayerRenderer#record_damage_entries` -> `collect_damage_entries`), and records each
+painting widget with its span and the part of it its ancestors show; it diffs that record against the last one, and
+repaints each damage rect from the record:
+
 ```crystal
-# Collect ALL widgets recursively from layer.widgets
-all_widgets = []
-layer.widgets.each do |widget|
-  collect_all_widgets_recursive(widget, all_widgets, layer)  # Parent-first traversal
+# One walk, parent-first: each painting widget, the part of it its parents show (clip_in, carried down)
+layer.widgets.each_with_index do |top, i|
+  collect_damage_entries(top, key, given_clip, ...)   # records top, then recurses into its children
 end
-# Render all_widgets in order
+# Diff against the last record; for each damage rect:
+backend.clear_region(rect, layer.background_color)
+paint_damage(entries, rect, layer, backend)           # every entry meeting it, in record (parent-first) order
 ```
 
-### Selective Render (Dirty Widgets Only)
-```crystal
-# Collect all widgets recursively
-all_widgets = []
-layer.widgets.each do |widget|
-  collect_all_widgets_recursive(widget, all_widgets, layer)
-end
-# Filter to dirty widgets ONLY (preserves parent-first order)
-dirty_set = layer.dirty_widgets
-widgets_to_render = all_widgets.select { |w| dirty_set.includes?(w) }
-```
+### The walk (`LayerRenderer#collect_damage_entries`)
+- A widget that stands on a layer it does not paint into (`stands_on_foreign_layer?`) or `skip_render?` is skipped
+  with its subtree.
+- A widget whose ABSOLUTE rect cannot be painted (`widget_paintable?`: an empty size, NaN, out of range) is skipped
+  and reported; its descendants are judged in turn (GRACEFUL_DEGRADATION).
+- The widget is recorded (if it paints: primitives or a foreground) BEFORE its children, with the part of it its
+  ancestors show (`Widget#clip_in`).
+- A child that owns a layer of its own is not walked: its layer has its own pass.
 
-**Critical:** Selective render filters to dirty widgets but **preserves parent-first order** from recursive collection.
-
-> **Note:** This dirty-widget path applies to ordinary (push-style) layers only. `viewport_cache`
-> layers (the matrix/VirtualMatrix content) bypass `dirty_widgets` entirely — they re-evaluate
-> per-slot every frame (Pull / SlotBuffer), so don't over-generalize the dirty-set filtering above to them.
-
-### collect_all_widgets_recursive (see `LayerRenderer#collect_all_widgets_recursive`, layer_renderer.cr)
-```crystal
-private def collect_all_widgets_recursive(widget : Widget, result : Array(Widget), target_layer : Layer)
-  # Zero-size early return: skip widget AND all its descendants.
-  # Collapsed TreeNode children retain stale bounds; this prevents ghost rendering.
-  return if widget.bounds.width <= 0.0 || widget.bounds.height <= 0.0
-
-  result << widget        # Add parent first
-
-  # If this widget itself owns a different layer, its children belong there — stop.
-  if widget.responds_to?(:layer)
-    return if (wl = widget.layer) && wl != target_layer
-  end
-
-  widget.children.each do |child|
-    # Layer-owning children are ENTIRELY EXCLUDED: neither added to result nor recursed.
-    # Their own layer handles them in a separate collection pass.
-    if child.responds_to?(:layer) && child.layer
-      next  # skip entirely
-    else
-      collect_all_widgets_recursive(child, result, target_layer)
-    end
-  end
-end
-```
-
-**Result:** Parent always appears before children in `widgets_to_render` list.
+The cv oracle's walk, `LayerRenderer#collect_all_widgets_recursive`, follows the same stops independently (and
+silently: it reports nothing).
 
 ## Rendering Order Invariant
 
@@ -181,64 +165,27 @@ end
 ```
 layer.widgets = [Chrome, Content]
 
-collect_all_widgets_recursive:
-1. Add Chrome
-2. Recurse to Chrome.children (none)
-3. Add Content
-4. Recurse to Content.children
-5. Add BlackRectWidget
+The walk records:
+1. Chrome
+2. (Chrome.children: none)
+3. Content (pure container: no entry, but its clip is in its children's)
+4. BlackRectWidget
 
-Result: [Chrome, Content, BlackRectWidget]
+Record: [Chrome, BlackRectWidget]
 ```
 
-**During selective render (without invalidate_children_backgrounds):**
-```
-dirty_set = {Chrome}  # Only chrome is dirty (e.g., title bar color change)
-
-widgets_to_render = [Chrome, Content, BlackRectWidget].select { |w| dirty_set.includes?(w) }
-                  = [Chrome]  # Content and BlackRectWidget filtered out!
-```
-
-**This *was* the bug** (historical — now FIXED): Chrome rendered alone and blitted its background over where BlackRectWidget should be. The fix (parent-first ordering + `invalidate_children_backgrounds`, below) is in place; this section is kept as the worked example of *why* the ordering invariant exists, not a description of current behaviour.
-
-## Why Parent-First Order Exists
-
-Comment in `LayerRenderer` (layer_renderer.cr), in the selective-render branch of the
-widget-collection method:
-```crystal
-# Selective render: only dirty widgets, but MUST preserve parent-first order!
-# CRITICAL: If child renders before parent, it captures wrong (old) background
-```
-
-**Reason:** Background capture happens from layer buffer. If child renders first:
-1. Child captures layer background
-2. Child renders and blits to layer
-3. Parent captures layer background (now includes child's content!)
-4. Parent blits over child → child disappears
-
-**Solution:** Parent always renders first, so child captures parent's background (correct).
-
-**Problem:** This means parent's background_backend contains layer-bg pixels where children will later render.
-
-## Implications for Blank Panel Bug
-
-1. **Chrome renders first** (correct for background capture)
-2. **Chrome captures layer background** including areas where children will render
-3. **Children render after Chrome** and overwrite Chrome's areas
-4. **On selective re-render:**
-   - Chrome re-renders (restores background with layer-bg pixels in children's areas)
-   - Children DON'T re-render (not in dirty set without invalidate_children_backgrounds)
-   - Chrome's widget_backend (with layer-bg pixels) blits over children's screen positions
-   - **Result:** Children disappear (replaced with layer background color)
+**Parent-first is what keeps a child visible.** All widgets of a layer paint into its one buffer, so a widget that
+paints over its span replaces what its children had there. A damage rect is repainted from the record in order: the
+parent first, then every child meeting the rect. So a title-bar colour change damages the Chrome's rect, and
+whatever meets that rect is painted again after it - no child is left under a parent's fresh paint (RENDERING_LAWS,
+"A parent that repaints takes its children with it").
 
 ## Summary
-
-**Your assumption was partially correct but not quite:**
 
 - Window is the root
 - WindowPanel is a child of Window (not separate chrome/content)
 - WindowPanel internally has a `Chrome` widget (title bar) and a `Content` widget (container for user children)
 - WindowPanel populates `layer.widgets` with `[Chrome, Content]` during layout (not itself)
-- User children live under `Content` and are collected recursively during rendering
-- **Critical:** Parent renders before children (parent-first order) for correct background capture
-- **Bug:** This means parent's background contains "blank" pixels where children will later render
+- User children live under `Content` and are walked recursively during rendering
+- **Critical:** a parent is recorded and painted before its children (parent-first order), so a parent's repaint
+  never covers a child: the child meeting the damage rect is painted after it

@@ -164,6 +164,7 @@ describe "Widget to Layer State Propagation" do
   describe "Popup layer propagation" do
     it "marks popup layer when popup child changes" do
       popup = CrymbleUI::Popup.new(width: 200.0, height: 100.0)
+      in_a_window(popup) # a popup lies in a window
       menu_item = CrymbleUI::MenuItem.new("Open") { }
 
       popup.add_child(menu_item)

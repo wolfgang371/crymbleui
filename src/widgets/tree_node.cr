@@ -5,8 +5,8 @@ require "../dsl/primitive_builder"
 
 module CrymbleUI
   # Internal header widget for TreeNode - renders the triangle indicator and header text.
-  # This is a leaf widget (no children) so its widget_backend only covers the header area,
-  # preventing the full-bounds overwrite that occurred when TreeNode rendered its own primitives.
+  # This is a leaf widget (no children) so its paint covers only the header area, not the TreeNode's
+  # whole bounds (which a TreeNode rendering its own primitives would repaint under its children).
   class TreeNodeHeader < Widget
     include PrimitiveBuilder
     include FontScalable
@@ -25,12 +25,13 @@ module CrymbleUI
       @header : String,
       font_scale : Int32 = 0,
       text_color : ThemeColor? = nil,
-      indicator_color : ThemeColor? = nil
+      indicator_color : ThemeColor? = nil,
+      id : String? = nil
     )
       @text_color = text_color
       @indicator_color = indicator_color
       @font_scale.set(font_scale)
-      super(id: nil)
+      super(id: id)
     end
 
     def label : String?
@@ -44,17 +45,14 @@ module CrymbleUI
       parent.as?(TreeNode).try(&.expanded) || false
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       header_size = measure_text(@header, font_size)
       header_height = header_size.height + HEADER_PADDING * 2
       header_width = INDENT + header_size.width + HEADER_PADDING * 2
       constraints.constrain(Size.new(header_width, header_height))
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      @bounds = Rect.new(position, size)
-    end
+    include LeafLayout
 
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
       header_size = measure_text(@header, font_size)
@@ -86,7 +84,7 @@ module CrymbleUI
         # Header text — vertically centered to line up with the triangle (tri_cy)
         text_x = INDENT
         text_y = vcentered_text_y(header_height, font_scale)
-        draw_text(@header, Vec2.new(text_x, text_y), text_color, font_scale)
+        draw_text(@header, Vec2.new(text_x, text_y), chain_enabled? ? text_color : text_color.dimmed, font_scale)
       end
     end
 
@@ -105,18 +103,13 @@ module CrymbleUI
     def takes_activation_keys? : Bool
       true
     end
-
-    def trigger_click
-      on_click
-    end
   end
 
   # Collapsible tree node widget with triangle indicator and header text
   #
   # TreeNode is a PURE CONTAINER - it has no to_primitives of its own.
   # The header (triangle + text) is rendered by a TreeNodeHeader child widget.
-  # This prevents the full-bounds widget_backend overwrite bug where parent blit
-  # would overwrite children pixels on selective re-render.
+  # A header change then repaints the header's span only, not the whole node under its children.
   #
   # Usage:
   #   tree_node("Root", expanded: true) do
@@ -126,8 +119,6 @@ module CrymbleUI
   #     end
   #   end
   class TreeNode < Widget
-    include FontScalable
-
     INDENT = 20.0
     TRIANGLE_SIZE = 8.0
     HEADER_PADDING = 4.0
@@ -161,15 +152,17 @@ module CrymbleUI
       @_build_expanded = expanded
       @text_color = text_color
       @indicator_color = indicator_color
-      @font_scale.set(font_scale)
       super(id: id)
       @on_toggle_callback = on_toggle
 
       # Create header as first child - it renders the triangle + header text.
       # Forward the nullable ivars (not the getters) so a nil stays nil and the
       # header resolves the theme color LIVE itself (snapshot-drop).
+      # Its id follows the node's (a Tabs' headers' do), so a user's act on it - the click that opens the section - can
+      # name it.
       @header_widget = TreeNodeHeader.new(
         @header,
+        id: id.try { |own| "#{own}_header" },
         font_scale: font_scale,
         text_color: @text_color,
         indicator_color: @indicator_color
@@ -187,39 +180,58 @@ module CrymbleUI
       @children.size > 1 ? @children[1..] : [] of Widget
     end
 
-    # The header, and the children only while expanded
-    def shown_children : Array(Widget)
-      expanded ? @children : [@header_widget.as(Widget)]
+    # The header, and the children only while expanded (a collapsed section's widgets do not act: Widget#acts?)
+    def shows?(child : Widget) : Bool
+      expanded || child.same?(@header_widget)
     end
 
-    # Measure header + children (if expanded)
-    def measure(constraints : BoxConstraints) : Size
-      Widget.increment_measure_count
-      header_size = @header_widget.measure(constraints)
-      header_height = header_size.height
-      header_width = header_size.width
+    # The walk's plan: the size, whether it was expanded, each shown child's height budget. ONE computation:
+    # measure keeps it (KeptPlans, keyed by the constraints, the revision, the zoom and the font) and perform_layout lays the
+    # children out by the plan measure kept - `expanded` is read in measure.
+    private record TreePlan, size : Size, expanded : Bool, budgets : Array(Float64)
 
-      total_height = header_height
-      max_width = header_width
+    kept_plans plans : TreePlan
 
-      if expanded
+
+    # Measure header + children (if expanded): the walk perform_layout lays them out by
+    def perform_measure(constraints : BoxConstraints) : Size
+      Widget::Counters.measure_count &+= 1
+      @plans.fetch(plan_key(constraints)) do
+        budgets = [] of Float64
+        open = expanded
+        TreePlan.new(tree_size(constraints, open, budgets), open, budgets)
+      end.size
+    end
+
+    # The header loose in `c`, measured as it is laid out
+    private def header_constraints(c : BoxConstraints) : BoxConstraints
+      BoxConstraints.loose(Size.new(c.max_width, c.max_height))
+    end
+
+    # ONE budget walk for measure and layout: each child, indented, at most `c.max_width - INDENT` wide, and as tall
+    # as the height left under the header and the children above it (by their measure). `budgets` (layout): each
+    # child's height budget, recorded.
+    private def tree_size(c : BoxConstraints, open : Bool, budgets : Array(Float64)) : Size
+      header_size = @header_widget.measure(header_constraints(c))
+      total_height = header_size.height
+      max_width = header_size.width
+      if open
+        child_width = {c.max_width - INDENT, 0.0}.max         # INFINITY stays unbounded
+        remaining = {c.max_height - header_size.height, 0.0}.max # likewise
         dsl_children.each do |child|
-          child_constraints = BoxConstraints.loose(Size.new(
-            (constraints.max_width - INDENT).clamp(0.0, constraints.max_width),
-            constraints.max_height
-          ))
-          child_size = child.measure(child_constraints)
+          budgets << remaining
+          child_size = child.measure(BoxConstraints.loose(Size.new(child_width, remaining)))
           total_height += child_size.height
           max_width = Math.max(max_width, child_size.width + INDENT)
+          remaining = {remaining - child_size.height, 0.0}.max
         end
       end
-
-      constraints.constrain(Size.new(max_width, total_height))
+      c.constrain(Size.new(max_width, total_height))
     end
 
     # Min height = header + (expanded ? Σ dsl_children.min at the indented width). Mirrors measure's
     # header + indented-children stacking, composing children's min instead of natural.
-    def min_intrinsic_height(width : Float64) : Float64
+    def perform_min_intrinsic_height(width : Float64) : Float64
       h = @header_widget.min_intrinsic_height(width)
       if expanded
         dsl_children.each do |child|
@@ -231,7 +243,7 @@ module CrymbleUI
 
     # Min width = MAX(header, INDENT + each expanded child) — width is the CROSS axis, so MAX (not the Σ
     # the height version uses); children are indented by INDENT. The width dual.
-    def min_intrinsic_width(height : Float64) : Float64
+    def perform_min_intrinsic_width(height : Float64) : Float64
       w = @header_widget.min_intrinsic_width(height)
       if expanded
         dsl_children.each do |child|
@@ -241,36 +253,29 @@ module CrymbleUI
       w
     end
 
-    # Layout header and children
+    # Layout header and children, by the walk measure answers
     def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      @bounds = Rect.new(position, size)
+      @bounds = Rect.new(position, measure(constraints))
+      plan = @plans.for_layout(plan_key(constraints))
+      budgets = plan.budgets
 
       # Layout header (always visible, first child)
-      header_constraints = BoxConstraints.loose(Size.new(size.width, size.height))
-      @header_widget.layout(header_constraints, Vec2.new(0.0, 0.0))
-      header_height = @header_widget.bounds.height
+      @header_widget.layout(header_constraints(constraints), Vec2.new(0.0, 0.0))
 
       # (No expanded push: the header pulls the TreeNode's `expanded` Source directly.)
 
-      # Layout DSL children below header with indentation (positions relative to TreeNode)
-      if expanded
-        y_offset = header_height
-        remaining_height = size.height - header_height
-        dsl_children.each do |child|
-          child_constraints = BoxConstraints.loose(Size.new(
-            (size.width - INDENT).clamp(0.0, size.width),
-            remaining_height
-          ))
-          child.layout(child_constraints, Vec2.new(INDENT, y_offset))
-          child_size = child.measure(child_constraints)
-          # Position advances by what the child ACTUALLY occupies (a skipped child keeps its previous
-          # size, which a fresh measure can contradict — that gap is how a stale subtree ends up
-          # overrun). The remaining-height BUDGET stays measure-derived: it becomes the next child's
-          # max_height, and `measure` is bounded by it while `bounds` is not, so feeding bounds back in
-          # would let one oversized child clamp the budget to zero and starve every later sibling.
+      # Layout DSL children below header with indentation (positions relative to TreeNode), each with the budget
+      # the walk measured it at
+      if plan.expanded
+        y_offset = @header_widget.bounds.height
+        child_width = {constraints.max_width - INDENT, 0.0}.max
+        dsl_children.each_with_index do |child, i|
+          child.layout(BoxConstraints.loose(Size.new(child_width, budgets[i])), Vec2.new(INDENT, y_offset))
+          # Position advances by what the child ACTUALLY occupies (a skipped child keeps its previous size, which
+          # a fresh measure can contradict - that gap is how a stale subtree ends up overrun). The budgets stay
+          # measure-derived: `measure` is bounded by them while `bounds` is not, so feeding bounds back in would
+          # let one oversized child clamp the budget to zero and starve every later sibling.
           y_offset += child.bounds.height
-          remaining_height = (remaining_height - child_size.height).clamp(0.0, Float64::MAX)
         end
       else
         # Collapsed: reset dsl_children bounds to zero to prevent stale rendering.
@@ -289,14 +294,8 @@ module CrymbleUI
 
     # Toggle expansion (called by TreeNodeHeader.on_click)
     def toggle
-      self.expanded = !expanded
+      self.expanded = !expanded # re-lays the node out
       @on_toggle_callback.try &.call
-      mark_needs_layout
-    end
-
-    # TreeNode itself is not focusable/clickable — only TreeNodeHeader handles toggle
-    def focusable? : Bool
-      false
     end
   end
 end

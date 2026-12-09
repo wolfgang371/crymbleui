@@ -37,7 +37,8 @@ describe "TextInput caret blink render trigger" do
 
     # Fire the repeating caret blink (530ms toggle of the reactive cursor_visible). It must move the
     # pull trigger — if it didn't, the caret would have the same aliased-blink bug as the cursor overlay.
-    CrymbleUI::Widget.scheduler.run_expired_timers(Time.instant + 1.second)
+    CrymbleUI::Clock.advance(CrymbleUI::TextInput::CURSOR_BLINK_INTERVAL)
+    CrymbleUI::Widget.scheduler.run_expired_timers
     renderer.render_frame_if_needed(app).should be_true
   end
 end

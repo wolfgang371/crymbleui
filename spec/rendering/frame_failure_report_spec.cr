@@ -9,7 +9,7 @@ require "../../src/testing/test_renderer"
 class FfrBomb < CrymbleUI::Widget
   class_property armed = false
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(60.0, 20.0)
   end
 
@@ -48,11 +48,11 @@ private def ffr_app(reports : Array(String)?) : {FfrApp, CrymbleUI::Testing::Tes
   {app, renderer}
 end
 
-# One failing frame: the bomb armed, its cache invalidated, one frame.
+# One failing frame: the bomb armed, its cache invalidated, one frame - which swallows the bomb, as declared.
 private def ffr_fail(app : FfrApp, renderer) : Nil
   FfrBomb.armed = true
   app.bomb.mark_needs_render
-  renderer.render_frame(app)
+  CrymbleUI::Testing::TestRenderer.expect_swallowed(1, /boom/) { renderer.render_frame(app) }
 end
 
 describe "a frame that raises" do

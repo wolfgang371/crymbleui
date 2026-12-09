@@ -1,6 +1,20 @@
 module CrymbleUI
   class VirtualMatrix < Widget
-    # Reposition sticky cells to account for scroll offset.
+    # Why the CURSOR cell looks the way it does on a given frame, on demand: CRYMBLE_CARET_LOG=1
+    # (Diagnostics.caret_log?, read once: this sits inside the per-cell loop of every frame). One line per
+    # frame, cursor cell only, recording the caret state ALONGSIDE the scroll and the cell's box — the pair a
+    # "caret still visible after leaving" report needs.
+
+    private def log_caret_frame(key, widget : Widget) : Nil
+      return unless Diagnostics.caret_log?
+      return unless key == cursor_rc
+      STDERR.puts "[caret] #{key} caret=#{cursor_cell_draws_edit_caret?} " \
+                  "needs_render=#{widget.needs_render?} cache=#{widget.has_valid_primitive_cache?} " \
+                  "scroll_y=#{@shown_scroll.y.round(1)} y=#{widget.bounds.y.round(1)} " \
+                  "h=#{widget.bounds.height.round(1)}"
+    end
+
+    # Place the sticky cells for the scroll offset.
     # Sticky layers (row/col/corner) are non-viewport_cache, so they don't apply
     # scroll_offset during compositing. Cells must be positioned at screen-space
     # coordinates for correct alignment with the viewport_cache content layer.
@@ -16,87 +30,46 @@ module CrymbleUI
     #
     # So a sticky cell is painted AT its bounds: VirtualMatrix#paint_shift_for shifts it by nothing, and
     # painted_rect reads its bounds as they are. Where a sticky cell belongs is ONE method, sticky_cell_rect,
-    # which this pass and the blit plan's mirror both apply.
-    private def reposition_sticky_cells(cells_destroyed : Bool = false)
+    # which this pass applies to the existing cells and update_visible_cells to the ones it creates.
+    #
+    # It marks no band itself: a cell it moves marks its own band (Widget#note_position_change), one it resizes
+    # re-derives its primitives (which marks it), a created one is marked where it is put on its band
+    # (sync_cells_to_layers) and a detached one marks the band it leaves (detach_cell) - so a band nothing changed on
+    # runs no pass.
+    private def reposition_sticky_cells
       sticky_rows = sticky_row_count
       sticky_cols = sticky_col_count
       return if sticky_rows == 0 && sticky_cols == 0
       return if @active_cells.empty?
 
       return unless @cached_col_sizes && @cached_row_sizes
+      {% if flag?(:cache_validation) %} validate_sticky_bounds(sticky_rows, sticky_cols) {% end %}
       col_view, row_view = sticky_axis_views
-
-      any_changed = false
 
       @active_cells.each do |key, widget|
         row, col = key
         next unless row < sticky_rows || col < sticky_cols
 
-        # The layout pass's half of CRYMBLE_CARET_LOG. Without it, "no [caret] line this frame" is
-        # ambiguous between "no frame ran" and "the OTHER pass ran" — and the two have opposite
-        # fixes. The blit-path half lives in blit_plan.cr; the passes run either/or per frame.
-        log_caret_frame(key, "LAYOUT", widget)
-        target = sticky_cell_rect(key, widget, col_view, row_view)
+        log_caret_frame(key, widget)
+        target = sticky_cell_rect(key, col_view, row_view)
         new_x, new_y, new_w, new_h = target.x, target.y, target.width, target.height
 
         # Only reposition/resize if changed (avoids unnecessary layout calls)
         if widget.bounds.x != new_x || widget.bounds.y != new_y || widget.bounds.width != new_w || widget.bounds.height != new_h
-          {% if flag?(:DEBUG_BLIT) %}
-            File.open("/tmp/blit_trace.log", "a") do |f|
-              f.puts "REPOSITION: #{widget.class.name.split("::").last}##{widget.path_id} (#{widget.bounds.width.round(1)}x#{widget.bounds.height.round(1)}) → (#{new_w.round(1)}x#{new_h.round(1)}) at (#{new_x.round(1)},#{new_y.round(1)})"
-            end
-          {% end %}
-          # Only invalidate primitive cache if SIZE changed (not just position).
-          # Position-only changes: cached widget_backend texture is still valid,
-          # just needs to be blitted at the new position. Avoids expensive primitive
-          # regeneration + full re-render for every scroll frame.
+          # A position-only move keeps the cell's primitives (they are local-space): its layout marks the band,
+          # whose record repaints both places (Widget#note_position_change). A size change re-derives them.
           size_changed = widget.bounds.width != new_w || widget.bounds.height != new_h
           cell_constraints = BoxConstraints.tight(Size.new(new_w, new_h))
-          widget.layout(cell_constraints, Vec2.new(new_x, new_y))
+          lay_out_cell(widget, cell_constraints, Vec2.new(new_x, new_y))
           widget.invalidate_primitive_cache if size_changed
-          any_changed = true
         end
       end
-
-      # Clear and re-render sticky layers to reflect new cell positions.
-      # Use mark_needs_clear_and_render (NOT mark_needs_layout) — lighter:
-      # no sibling validation, NeedsRender semantics, but still clears old pixels.
-      # This is the FALLBACK path (a sticky cell has no cached texture yet); the common scroll/resize
-      # case goes through compute_sticky_blit_plans, which is per-layer (only touches changed layers).
-      {% if flag?(:probe) %}
-        # Which pass moved the sticky cells this frame? The code says the two run either/or, so a
-        # frame served by NEITHER is a third case worth seeing.
-        if CrymbleUI::BlitProbe.on?
-          CrymbleUI::BlitProbe.emit("reposition pass ran, any_changed=#{any_changed}")
-        end
-      {% end %}
-      # Clear when a cell MOVED (its old pixels are stale where it used to be) or when a sticky cell
-      # was DESTROYED. A destroyed cell leaves its ink behind and the cell created in its place
-      # paints only its own box — and between every pair of rows there is a grid_spacing strip that
-      # NO cell ever paints (row_height_pixels is `grid_spacing + content`, while the cell is laid
-      # out at `row_sizes[row] - grid_spacing`). Those strips are the clear's share of the layer, so
-      # skipping the clear leaves the old rows' glyphs sitting in them: "each number with remnants of
-      # other numbers under it" (Wolfgang, 2026-09-16), reproduced 4 times out of 4 by slamming the
-      # scrollbar to the very top, where 137 of 341 sampled strip pixels held old ink.
-      #
-      # `any_changed` alone could not see it, because on such a jump NOTHING MOVES: every sticky cell
-      # is destroyed and recreated, and a brand-new cell is laid out at its final position.
-      #
-      # This costs nothing in the common case. A scroll that recycles cells a row at a time leaves
-      # most sticky cells holding a cached texture, so it is served by compute_sticky_blit_plans,
-      # whose fast path clears the buffer anyway; we only land here when NO sticky cell has a texture,
-      # which is precisely the frame that replaced all of them at once.
-      if any_changed || cells_destroyed
-        sv = @content_scroll_view
-        sv.try(&.sticky_row_layer).try(&.mark_needs_clear_and_render)
-        sv.try(&.sticky_col_layer).try(&.mark_needs_clear_and_render)
-        sv.try(&.sticky_corner_layer).try(&.mark_needs_clear_and_render)
-      end
+      {% if flag?(:cache_validation) %} @placed_for = sticky_placement_inputs {% end %}
       {% if flag?(:verify_bounds) %} verify_sticky_positions! {% end %}
     end
 
-    # The per-axis context StickyMath.compound_axis places a merged span with - one for both passes (this one
-    # and the blit plan), built once per pass. Y passes shifted: nil (physical-only) - pending its own arc.
+    # The per-axis context StickyMath.compound_axis places a merged span with - built once per pass (this one, and
+    # update_visible_cells' creation). Y passes shifted: nil (physical-only) - pending its own arc.
     private def sticky_axis_views : {AxisView, AxisView}
       scroll = painted_scroll
       {AxisView.new(
@@ -111,11 +84,13 @@ module CrymbleUI
         shifted: nil, park: OFFSCREEN_PARK)}
     end
 
-    # Where a sticky cell belongs this frame, in the matrix's own space - the one rule both passes apply. A plain
-    # cell is its line on each axis (painted_col / painted_row: pinned on its sticky axis, moved by painted_scroll
-    # on the other), inset by the grid gap. A merged span on a SCROLLING axis is placed by
-    # StickyMath.compound_axis (it pins at the band edge and shrinks as its constituents scroll under it - zero
-    # when wholly out); on its sticky axis it keeps its laid-out start and extent.
+    # Where a sticky cell belongs this frame, in the matrix's own space - the ONE placement rule of a sticky cell,
+    # for the cells the sticky pass moves and the ones update_visible_cells creates. A plain cell is its line on each
+    # axis (painted_col / painted_row: pinned on its sticky axis, moved by painted_scroll on the other), inset by the
+    # grid gap. A merged span on a SCROLLING axis is placed by StickyMath.compound_axis (it pins at the band edge and
+    # shrinks as its constituents scroll under it - zero when wholly out); on its PINNED axis it is its span, from
+    # the placed sizes (a merged cell in pinned lines - Embrace's record-label spans - follows a resize of its
+    # lines). Both axes are computed, none read back from the widget's bounds.
     #
     # X KEEPS the box-level pin. The ink rule that replaces it on Y has no horizontal counterpart: `ink_region`
     # is consumed by the `vcentered_*` family, and cell text is hard left-aligned at padding (text.cr) with no
@@ -128,7 +103,7 @@ module CrymbleUI
     # at the MIDDLE of the visible slice, and once the slice gets short the label can fall outside it (field
     # report 2026-09-06, image #45); the box pin engages at a threshold and shifts the label 1-3px while the ruler
     # beside it moves smoothly (field report 2026-09-06 (a)).
-    private def sticky_cell_rect(key : Tuple(Int32, Int32), widget : Widget, col_view : AxisView, row_view : AxisView) : Rect
+    private def sticky_cell_rect(key : Tuple(Int32, Int32), col_view : AxisView, row_view : AxisView) : Rect
       row, col = key
       bounding = get_bounding_box(key)
       compound = bounding[0] != bounding[1]
@@ -136,7 +111,7 @@ module CrymbleUI
                pos, pitch = painted_col(col)
                {pos, pitch - grid_spacing}
              elsif col < sticky_col_count
-               {placed_col_start(col), widget.bounds.width}
+               {placed_col_start(col), calculate_merged_width(bounding, placed_col_sizes) - grid_spacing}
              else
                pos, extent = Widgets::VirtualMatrix::StickyMath.compound_axis(col_view, bounding[0][1], bounding[1][1], placed_col_start(col))
                {pos, extent == 0.0 ? 0.0 : {extent - grid_spacing, 1.0}.max}
@@ -145,12 +120,65 @@ module CrymbleUI
                pos, pitch = painted_row(row)
                {pos, pitch - grid_spacing}
              elsif row < sticky_row_count
-               {placed_row_start(row), widget.bounds.height}
+               {placed_row_start(row), calculate_merged_height(bounding, placed_row_sizes) - grid_spacing}
              else
                pos, extent = Widgets::VirtualMatrix::StickyMath.compound_axis(row_view, bounding[0][0], bounding[1][0], placed_row_start(row))
                {pos, extent == 0.0 ? 0.0 : {extent - grid_spacing, 1.0}.max}
              end
       Rect.new(x, y, w, h)
     end
+
+    {% if flag?(:cache_validation) %}
+      # What the sticky pass placed the cells for: the painted scroll, the lines (the dimension Sources' counts) and the
+      # rulers' extents. While these hold, nothing but the pass may move a sticky cell.
+      @placed_for : {Vec2, UInt64, UInt64, Float64, Float64}? = nil
+
+      private def sticky_placement_inputs : {Vec2, UInt64, UInt64, Float64, Float64}
+        {painted_scroll, @row_dims_rev.version, @col_dims_rev.version, ruler_col_width_pixels, ruler_row_height_pixels}
+      end
+
+      # The cache validator's sticky-bounds invariant, at the start of a pass: where the inputs the cells were placed
+      # for still hold, a sticky cell off its line was moved behind the pass (a stale writer) - a LayoutCache failure.
+      # cv's pixel check cannot see this class: the fresh render and the bands both read widget.bounds.
+      private def validate_sticky_bounds(sticky_rows : Int32, sticky_cols : Int32) : Nil
+        return unless @placed_for == sticky_placement_inputs
+        stale = stale_sticky_cells(sticky_rows, sticky_cols)
+        return if stale.empty?
+        CacheValidation.record_failure(CacheValidation::CacheLevel::LayoutCache, "virtual_matrix:#{@id || "?"}",
+          stale.size, @active_cells.size, {0, 0, 0_u32, 0_u32})
+      end
+    {% end %}
+
+    # Every non-compound sticky cell whose bounds differ from its line (painted_col / painted_row, asked NOW):
+    # pinned on its sticky axis, moved by painted_scroll on the other. That is the "sticky cell positioned from a
+    # stale cache" bug (the column-widen ruler/data desync, 2026-05-30) - bounds set from an old position, or not
+    # refreshed this frame. The rule is the one the pass places cells with, so this catches a pass that did not
+    # run or skipped a cell, not a wrong rule (the pixel specs do that). A few comparisons over the header cells.
+    {% if flag?(:verify_bounds) || flag?(:cache_validation) %}
+    private def stale_sticky_cells(sticky_rows : Int32, sticky_cols : Int32) : Array(String)
+      found = [] of String
+      @active_cells.each do |key, widget|
+        row, col = key
+        next unless row < sticky_rows || col < sticky_cols
+        bb = get_bounding_box(key)
+        next if bb[0] != bb[1] # compound cells size themselves; checked elsewhere
+        exp_x = painted_col(col)[0]
+        exp_y = painted_row(row)[0]
+        next unless (widget.bounds.x - exp_x).abs > 1.0 || (widget.bounds.y - exp_y).abs > 1.0
+        found << "key=(#{row},#{col}) expected=(#{exp_x.round(1)},#{exp_y.round(1)}) actual=(#{widget.bounds.x.round(1)},#{widget.bounds.y.round(1)})"
+      end
+      found
+    end
+    {% end %}
+
+    # Dev assertion (build with -Dverify_bounds, e.g. in CI): the frame the bounds go wrong.
+    {% if flag?(:verify_bounds) %}
+      private def verify_sticky_positions!
+        return if sticky_row_count == 0 && sticky_col_count == 0
+        stale_sticky_cells(sticky_row_count, sticky_col_count).each do |v|
+          STDERR.puts "[VERIFY_BOUNDS] matrix##{@id}: sticky cell #{v} scroll=(#{@shown_scroll.x.round(1)},#{@shown_scroll.y.round(1)})"
+        end
+      end
+    {% end %}
   end
 end

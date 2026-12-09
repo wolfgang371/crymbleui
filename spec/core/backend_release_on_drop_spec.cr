@@ -15,7 +15,7 @@ require "../../src/testing/configurable_matrix_adapter"
 class BrdBomb < CrymbleUI::Widget
   class_property armed = false
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(60.0, 16.0)
   end
 
@@ -30,6 +30,22 @@ class BrdBomb < CrymbleUI::Widget
     end
     [CrymbleUI::FillRect.new(CrymbleUI::Rect.new(0.0, 0.0, bounds.width, bounds.height),
       CrymbleUI::Color.new(200, 60, 60, 255)).as(CrymbleUI::DrawPrimitive)]
+  end
+end
+
+# A grid whose every cell is a ScrollView over taller content: each cell's scroll view paints its bar on its own
+# scrollbar layer - the layer surfaces the cell examples below are about. Row 0 and column 0 are sticky (the scroll order's tail).
+class BrdScrollCellAdapter
+  include CrymbleUI::Widgets::VirtualMatrix::MatrixAdapter
+
+  def get_scrollorder : {Array(Int32), Array(Int32)}
+    {(1...300).to_a + [0], (1...3).to_a + [0]}
+  end
+
+  def cell_paint(row : Int32, col : Int32) : CrymbleUI::Widget
+    sv = CrymbleUI::ScrollView.new(max_height: 14.0)
+    sv.set_content(CrymbleUI::VStack.new(spacing: 0.0).tap { |v| 3.times { |i| v.add_child(CrymbleUI::Text.new("#{row}.#{col}.#{i}")) } })
+    sv
   end
 end
 
@@ -51,9 +67,14 @@ class BrdApp < CrymbleUI::App
                 vstack(spacing: 2.0) { 40.times { |i| button("Button #{i}", id: "b#{i}") { } } }
               end
             end
-            tab("two") do
+            tab("two") do # scroll views and a grid among the tree's leaves: every layer kind, each with a surface of
+              # its own (the scroll views' SCROLLBAR layers among them); no widget holds one
               tree_node("node", expanded: true, id: "tree") do
-                6.times { |i| button("Leaf #{i}", id: "t#{i}") { } }
+                2.times { |i| button("Leaf #{i}", id: "t#{i}") { } }
+                3.times do |i|
+                  scroll_view(id: "tsv#{i}", max_height: 30.0) { vstack(spacing: 2.0) { 6.times { |j| button("Item #{j}") { } } } }
+                end
+                widget(CrymbleUI::VirtualMatrix.new(ConfigurableMatrixAdapter.new(1, 1, 60, 3, 1, 1), id: "tgrid"))
               end
             end
           end
@@ -61,6 +82,9 @@ class BrdApp < CrymbleUI::App
       end
       window_panel("G", x: 460.0, y: 10.0, width: 420.0, height: 300.0, id: "pg") do
         widget(CrymbleUI::VirtualMatrix.new(ConfigurableMatrixAdapter.new(1, 1, 400, 10, 1, 1), id: "grid"))
+      end
+      window_panel("S", x: 10.0, y: 330.0, width: 440.0, height: 300.0, id: "ps") do
+        widget(CrymbleUI::VirtualMatrix.new(BrdScrollCellAdapter.new, id: "sgrid"))
       end
     end
   end
@@ -92,58 +116,58 @@ private def brd_click(app : BrdApp, renderer, id : String) : Nil
 end
 
 # Runs `act` and judges every surface the fixture ever made. `swallowed`: the frame exceptions the act is meant to
-# raise (the recovery path's own); any other is a failure the renderer recovered from and must not hide.
-private def brd_release(app : BrdApp, renderer, swallowed = 0, &act) : Nil
+# raise (the recovery path's own); any other is a failure the renderer recovered from and must not hide. Returns
+# the surfaces the act dropped from the tree (object ids), for an example to ask which kinds were among them.
+# `min_dropped`: how many surfaces the act must drop at least (the instrument); 0 for an act that may replace none.
+private def brd_release(app : BrdApp, renderer, swallowed = 0, min_dropped = 1, &act) : Set(UInt64)
   before = CrymbleUI::Testing::SurfaceLeaks.reachable(app.root.not_nil!, renderer, app)
   caught = renderer.exceptions_caught
-  yield
-  renderer.settle_rendering(app)
+  if swallowed > 0 # the act and the frames it leaves to settle swallow exactly these, as declared
+    CrymbleUI::Testing::TestRenderer.expect_swallowed(swallowed, /armed/) do
+      yield
+      renderer.settle_rendering(app)
+    end
+  else
+    yield
+    renderer.settle_rendering(app)
+  end
   (renderer.exceptions_caught - caught).should eq(swallowed)
   root = app.root.not_nil!
   after = CrymbleUI::Testing::SurfaceLeaks.reachable(root, renderer, app)
   created = CrymbleUI::Testing::TestRenderBackend.census_take
-  (before - after).size.should be > 0 # instrument: the act dropped surfaces the tree held
+  ((before - after).size >= min_dropped).should be_true # instrument: the act dropped surfaces the tree held
   (after.size > 5).should be_true     # ...and the tree holds surfaces again (the reverse check is not vacuous)
   stranded = CrymbleUI::Testing::SurfaceLeaks.stranded(root, renderer, created, app)
   stranded.should be_empty, "#{stranded.size} of #{created.size} surfaces dropped unreleased: " \
                             "#{stranded.first(6).map { |b| "#{b.width}x#{b.height}" }.join(", ")}"
   CrymbleUI::Testing::SurfaceLeaks.disposed_live(root, renderer, app).should be_empty
+  before - after
+end
+
+# The LAYER surfaces of ScrollViews' scrollbar layers under `root` (each one's scrollbar_layer.backend)
+private def brd_scrollbar_surfaces(root : CrymbleUI::Widget, into = [] of CrymbleUI::RenderBackend) : Array(CrymbleUI::RenderBackend)
+  if root.is_a?(CrymbleUI::ScrollView)
+    root.scrollbar_layer.try(&.backend).try { |b| into << b }
+  end
+  root.children.each { |c| brd_scrollbar_surfaces(c, into) }
+  into
 end
 
 describe "a backend setter" do
   it "releases what it replaces, and nothing when the same surface is assigned again" do
-    widget = CrymbleUI::Text.new("x")
     layer = CrymbleUI::Layer.new("brd_unit", CrymbleUI::Rect.new(0.0, 0.0, 4.0, 4.0))
-    first, second, bg, surface = Array.new(4) { CrymbleUI::Testing::TestRenderBackend.new(4, 4) }
-    widget.widget_backend = first
-    generation = widget.backend_generation
-    widget.widget_backend = first
+    first, second = Array.new(2) { CrymbleUI::Testing::TestRenderBackend.new(4, 4) }
+    # (what is asked here is the release itself)
+    layer.backend = first
+    layer.backend = first
     first.disposed?.should be_false
-    widget.backend_generation.should eq(generation) # the same surface: a plan naming it stays good
-    widget.widget_backend = second
+    layer.backend.should be(first) # the same surface assigned again: kept, not replaced
+    layer.backend = second
     first.disposed?.should be_true
-    (widget.backend_generation != generation).should be_true
-    widget.background_backend = bg
-    widget.background_backend = bg
-    bg.disposed?.should be_false
-    widget.background_backend = nil
-    bg.disposed?.should be_true
-    layer.backend = surface
-    layer.backend = surface
-    surface.disposed?.should be_false
+    layer.backend.should be(second)
     layer.backend = nil
-    surface.disposed?.should be_true
+    second.disposed?.should be_true
     layer.unregister
-  end
-
-  # A build that returns the same instance reconciles a widget with itself: nothing moves.
-  it "leaves a background alone when a widget is reconciled with itself" do
-    widget = CrymbleUI::Text.new("x")
-    background = CrymbleUI::Testing::TestRenderBackend.new(4, 4)
-    widget.background_backend = background
-    widget.copy_state_from(widget)
-    widget.background_backend.should be(background)
-    background.disposed?.should be_false
   end
 end
 
@@ -170,12 +194,12 @@ describe "a render surface the tree drops" do
     brd_release(app, renderer) { CrymbleUI::FontSizing.zoom_in }
   end
 
-  it "is released by frame-exception recovery, three times over, with a sticky blit plan pending" do
+  it "is released by frame-exception recovery, three times over, with a grid scroll pending" do
     app, renderer = brd_fixture
     grid = brd_find(app, "grid").as(CrymbleUI::VirtualMatrix)
     brd_release(app, renderer, swallowed: 3) do
       3.times do |i|
-        grid.scroll_offset = CrymbleUI::Vec2.new(0.0, 40.0 * (i + 1)) # builds the sticky layers' blit plans
+        grid.scroll_offset = CrymbleUI::Vec2.new(0.0, 40.0 * (i + 1)) # the bands and the content to place and repaint
         BrdBomb.armed = true
         brd_find(app, "bomb").mark_needs_render
         made = CrymbleUI::Testing::TestRenderBackend.census_size
@@ -188,21 +212,23 @@ describe "a render surface the tree drops" do
   end
 
   # Recovery is a full reset: a surface the frame that raised left half-drawn could be anywhere - an owned layer (a
-  # grid's sticky bands, a ScrollView's bars), a cell a layer hosts, an overlay - and so could a one-shot request
-  # describing a buffer that is gone. Asked right after the reset, before anything renders again.
-  it "leaves no surface and no pending plan of the frame that raised" do
+  # grid's sticky bands, a ScrollView's bars), a cell a layer hosts, an overlay - and so could a record describing
+  # a buffer that is gone (a damage layer's record of what its buffer holds). Asked right after the reset, before
+  # anything renders again.
+  it "leaves no surface and no record of a buffer of the frame that raised" do
     app, renderer = brd_fixture
     brd_click(app, renderer, "combo") # an overlay with surfaces
     grid = brd_find(app, "grid").as(CrymbleUI::VirtualMatrix)
-    grid.scroll_offset = CrymbleUI::Vec2.new(0.0, 80.0) # sticky plans pending
+    grid.scroll_offset = CrymbleUI::Vec2.new(0.0, 80.0) # a scroll pending: the bands and the content to place
     root = app.root.not_nil!
     layers = CrymbleUI::Layer.active_layers(root)
-    layers.any?(&.blit_plan).should be_true # instrument
+    sv = grid.content_scroll_view.not_nil!
+    [sv.sticky_row_layer, sv.sticky_col_layer].all? { |l| l.try(&.backend) }.should be_true # instrument: band buffers
+    layers.any?(&.damage_record).should be_true # instrument: layers describe what their buffers hold
     (CrymbleUI::Testing::SurfaceLeaks.reachable(root, renderer, app).size > 20).should be_true # instrument
     app.reset_all_caches
     CrymbleUI::Testing::SurfaceLeaks.reachable(root, renderer, app).should eq(Set{renderer.backend.object_id})
-    layers.none?(&.blit_plan).should be_true
-    layers.none?(&.blit_plan_render_widgets).should be_true
+    layers.none?(&.damage_record).should be_true # no record outlives its buffer
     renderer.settle_rendering(app)
     CrymbleUI::Testing::TestRenderBackend.census_take
   end
@@ -224,34 +250,54 @@ describe "a render surface the tree drops" do
     ghost.disposed?.should be_true             # ...and its ghost's surface goes with it
   end
 
-  it "is released by a grid's full recenter" do
+  # A grid's full recenter, asked of the LAYER buffers (a layer that repaints damage drops no surface at all): the
+  # content layer keeps its surface - a recenter moves or repaints its buffer, it does not replace it - and nothing
+  # the frames made is stranded.
+  it "strands no surface across a grid's full recenter, the content layer keeping its buffer" do
     app, renderer = brd_fixture
     grid = brd_find(app, "grid").as(CrymbleUI::VirtualMatrix)
+    content = grid.content_layer.not_nil!.backend.not_nil!
     recenters = 0
-    brd_release(app, renderer) do
+    brd_release(app, renderer, min_dropped: 0) do
       [3000.0, 6000.0, 9000.0].each do |y|
         grid.scroll_offset = CrymbleUI::Vec2.new(0.0, y)
         CrymbleUI::LayerRenderer.reset_frame_counters
         renderer.render_frame(app)
-        recenters += CrymbleUI::LayerRenderer.frame_full_recenter_count
+        recenters += CrymbleUI::LayerRenderer::FrameCounters.frame_full_recenter_count
       end
     end
     (recenters > 0).should be_true # instrument: the buffer recentred with no overlap
+    grid.content_layer.not_nil!.backend.should be(content) # the same surface...
+    content.disposed?.should be_false                      # ...live
+    (grid.scroll_offset.y > 8000.0).should be_true          # instrument: the grid followed the scroll
   end
 
-  it "is released when a ScrollView's children scroll out of it" do
+  # The same cells asked of their scrollbar LAYERS' surfaces (each cell's scroll view owns a scrollbar layer; its
+  # buffer is a layer surface whichever path paints it): a cell that scrolls out releases its layer's surface.
+  it "releases the scrollbar layer surfaces of a grid's scroll-view cells that scroll out of it" do
     app, renderer = brd_fixture
-    sv = brd_find(app, "sv").as(CrymbleUI::ScrollView)
-    first = brd_find(app, "b0").widget_backend.should_not be_nil # instrument: a child that will leave has one
-    at = sv.viewport_bounds.center
-    brd_release(app, renderer) do
+    grid = brd_find(app, "sgrid").as(CrymbleUI::VirtualMatrix)
+    b = grid.viewport_bounds
+    at = CrymbleUI::Vec2.new(b.right - CrymbleUI::ScrollView::SCROLLBAR_WIDTH / 2.0, b.y + b.height / 2.0) # the grid's bar
+    surfaced = ->{ grid.active_cells.select { |key, cell| key[0] > 0 && !brd_scrollbar_surfaces(cell).empty? } }
+    3.times { app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -3.0), at); renderer.render_frame(app) }
+    (surfaced.call.size > 5).should be_true # instrument: several scroll-view cells hold a scrollbar layer surface
+    key, first = surfaced.call.min_by { |key, _cell| key[0] } # the top-most: the first to leave
+    first.should be_a(CrymbleUI::ScrollView)                 # instrument: a scroll view...
+    surface = first.as(CrymbleUI::ScrollView).scrollbar_layer.not_nil!.backend.not_nil! # ...whose scrollbar layer has a buffer
+    dropped = brd_release(app, renderer) do
       10.times { app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -3.0), at); renderer.render_frame(app) }
-      first.disposed?.should be_true # the child that left released it
+      (grid.scroll_offset.y > 200.0).should be_true                 # instrument: the wheel scrolled the grid
+      first.parent.should be_nil                                    # the cell left the grid...
+      grid.active_cells.values.none?(&.same?(first)).should be_true # ...not rebound to another cell
+      grid.active_cells[key]?.should be_nil                         # ...and its own cell is gone from the window
+      surface.disposed?.should be_true                              # the cell that left released its layer's buffer
       2.times do
-        30.times { |i| sv.scroll_offset = CrymbleUI::Vec2.new(0.0, i * 40.0); renderer.render_frame(app) }
-        30.times { |i| sv.scroll_offset = CrymbleUI::Vec2.new(0.0, (29 - i) * 40.0); renderer.render_frame(app) }
+        30.times { |i| grid.scroll_offset = CrymbleUI::Vec2.new(0.0, i * 40.0); renderer.render_frame(app) }
+        30.times { |i| grid.scroll_offset = CrymbleUI::Vec2.new(0.0, (29 - i) * 40.0); renderer.render_frame(app) }
       end
     end
+    dropped.includes?(surface.object_id).should be_true # a scrollbar layer's surface among the dropped
   end
 
   it "is released when a layer is reallocated, its pixels carried over" do
@@ -267,7 +313,7 @@ describe "a render surface the tree drops" do
           panel.on_mouse_move(start + CrymbleUI::Vec2.new(0.0, 100.0 * (i + 1)))
           CrymbleUI::LayerRenderer.reset_frame_counters
           renderer.render_frame(app)
-          kept += CrymbleUI::LayerRenderer.frame_realloc_kept_count
+          kept += CrymbleUI::LayerRenderer::FrameCounters.frame_realloc_kept_count
         end
         panel.on_mouse_up(start + CrymbleUI::Vec2.new(0.0, 500.0))
         renderer.settle_rendering(app)
@@ -277,11 +323,10 @@ describe "a render surface the tree drops" do
     (kept > 0).should be_true # instrument: a realloc with an old surface ran
   end
 
-  # A sticky layer's blit plan is built when the grid scrolls (an event) and consumed when that layer renders; a far
-  # scroll recenters the content buffer first, in the same frame, and that recenter drops - releases - every cell
-  # texture, the sticky ones the plans name included. That frame must still show the headers a fresh render at the
-  # same scroll shows.
-  it "never blits a texture a pending plan named that was dropped before the plan ran" do
+  # A far scroll recenters the content buffer in the same frame that repaints the sticky bands: whatever the bands
+  # repaint from (a damage band's record), that frame must still show the headers a fresh render at the same scroll
+  # shows.
+  it "shows the headers of a fresh render in the frame a far scroll recenters the content" do
     app, renderer = brd_fixture
     grid = brd_find(app, "grid").as(CrymbleUI::VirtualMatrix)
     grid.scroll_offset = CrymbleUI::Vec2.new(37.0, 120.0)
@@ -289,15 +334,20 @@ describe "a render surface the tree drops" do
     caught = renderer.exceptions_caught
     grid.scroll_offset = CrymbleUI::Vec2.new(37.0, 6000.0)
     sv = grid.content_scroll_view.not_nil!
-    [sv.sticky_row_layer, sv.sticky_col_layer].compact.any?(&.blit_plan).should be_true # instrument: a plan is pending
     CrymbleUI::LayerRenderer.reset_frame_counters
     renderer.render_frame(app)
-    CrymbleUI::LayerRenderer.frame_full_recenter_count.should be > 0 # instrument: the recenter ran in that frame
+    CrymbleUI::LayerRenderer::FrameCounters.frame_full_recenter_count.should be > 0 # instrument: the recenter ran in that frame...
+    CrymbleUI::LayerRenderer.rendered_layer_ids.should contain(sv.sticky_col_layer.not_nil!.id) # ...and the row headers' band repainted in it
     renderer.exceptions_caught.should eq(caught)
     CrymbleUI::Testing::TestRenderBackend.census_take
 
     fresh_app, fresh = brd_fixture
-    brd_find(fresh_app, "grid").as(CrymbleUI::VirtualMatrix).scroll_offset = grid.scroll_offset
+    fresh_grid = brd_find(fresh_app, "grid").as(CrymbleUI::VirtualMatrix)
+    fresh_grid.scroll_offset = grid.scroll_offset
+    fresh.settle_rendering(fresh_app)
+    fsv = fresh_grid.content_scroll_view.not_nil! # then every layer of the fresh grid cleared and rendered whole
+    {fresh_grid.content_layer, fresh_grid.cursor_overlay_layer, fsv.content_layer, fsv.sticky_row_layer,
+     fsv.sticky_col_layer, fsv.sticky_corner_layer}.each { |l| l.try(&.mark_needs_clear_and_render) }
     fresh.settle_rendering(fresh_app)
     CrymbleUI::Testing::TestRenderBackend.census_take
 
@@ -313,18 +363,31 @@ describe "a render surface the tree drops" do
     end
   end
 
-  it "is released when a tab is switched away and a tree collapses" do
+  # The same collapse and tab switch asked of the scroll views' scrollbar LAYER surfaces (a layer buffer, whichever
+  # path paints it): a hidden scroll view keeps its layer (it may be shown again), and with it its buffer - live,
+  # reachable from the tree, never stranded - and shown again it paints on that same buffer.
+  it "strands no scrollbar layer surface when a tree collapses and a tab is switched away" do
     app, renderer = brd_fixture
     tabs = brd_find(app, "tabs").as(CrymbleUI::Tabs)
-    page_one = brd_find(app, "b0").widget_backend.should_not be_nil # instrument
-    brd_release(app, renderer) do
-      tabs.active = 1
-      renderer.settle_rendering(app)
-      page_one.disposed?.should be_true # the page switched away from released it
-      leaf = brd_find(app, "t0").widget_backend.should_not be_nil # instrument
+    tabs.active = 1
+    renderer.settle_rendering(app)
+    held = brd_scrollbar_surfaces(brd_find(app, "tree"))
+    (held.size >= 3).should be_true # instrument: the tree's scroll views hold scrollbar layer surfaces
+    root = app.root.not_nil!
+    kept = ->{ CrymbleUI::Testing::SurfaceLeaks.reachable(root, renderer, app) }
+    brd_release(app, renderer, min_dropped: 0) do
       brd_find(app, "tree").as(CrymbleUI::TreeNode).toggle # as its header click does
       renderer.settle_rendering(app)
-      leaf.disposed?.should be_true # the collapsed node's leaf released it
+      brd_find(app, "tree").as(CrymbleUI::TreeNode).expanded.should be_false # instrument: collapsed
+      held.none?(&.disposed?).should be_true                  # the hidden scroll views' layers keep their buffers...
+      held.all? { |b| kept.call.includes?(b.object_id) }.should be_true # ...reachable from the tree, not stranded
+      brd_find(app, "tree").as(CrymbleUI::TreeNode).toggle
+      renderer.settle_rendering(app)
+      brd_scrollbar_surfaces(brd_find(app, "tree")).map(&.object_id).should eq(held.map(&.object_id)) # shown again: the same buffers
+      tabs.active = 0
+      renderer.settle_rendering(app)
+      held.none?(&.disposed?).should be_true # the page switched away from keeps them too...
+      held.all? { |b| kept.call.includes?(b.object_id) }.should be_true # ...reachable
     end
   end
 end

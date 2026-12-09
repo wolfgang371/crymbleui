@@ -11,7 +11,7 @@ require "../../src/widgets/file_dialog"
 private class ZoomBox < CrymbleUI::Widget
   getter steps = [] of Float64
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(200.0, 100.0)
   end
 

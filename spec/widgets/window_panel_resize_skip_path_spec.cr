@@ -1,7 +1,7 @@
 require "../spec_helper"
 require "../../src/testing/test_renderer"
 
-# Headless twin for the retired slow_resize_autotest.
+# Headless twin of a retired SFML autotest's slow resize (the resize stopping mid-drag).
 #
 # The shipped fix guarded by NOTHING today: WindowPanel::Content overrides
 # can_skip_layout? to ALWAYS return false (window_panel.cr:570). Content is a
@@ -48,7 +48,7 @@ describe "WindowPanel resize skip-path (Content self-positioning)" do
     resize_y = panel.y + panel.height - 5.0
     app.handle_mouse_down(CrymbleUI::Vec2.new(resize_x, resize_y))
     renderer.render_frame(app)
-    panel.resizing?.should be_true
+    panel.interaction_mode.resizing?.should be_true
 
     # MOVE 1: drag far past the top-left so BOTH axes clamp to the panel's minimum.
     # This is the FIRST time Content sees the pinned (min) constraints → full layout,

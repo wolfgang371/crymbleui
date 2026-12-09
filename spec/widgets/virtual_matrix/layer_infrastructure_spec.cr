@@ -6,7 +6,18 @@ describe CrymbleUI::VirtualMatrix do
     it "creates VirtualMatrix with LayerOwner" do
       matrix = CrymbleUI::VirtualMatrix.new(rows: 10, cols: 5)
       matrix.responds_to?(:layer).should be_true
-      matrix.responds_to?(:compute_bounds_for_layer).should be_true
+
+      # The matrix answers its own bounds for its layers - where it stands, over its cells' area, which is its box
+      # less the rulers' room - not the box (LayerOwner's absolute_bounds) nor the rect the layer was made with.
+      app = TestApp.new
+      app.root_widget = matrix
+      app.build_tree
+      matrix.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0)), CrymbleUI::Vec2.new(50.0, 50.0))
+      area = matrix.compute_bounds_for_layer(matrix.content_layer.not_nil!)
+      area.position.should eq(CrymbleUI::Vec2.new(50.0, 50.0))
+      area.width.should be > 0.0
+      area.height.should be > 0.0
+      (area.width < 400.0 || area.height < 300.0).should be_true
     end
 
     it "creates content layer with correct z-index" do

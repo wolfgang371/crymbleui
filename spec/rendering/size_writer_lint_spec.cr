@@ -19,13 +19,15 @@ require "spec"
 LINT_SIZE_WRITER_HELP = <<-HELP
   A new write to @col_widths / @row_heights must say what it does about the surfaces derived from
   them (dimension caches, sticky chrome, ScrollView extents, scroll offset clamp):
-    writer with NO layout      -> call `refresh_after_size_change`
-    writer that marks layout   -> `invalidate_dimension_caches` only; the layout publishes the rest
-    per-keystroke content fit  -> `refresh_after_size_change(sticky: false)` (flush_fit_cells does
-                                  the sticky work once, at the end of the same frame)
-    the interactive drag       -> `invalidate_dimension_caches` ONLY; the rest is deferred to
-                                  mouse-up on purpose (live extents mid-gesture would make a
-                                  scrollbar appear under the blit-shift fast path)
+    writer with NO layout      -> call `refresh_after_size_change` (the matrix lays itself out in
+                                  place when the lines moved what its layout derives from them)
+    writer that marks layout   -> `invalidate_dimension_caches` + `commit_line_sizes`; the layout
+                                  publishes the rest
+    the interactive drag       -> `invalidate_dimension_caches` ONLY; follow_resize commits the
+                                  move when the grid's size stands on its lines (sized_by_lines?),
+                                  else the rest is deferred to mouse-up on purpose (live extents
+                                  mid-gesture would make a scrollbar appear under the blit-shift
+                                  fast path of a fill grid)
     construction / reconcile   -> nothing: there is no ScrollView or layer yet, and a reconciled
                                   instance starts NeedsLayout, so a layout follows anyway
   Then add the site to EXPECTED_SIZE_WRITERS below, in the same commit as its refresh.
@@ -34,29 +36,24 @@ LINT_SIZE_WRITER_HELP = <<-HELP
 # file => number of size-array write sites. Reviewed baseline, 2026-09-02; re-reviewed
 # 2026-09-17 when auto-size gained its shrink (same count: the shared write-back replaced
 # flush_auto_size's own). The count is SITES, not
-# methods: several methods write both arrays. The reviewed set is
-#   :403,:420   ctors                    — nothing (no ScrollView, no layer yet)
-#   :746,:754   apply_line_extents       — the ONE write-back, shared by the full sweep and the
-#                                          per-keystroke path (they must agree about what a line is
-#                                          owed, and duplicating it is how they would stop). Its
-#                                          callers own the refresh: flush_auto_size does the full
-#                                          refresh_after_size_change, fit_cell_to_content does
-#                                          refresh_after_size_change(sticky: false). Both re-apply
-#                                          the pinned budget afterwards — this rewrites EVERY line,
-#                                          so a pinned column's bounded width would otherwise come
-#                                          back unbounded
-#   :994,:1001  fit_cell_to_content      — refresh_after_size_change(sticky: false) (flush_fit_cells
-#                                          does the sticky work once, at the end of the same frame).
-#                                          The grow-only fallback, used only before any full sweep
-#                                          has recorded line extents to shrink back to
-#   :836,:848   row_height / col_width   — invalidate_dimension_caches only; they schedule a
-#                                          LAYOUT, which is what publishes the extents there
-#   :859,:868   the two drag setters     — invalidate_dimension_caches only, deferred by design
-#   :1753       the toggle-off handover  — refresh_after_size_change
-#   :1799       flush_invalidate_all     — refresh_after_size_change
-#   :2805,:2806 copy_state_from carry    — nothing (a reconciled instance starts NeedsLayout), and
-#                                          `.dup` because assigning the array itself left two live
-#                                          matrices sharing one buffer (measured)
+# methods: several methods write both arrays. The reviewed set, by method (two sites each but where noted):
+#   the ctors                  — nothing (no ScrollView, no layer yet)
+#   apply_line_extents         — the ONE write-back, shared by the full sweep and the per-keystroke path
+#                                (they must agree about what a line is owed, and duplicating it is how they
+#                                would stop). Its callers own the refresh: flush_auto_size (through
+#                                fit_lines_to_content) and fit_cell_to_content call refresh_after_size_change.
+#                                Both re-apply the pinned budget afterwards — this rewrites EVERY line, so a
+#                                pinned column's bounded width would otherwise come back unbounded
+#   fit_cell_to_content        — refresh_after_size_change. The grow-only fallback, used only before any full
+#                                sweep has recorded line extents to shrink back to
+#   row_height / col_width     — invalidate_dimension_caches + commit_line_sizes: the commit tells the LAYOUT,
+#                                which publishes the extents there
+#   the two drag setters       — invalidate_dimension_caches only; their caller (follow_resize) commits a grid sized
+#                                by its lines, a fill grid's move is deferred by design
+#   the toggle-off handover    — refresh_after_size_change (one site)
+#   flush_invalidate_all       — refresh_after_size_change (one site)
+#   copy_state_from carry      — nothing (a reconciled instance starts NeedsLayout), and `.dup` because
+#                                assigning the array itself left two live matrices sharing one buffer (measured)
 EXPECTED_SIZE_WRITERS = {
   "src/widgets/virtual_matrix.cr" => 14,
 }

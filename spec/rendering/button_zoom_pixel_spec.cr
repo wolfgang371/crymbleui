@@ -42,9 +42,7 @@ end
 
 # Simulate zoom invalidation (same as SFMLRenderer.on_zoom_change callback)
 private def simulate_zoom_invalidation(root : CrymbleUI::Widget)
-  # Invalidate all widget backends
-  invalidate_widget_backends_recursive(root)
-  # Invalidate all layer backends
+  # Invalidate all layer backends (every widget paints into its layer's buffer: there is nothing else to drop)
   CrymbleUI::Layer.active_layers(root).each do |layer|
     layer.backend = nil
     layer.reset_first_render
@@ -55,14 +53,7 @@ private def simulate_zoom_invalidation(root : CrymbleUI::Widget)
   root.mark_needs_layout
 end
 
-private def invalidate_widget_backends_recursive(widget : CrymbleUI::Widget)
-  widget.widget_backend = nil
-  widget.background_backend = nil
-  widget.children.each { |c| invalidate_widget_backends_recursive(c) }
-  # VirtualMatrix active_cells are in children, so they're covered
-end
-
-# A matrix content cell renders direct-to-layer (no per-cell widget_backend), so the button's
+# A matrix content cell paints into its layer's buffer like every widget, so the button's
 # fidelity is read from the CONTENT-LAYER buffer. The button fill (0,120,215) is the only blue widget
 # in the grid, so it's unambiguous. The old "watery button" bug was greyish edges from the texture
 # path's background capture/restore — the direct path does NO capture, so it cannot occur by

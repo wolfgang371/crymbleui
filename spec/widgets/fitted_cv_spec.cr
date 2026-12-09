@@ -2,12 +2,13 @@ require "../spec_helper"
 require "../../src/crymble-ui"
 require "../../src/testing/test_renderer"
 
-# A fitted's layer under the dual renderer: the cached buffer (per-widget textures, selective re-renders) must
+# A fitted's layer under the dual renderer: the cached buffer (damage repainted from the layer's record) must
 # equal the immediate-mode ground truth at fractional factors and across factor changes. Flat colours only, so
 # no anti-aliasing can differ between the two. Both paths go through the same scaling of the primitives; what
-# cv adds is that the cached path's re-captured backgrounds and the immediate path's painter order agree.
+# cv adds is that the cached path's damage repaints and the immediate path's painter order agree. The fitted's
+# layer is validated like every layer, with no opt-in: each resize requires its check (fitcv_resize).
 #
-# Built by tools/cv-coherency.sh with -Dcache_validation AND -Dverify_bounds: no sibling overlap and no
+# Built by the cache-coherency gate with -Dcache_validation AND -Dverify_bounds: no sibling overlap and no
 # containment warning either - a child larger than its fitted (factor < 1) is drawn scaled, not escaping it.
 # Counters stay out (cv's second render per frame inflates them).
 
@@ -22,7 +23,7 @@ class FitCvSwatch < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@w, @h)
   end
 
@@ -60,22 +61,26 @@ private def fitcv_run(app : CrymbleUI::App, w : Int32, h : Int32) : CrymbleUI::T
   renderer = CrymbleUI::Testing::TestRenderer.new(w, h)
   app.build_tree
   renderer.render_frame(app)
-  app.find("f").not_nil!.layer.not_nil!.cv_validate = true
   renderer.settle_rendering(app)
   renderer
 end
 
 private def fitcv_resize(app : CrymbleUI::App, renderer : CrymbleUI::Testing::TestRenderer, w : Int32, h : Int32) : Nil
+  layer_id = app.find("f").not_nil!.layer.not_nil!.id
+  validated = CrymbleUI::CacheValidation.validated[layer_id]
   renderer.resize(w, h)
   app.root.not_nil!.mark_needs_layout
   renderer.settle_rendering(app)
+  {% if flag?(:cache_validation) %}
+    CrymbleUI::CacheValidation.validated[layer_id].should be > validated # instrument: the fitted's layer was checked
+  {% end %}
 end
 
 {% if flag?(:cache_validation) %}
   describe "fitted under the dual renderer" do
     it "keeps the cached layer equal to the ground truth at fractional factors, across factor changes" do
-      CrymbleUI::Widget.reset_sibling_overlap_warnings
-      CrymbleUI::Widget.reset_containment_warnings
+      CrymbleUI::Widget::Counters.sibling_overlap_warnings = 0
+      CrymbleUI::Widget::Counters.containment_warnings = 0
       app = FitCvApp.new
       r = fitcv_run(app, 274, 400)
       [{301, 400}, {263, 400}, {274, 157}, {388, 131}, {274, 400}].each do |(w, h)|
@@ -84,14 +89,14 @@ end
       end
       r.exceptions_caught.should eq(0)
       {% if flag?(:verify_bounds) %}
-        CrymbleUI::Widget.sibling_overlap_warnings.should eq(0)
-        CrymbleUI::Widget.containment_warnings.should eq(0)
+        CrymbleUI::Widget::Counters.sibling_overlap_warnings.should eq(0)
+        CrymbleUI::Widget::Counters.containment_warnings.should eq(0)
       {% end %}
     end
 
     it "draws a child wider than its box scaled down, inside it" do
-      CrymbleUI::Widget.reset_sibling_overlap_warnings
-      CrymbleUI::Widget.reset_containment_warnings
+      CrymbleUI::Widget::Counters.sibling_overlap_warnings = 0
+      CrymbleUI::Widget::Counters.containment_warnings = 0
       app = FitCvApp.new(wide: true)
       r = fitcv_run(app, 274, 400)
       fitted = app.find("f").not_nil!
@@ -100,8 +105,8 @@ end
       CrymbleUI::CacheValidation.assert_no_failures!
       r.exceptions_caught.should eq(0)
       {% if flag?(:verify_bounds) %}
-        CrymbleUI::Widget.sibling_overlap_warnings.should eq(0)
-        CrymbleUI::Widget.containment_warnings.should eq(0)
+        CrymbleUI::Widget::Counters.sibling_overlap_warnings.should eq(0)
+        CrymbleUI::Widget::Counters.containment_warnings.should eq(0)
       {% end %}
     end
   end

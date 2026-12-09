@@ -106,7 +106,7 @@ module CrymbleUI
       idx = @@zoom_index_source.get
       if idx < ZOOM_LEVELS.size - 1
         @@zoom_index_source.set(idx + 1) # bumps the Source + marks captured dependents dirty
-        @@zoom_epoch += 1                # kept during migration for the hand-rolled cache key
+        @@zoom_epoch &+= 1               # kept during migration for the hand-rolled cache key
         notify_zoom_change
         true
       else
@@ -120,7 +120,7 @@ module CrymbleUI
       idx = @@zoom_index_source.get
       if idx > 0
         @@zoom_index_source.set(idx - 1)
-        @@zoom_epoch += 1
+        @@zoom_epoch &+= 1
         notify_zoom_change
         true
       else
@@ -131,7 +131,7 @@ module CrymbleUI
     # Reset zoom to 100%
     def self.reset_zoom
       @@zoom_index_source.set(DEFAULT_ZOOM_INDEX)
-      @@zoom_epoch += 1
+      @@zoom_epoch &+= 1
       notify_zoom_change
     end
 

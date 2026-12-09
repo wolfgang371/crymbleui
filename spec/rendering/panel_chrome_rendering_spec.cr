@@ -11,43 +11,28 @@ describe "WindowPanel Chrome Rendering" do
   # === VISUAL CORRECTNESS TESTS (pixel-based) ===
 
   describe "visual correctness (pixel-based)" do
-    it "title bar is visible (non-white pixels)" do
+    it "title bar is painted in the title bar colour over the panel background" do
       renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
       app = TestApp.new
       window = CrymbleUI::Window.new("Test", 400, 300)
       panel = CrymbleUI::WindowPanel.new("My Panel", 50.0, 50.0, 200.0, 150.0)
+      # The fixture's own title bar colour: a custom colour wins over the theme's active/inactive.
+      title_red = CrymbleUI::Color.new(200_u8, 30_u8, 30_u8, 255_u8)
+      panel.title_bar_color = title_red
 
       window.add_child(panel)
       app.root_widget = window
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
-      renderer.render_frame(app)
+      renderer.settle_rendering(app)
 
       backend = renderer.backend
+      # Without chrome the panel background (or the window behind it) would show here.
+      title_red.should_not eq(CrymbleUI::Theme.current.panel_background)
+      title_red.should_not eq(renderer.background_color)
 
-      # Sample multiple pixels in title bar area
-      # Title bar is at (50, 50) with height ~30px
-      title_samples = [
-        {x: 150, y: 65},  # Center
-        {x: 100, y: 65},  # Left side
-        {x: 200, y: 65},  # Right side
-      ]
-
-      visible_pixels = 0
-      title_samples.each do |sample|
-        pixel = backend.get_pixel(sample[:x], sample[:y])
-        next unless pixel
-
-        # Check pixel is not white (255,255,255) and not transparent
-        is_white = (pixel.r == 255 && pixel.g == 255 && pixel.b == 255)
-        is_transparent = (pixel.a == 0)
-
-        unless is_white || is_transparent
-          visible_pixels += 1
-        end
-      end
-
-      # At least 2 of 3 samples should show visible title bar
-      visible_pixels.should be >= 2
+      # Title bar: panel y 50, height >= 20; sample row 53, right of the title text (which starts
+      # near x 58) and left of the title-bar buttons (at the right edge, x > 190).
+      painted = {150, 170, 185}.count { |x| backend.get_pixel(x, 53) == title_red }
+      painted.should eq 3
     end
 
     it "panel background is visible" do

@@ -18,8 +18,8 @@ require "../../../src/testing/test_renderer"
 # remained after the dynamic handle migrated again, producing the
 # stale-content artefact.
 #
-# Compile with -Dcache_validation to also run pixel-level cache
-# validation against the immediate-mode pipeline.
+# The cache-coherency gate (tools/cv-coherency.sh) runs it under -Dcache_validation too: the suite's validator
+# then compares every frame's cached pixels with an immediate-mode render.
 
 private GROUP = 5
 
@@ -65,7 +65,7 @@ private class LabeledBox < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     w = constraints.max_width.finite? ? constraints.max_width : 80.0
     h = constraints.max_height.finite? ? constraints.max_height : 20.0
     CrymbleUI::Size.new(w, h)
@@ -95,10 +95,6 @@ end
 describe CrymbleUI::VirtualMatrix, tags: "slow" do
   describe "Merged-header scroll: cell stays in its cluster across handle migration" do
     it "scrolls through many cluster boundaries without cache divergence" do
-      {% if flag?(:cache_validation) %}
-        CrymbleUI::CacheValidation.enable_all
-        CrymbleUI::CacheValidation.clear_failures!
-      {% end %}
       adapter = MergedHeaderAdapter.new
       app = App.new(adapter)
       app.build_tree
@@ -150,10 +146,6 @@ describe CrymbleUI::VirtualMatrix, tags: "slow" do
           end
         end
       end
-
-      {% if flag?(:cache_validation) %}
-        CrymbleUI::CacheValidation.assert_no_failures!
-      {% end %}
     end
   end
 end

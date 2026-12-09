@@ -5,11 +5,9 @@ require "../../src/testing/test_renderer"
 # Tabs: one page visible at a time, the others BUILT BUT HIDDEN.
 #
 # "Built but hidden" is the whole design, not an implementation detail, and it is what these
-# examples pin. A tab that is not shown still has its widgets in the tree, so ids stay findable
-# — and, decisively, the shortcuts its content declared are still registered and still fire.
-# Shortcuts are registered at BUILD time into the ShortcutManager, scoped by panel, and dispatch
-# looks up panel -> shortcut -> handler with no visibility test; so a design that built tab pages
-# lazily would silently drop half a panel's shortcuts the moment it was switched away from.
+# examples pin. A tab that is not shown still has its widgets in the tree, so ids stay findable;
+# and as in Qt a widget that is not shown does not act (Widget#acts?): the shortcut a hidden page's
+# button shows fires nothing, the page in view's does.
 #
 # Modelled on TreeNode, which solves the same problem for collapsed children: the children stay
 # in @children and are zero_bounds!'d so they cannot render at stale positions.
@@ -36,13 +34,8 @@ end
 
 private def ctrl_key(code : SF::Keyboard::Key) : SF::Event::KeyEvent
     event = SF::Event::KeyPressedEvent.new
-    {% if flag?(:darwin) %}
-        event.system = true
-        event.control = false
-    {% else %}
-        event.control = true
-        event.system = false
-    {% end %}
+    event.control = true
+    event.system = false
     event.alt = false
     event.shift = false
     event.code = code
@@ -191,7 +184,7 @@ describe "Tabs" do
         filler.bounds.width.should be > 0.0                     # and it reaches past the tabs
     end
 
-    it "fires a shortcut declared in the INACTIVE tab" do
+    it "fires the shortcut the ACTIVE tab shows, not the one the hidden tab shows" do
         manager = CrymbleUI::ShortcutManager.new
         CrymbleUI::Widget.shortcut_manager = manager
         app = TabsTestApp.new
@@ -199,10 +192,10 @@ describe "Tabs" do
         app.build_tree
 
         panel = app.find("panel").not_nil!
-        # Tab 1 is showing; "^K" belongs to the hidden tab 2. It must still fire: the user is on
-        # the panel, and which page happens to be forward is not something a shortcut should care
-        # about.
-        manager.handle_key_event(ctrl_key(SF::Keyboard::Key::K), panel).should be_true
-        app.@fired.should eq("B")
+        # Tab 1 is showing; "^K" belongs to the hidden tab 2: a widget that is not shown does not act.
+        manager.handle_key_event(ctrl_key(SF::Keyboard::Key::K), panel).should be_false
+        app.@fired.should eq("")
+        manager.handle_key_event(ctrl_key(SF::Keyboard::Key::J), panel).should be_true # control: tab 1's
+        app.@fired.should eq("A")
     end
 end

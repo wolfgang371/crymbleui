@@ -28,28 +28,56 @@ end
 # visible area where newly scrolled-in cells should be.
 #
 # In SFML these appear as black rows. In the headless TestRenderBackend they
-# appear as rows filled with the layer background color (40,40,40,255) —
+# appear as rows of the content layer's background (no cell ink) —
 # meaning the cells were not rendered into those positions.
 #
 # This test verifies USER-VISIBLE behavior by sampling pixels from the
 # composited window buffer after scrolling. It detects contiguous bands of
-# background-only rows wider than GRID_SPACING (3px), which indicates
+# rows without cell ink wider than GRID_SPACING (3px), which indicates
 # rendering gaps rather than normal cell spacing.
 
+# A row of the content layer's shown span is INKED when a sample hits a cell's fill (TestVisibleCell paints 45,50,55
+# over its whole bounds); the longest run of un-inked rows is the gap. Only the grid spacing (3 px) may separate inked
+# rows - a wider run is rows the scroll left unrendered (black in SFML). Samples stay inside the cells' shown span -
+# the content layer's, less the rulers (layers of their own over it) and the scrollbars: those are ink of their own,
+# which made the old scan's x = 10 column (the row ruler) count every row as inked.
+private BR_CELL_FILL    = CrymbleUI::Color.new(45, 50, 55, 255)
+private BR_MAX_GRID_GAP = 3
+
+private def br_assert_no_gap(renderer, matrix : CrymbleUI::VirtualMatrix, label : String) : Nil
+  matrix.scroll_offset.y.should be > 0.0 # instrument: the wheel scrolled
+  CrymbleUI::Theme.current.grid_content_background.should_not eq(BR_CELL_FILL) # instrument: a gap can be told from a cell
+  window = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
+  shown = matrix.content_layer.not_nil!.bounds
+  abs = matrix.absolute_bounds
+  bar = CrymbleUI::ScrollView::SCROLLBAR_WIDTH
+  x0 = (shown.x + matrix.ruler_col_width_pixels).ceil.to_i
+  y0 = (shown.y + matrix.ruler_row_height_pixels).ceil.to_i
+  x1 = {shown.x + shown.width, abs.x + abs.width - bar}.min.floor.to_i
+  y1 = {shown.y + shown.height, abs.y + abs.height - bar}.min.floor.to_i
+  rows = (y0...y1).to_a
+  rows.size.should be > 100 # instrument: the shown span has rows to scan
+  inked = 0
+  gap = run = 0
+  rows.each do |y|
+    if (x0...x1).step(7).any? { |x| window.get_pixel(x, y) == BR_CELL_FILL }
+      inked += 1
+      run = 0
+    else
+      run += 1
+      gap = {gap, run}.max
+    end
+  end
+  gap.should be <= BR_MAX_GRID_GAP,
+    "Found #{gap}px contiguous band without cell ink #{label} (max grid spacing is #{BR_MAX_GRID_GAP}px) - rows left unrendered"
+  inked.should be > rows.size // 2 # instrument (coverage): most shown rows carry cell ink (measured 231 of 264)
+end
+
 describe "VirtualMatrix black rows after scroll" do
-  # Layer background color — indicates unrendered area (no cell content)
-  layer_bg = CrymbleUI::Color.new(40_u8, 40_u8, 40_u8, 255_u8)
-  # Window background (white) — indicates layer didn't cover area
-  window_bg = CrymbleUI::Color.new(255_u8, 255_u8, 255_u8, 255_u8)
-
-  # Max grid spacing between cells (GRID_SPACING = 3 in VirtualMatrix)
-  # Any contiguous band of background-only rows wider than this is a bug.
-  max_grid_gap = 3
-
   # NOTE: Tests previously used raw Text widgets, which are invisible to the pixel
   # scanner (TestRenderBackend skips DrawText, and Text emits no fill_rect).
-  # TestVisibleCell emits fill_rect(DEFAULT_BG=45,50,55) — clearly distinguishable
-  # from layer_bg(40,40,40) at every pixel within cell bounds.
+  # TestVisibleCell emits fill_rect(45,50,55) over its whole bounds — distinguishable
+  # from the content layer's background (asserted in br_assert_no_gap).
   it "no rendering gaps after scrolling down" do
     renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
     app = TestApp.new
@@ -74,36 +102,7 @@ describe "VirtualMatrix black rows after scroll" do
       renderer.render_frame(app)
     end
 
-    # After scroll: scan rows for contiguous bands of background-only pixels.
-    # Grid spacing creates 3px bands (normal). Rendering gaps create wider bands (bug).
-    window_backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-
-    max_contiguous_gap = 0
-    current_gap = 0
-    (5...295).each do |y|
-      next if y >= window_backend.height
-      all_bg = true
-      (10...390).step(20) do |x|
-        next if x >= window_backend.width
-        pixel = window_backend.get_pixel(x, y)
-        next unless pixel
-        if pixel != layer_bg && pixel != window_bg
-          all_bg = false
-          break
-        end
-      end
-      if all_bg
-        current_gap += 1
-      else
-        max_contiguous_gap = {max_contiguous_gap, current_gap}.max
-        current_gap = 0
-      end
-    end
-    max_contiguous_gap = {max_contiguous_gap, current_gap}.max
-
-    # Grid spacing is 3px. Any contiguous gap > 3px indicates a rendering bug.
-    max_contiguous_gap.should be <= max_grid_gap,
-      "Found #{max_contiguous_gap}px contiguous background band after scroll (max grid spacing is #{max_grid_gap}px) — indicates rendering gap"
+    br_assert_no_gap(renderer, matrix, "after scroll")
   end
 
   it "no rendering gaps after large scroll past cache extent" do
@@ -129,33 +128,7 @@ describe "VirtualMatrix black rows after scroll" do
       renderer.render_frame(app)
     end
 
-    window_backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-
-    max_contiguous_gap = 0
-    current_gap = 0
-    (5...295).each do |y|
-      next if y >= window_backend.height
-      all_bg = true
-      (10...390).step(20) do |x|
-        next if x >= window_backend.width
-        pixel = window_backend.get_pixel(x, y)
-        next unless pixel
-        if pixel != layer_bg && pixel != window_bg
-          all_bg = false
-          break
-        end
-      end
-      if all_bg
-        current_gap += 1
-      else
-        max_contiguous_gap = {max_contiguous_gap, current_gap}.max
-        current_gap = 0
-      end
-    end
-    max_contiguous_gap = {max_contiguous_gap, current_gap}.max
-
-    max_contiguous_gap.should be <= max_grid_gap,
-      "Found #{max_contiguous_gap}px contiguous background band after large scroll (max grid spacing is #{max_grid_gap}px) — indicates rendering gap"
+    br_assert_no_gap(renderer, matrix, "after large scroll")
   end
 
   it "no rendering gaps with small scroll steps (SFML-realistic delta=-1.0)" do
@@ -182,32 +155,6 @@ describe "VirtualMatrix black rows after scroll" do
       renderer.render_frame(app)
     end
 
-    window_backend = renderer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-
-    max_contiguous_gap = 0
-    current_gap = 0
-    (5...295).each do |y|
-      next if y >= window_backend.height
-      all_bg = true
-      (10...390).step(20) do |x|
-        next if x >= window_backend.width
-        pixel = window_backend.get_pixel(x, y)
-        next unless pixel
-        if pixel != layer_bg && pixel != window_bg
-          all_bg = false
-          break
-        end
-      end
-      if all_bg
-        current_gap += 1
-      else
-        max_contiguous_gap = {max_contiguous_gap, current_gap}.max
-        current_gap = 0
-      end
-    end
-    max_contiguous_gap = {max_contiguous_gap, current_gap}.max
-
-    max_contiguous_gap.should be <= max_grid_gap,
-      "Found #{max_contiguous_gap}px contiguous background band with small scroll steps (max grid spacing is #{max_grid_gap}px) — indicates rendering gap"
+    br_assert_no_gap(renderer, matrix, "with small scroll steps")
   end
 end

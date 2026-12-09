@@ -14,16 +14,6 @@ require "../../src/testing/test_renderer"
 # Result: All checkmarks render as 1px wide instead of 3px
 
 describe "Line Width Rendering" do
-  it "draw_line accepts and uses width parameter" do
-    backend = CrymbleUI::Testing::TestRenderBackend.new(100, 100)
-
-    # Draw a line with width 3.0
-    backend.draw_line(10.0, 10.0, 50.0, 10.0, CrymbleUI::Color.new(0, 0, 0, 255), 3.0)
-
-    # Backend should have received the width parameter
-    # (This will fail until we add width parameter to signature)
-  end
-
   it "checkbox checkmark renders with dynamic thickness" do
     renderer = CrymbleUI::Testing::TestRenderer.new(200, 100)
     app = TestApp.new

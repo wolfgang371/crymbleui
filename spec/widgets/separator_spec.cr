@@ -30,23 +30,26 @@ describe CrymbleUI::Separator do
     end
 
     describe "#measure" do
-        it "returns minimal natural width (0) regardless of constraint" do
-            # A separator should NOT dominate a column's natural width — its
-            # job is to fill space at layout time, not claim it at measure
-            # time. Returning constraint.max_width here was a real bug: the
-            # natural width grew between popup measure passes (INFINITY → 150,
-            # loose(N) → N), forcing RecursiveGrid#scale_to_fill to shrink
-            # other columns and clipping their content (e.g. "Ctrl+U" in the
-            # cell context menu).
+        it "takes the width it is given: a bounded width whole, nothing when unbounded - as it lays out" do
+            # One size for measure and layout (measure(c) is what layout gives under c). A container sizing itself
+            # from its children's natural size asks unbounded and gets 0, so a separator never dominates a
+            # column's natural width (the cell context menu's shortcut column, "Ctrl+U", was once scaled down by
+            # it); a container that lays it out at a bounded width measures it at that width too.
             separator = CrymbleUI::Separator.new
 
-            size = separator.measure(CrymbleUI::BoxConstraints.new(max_width: 200.0, max_height: 300.0))
-            size.width.should eq(0.0)
+            bounded = CrymbleUI::BoxConstraints.new(max_width: 200.0, max_height: 300.0)
+            size = separator.measure(bounded)
+            size.width.should eq(200.0)
             size.height.should eq(CrymbleUI::Separator::SEPARATOR_HEIGHT)
+            separator.layout(bounded, CrymbleUI::Vec2.zero)
+            separator.bounds.size.should eq(size)
 
-            size = separator.measure(CrymbleUI::BoxConstraints.new)  # infinite
+            unbounded = CrymbleUI::BoxConstraints.new # infinite
+            size = separator.measure(unbounded)
             size.width.should eq(0.0)
             size.height.should eq(CrymbleUI::Separator::SEPARATOR_HEIGHT)
+            separator.layout(unbounded, CrymbleUI::Vec2.zero)
+            separator.bounds.size.should eq(size)
         end
     end
 

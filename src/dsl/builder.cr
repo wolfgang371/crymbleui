@@ -27,7 +27,6 @@ require "../widgets/combo_box_item"
 require "../widgets/combo_box"
 require "../widgets/multi_combo_box"
 require "../layout/recursive_grid"
-require "../widgets/border_box"
 require "../widgets/tree_node"
 
 module CrymbleUI
@@ -58,13 +57,9 @@ module CrymbleUI
             #     text("Title")
             #     button("Click") { action }
             #   end
-            def vstack(id : String? = nil, spacing : Float64 = 10.0, padding : Float64 = 0.0, background_color : Color? = nil, &block)
-                ensure_container_stack
+            def vstack(id : String? = nil, spacing : Float64 = 10.0, padding : Float64 = 0.0, background_color : Color? = nil, &block) : VStack
                 stack = VStack.new(id: id, spacing: spacing, padding: padding, background_color: background_color)
-                # Add to parent container if we're inside one
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(stack)
-                end
+                attach(stack)
                 with_container(stack, &block)
                 stack
             end
@@ -76,13 +71,9 @@ module CrymbleUI
             #     text("Name:")
             #     button("Edit") { action }
             #   end
-            def hstack(id : String? = nil, spacing : Float64 = 10.0, padding : Float64 = 0.0, background_color : Color? = nil, &block)
-                ensure_container_stack
+            def hstack(id : String? = nil, spacing : Float64 = 10.0, padding : Float64 = 0.0, background_color : Color? = nil, &block) : HStack
                 stack = HStack.new(id: id, spacing: spacing, padding: padding, background_color: background_color)
-                # Add to parent container if we're inside one
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(stack)
-                end
+                attach(stack)
                 with_container(stack, &block)
                 stack
             end
@@ -96,13 +87,10 @@ module CrymbleUI
             #     tags.each { |t| button(t) { ... } }   # wraps gracefully
             #   end
             def flow(id : String? = nil, hspacing : Float64 = 8.0, vspacing : Float64 = 4.0,
-                     padding : Float64 = 0.0, background_color : Color? = nil, &block)
-                ensure_container_stack
+                     padding : Float64 = 0.0, background_color : Color? = nil, &block) : FlowLayout
                 layout = FlowLayout.new(id: id, hspacing: hspacing, vspacing: vspacing,
                                         padding: padding, background_color: background_color)
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(layout)
-                end
+                attach(layout)
                 with_container(layout, &block)
                 layout
             end
@@ -121,39 +109,21 @@ module CrymbleUI
             def scroll_view(id : String? = nil, direction : ScrollDirection = ScrollDirection::Vertical,
                             spacing : Float64 = 0.0, padding : Float64 = 0.0,
                             max_height : Float64? = nil, max_width : Float64? = nil,
-                            keep_content_width : Bool = false, &block)
-                ensure_container_stack
+                            keep_content_width : Bool = false, &block) : ScrollView
                 scroll = ScrollView.new(direction: direction, max_height: max_height, max_width: max_width, id: id)
                 scroll.keep_content_width = keep_content_width
-                # Add to parent container if we're inside one
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(scroll)
-                end
-                # Execute block with scroll_view as container
-                with_container(scroll, &block)
-                # Set content: single child directly, multiple children auto-wrapped
-                if scroll.children.size == 1
-                    scroll.set_content(scroll.children.first)
-                elsif scroll.children.size > 1
-                    # Auto-wrap multiple children: VStack for vertical, HStack for horizontal
-                    # Both direction requires explicit layout (no auto-wrap)
-                    wrapper = case direction
-                    when ScrollDirection::Vertical
-                        VStack.new(spacing: spacing, padding: padding)
-                    when ScrollDirection::Horizontal
-                        HStack.new(spacing: spacing, padding: padding)
-                    else
-                        nil  # Both: no auto-wrap, use first child only
-                    end
-
-                    if wrapper
-                        scroll.children.each { |child| wrapper.add_child(child) }
-                        scroll.children.clear
-                        scroll.set_content(wrapper)
-                    else
-                        # Both direction: just use first child, warn user
-                        scroll.set_content(scroll.children.first)
-                    end
+                attach(scroll)
+                # The block builds into a STAGING stack (by direction, with the scroll view's spacing and padding), never
+                # into the scroll view: one child becomes the content; several - the stack does (Vertical / Horizontal);
+                # Direction::Both takes the first child only, the others leave with the stage (retired). The stage sits
+                # on the container stack where the scroll view would, so the window and the panel are found the same.
+                stage = direction.horizontal? ? HStack.new(spacing: spacing, padding: padding).as(Widget) : VStack.new(spacing: spacing, padding: padding).as(Widget)
+                with_container(stage, &block)
+                if stage.children.size == 1 || (stage.children.size > 1 && direction.both?)
+                    scroll.set_content(stage.children.first)
+                    stage.clear_children
+                elsif stage.children.size > 1
+                    scroll.set_content(stage)
                 end
                 scroll
             end
@@ -172,8 +142,7 @@ module CrymbleUI
                 text_background_color : Color? = nil,
                 text_background_colors : Array(Color)? = nil,
                 &block : Int32, String -> Nil
-            )
-                ensure_container_stack
+            ) : ComboBox
                 widget = ComboBox.new(
                     items: items,
                     selected: selected,
@@ -183,9 +152,7 @@ module CrymbleUI
                     text_background_colors: text_background_colors,
                     &block
                 )
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(widget)
-                end
+                attach(widget)
                 widget
             end
 
@@ -197,8 +164,7 @@ module CrymbleUI
                 id : String? = nil,
                 text_background_color : Color? = nil,
                 text_background_colors : Array(Color)? = nil
-            )
-                ensure_container_stack
+            ) : ComboBox
                 widget = ComboBox.new(
                     items: items,
                     selected: selected,
@@ -207,9 +173,7 @@ module CrymbleUI
                     text_background_color: text_background_color,
                     text_background_colors: text_background_colors
                 )
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(widget)
-                end
+                attach(widget)
                 widget
             end
 
@@ -225,8 +189,7 @@ module CrymbleUI
                 text_background_color : Color? = nil,
                 text_background_colors : Array(Color)? = nil,
                 on_select : Proc(Int32, String, Nil)? = nil,
-            )
-                ensure_container_stack
+            ) : ComboBox
                 widget = ComboBox.new(
                     items: items,
                     bind: bind,
@@ -236,9 +199,7 @@ module CrymbleUI
                     text_background_colors: text_background_colors,
                     on_select: on_select,
                 )
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(widget)
-                end
+                attach(widget)
                 widget
             end
 
@@ -255,8 +216,7 @@ module CrymbleUI
                 summary : (Set(Int32) -> String)? = nil,
                 text_background_colors : Array(Color)? = nil,
                 &block : Set(Int32) -> Nil
-            )
-                ensure_container_stack
+            ) : MultiComboBox
                 widget = MultiComboBox.new(
                     items: items,
                     selected: selected,
@@ -266,9 +226,7 @@ module CrymbleUI
                     text_background_colors: text_background_colors,
                     &block
                 )
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(widget)
-                end
+                attach(widget)
                 widget
             end
 
@@ -280,8 +238,7 @@ module CrymbleUI
                 id : String? = nil,
                 summary : (Set(Int32) -> String)? = nil,
                 text_background_colors : Array(Color)? = nil
-            )
-                ensure_container_stack
+            ) : MultiComboBox
                 widget = MultiComboBox.new(
                     items: items,
                     selected: selected,
@@ -290,9 +247,7 @@ module CrymbleUI
                     summary: summary,
                     text_background_colors: text_background_colors
                 )
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(widget)
-                end
+                attach(widget)
                 widget
             end
 
@@ -303,7 +258,7 @@ module CrymbleUI
             #     text("Label")
             #     expanded { text_input(id: "main") }  # Fills remaining width
             #   end
-            def expanded(id : String? = nil, fill_area : Bool = false, flex : Int32 = 1, fit : Symbol = :tight, &block)
+            def expanded(id : String? = nil, fill_area : Bool = false, flex : Int32 = 1, fit : Expanded::Fit = Expanded::Fit::Tight, &block) : Expanded
                 exp = Expanded.new(id: id, fill_area: fill_area, flex: flex, fit: fit)
                 current_container.add_child(exp)
                 with_container(exp, &block)
@@ -313,7 +268,9 @@ module CrymbleUI
             # Create a spacer that fills remaining space
             #
             # Spacer is just an empty Expanded - it takes up remaining space
-            # without containing any visible content.
+            # without containing any visible content. A stack holding one fills a
+            # bounded main axis, in its measure as in its layout (the row reaches its
+            # parent's width); on an unbounded main axis the spacer takes nothing.
             #
             # Usage:
             #   hstack do
@@ -321,7 +278,7 @@ module CrymbleUI
             #     spacer              # Pushes right content to edge
             #     text("Right")
             #   end
-            def spacer(flex : Int32 = 1)
+            def spacer(flex : Int32 = 1) : Expanded
                 exp = Expanded.new(flex: flex)
                 current_container.add_child(exp)
                 exp
@@ -337,7 +294,7 @@ module CrymbleUI
             #     flexible { button("OK") }  # Gets space, button stays natural size
             #     expanded { content }       # Gets space AND fills it
             #   end
-            def flexible(id : String? = nil, flex : Int32 = 1, &block)
+            def flexible(id : String? = nil, flex : Int32 = 1, &block) : Expanded
                 expanded(id: id, flex: flex, fit: :loose, &block)
             end
 
@@ -375,7 +332,7 @@ module CrymbleUI
             #
             # Planned keyword args: `align:` (where the image sits in a larger box) and
             # `mode: :contain | :scale_down` (scale_down: never above the natural size).
-            def fitted(id : String? = nil, &block)
+            def fitted(id : String? = nil, &block) : Fitted
                 fit = Fitted.new(id: id)
                 current_container.add_child(fit)
                 with_container(fit, &block)
@@ -398,16 +355,35 @@ module CrymbleUI
             #     ]
             #   end
             #   # Result: A and C span 2 rows because nested grid has 2 rows
+            #
+            # The block builds like any container's - every builder method, a vstack's children inside it - and its
+            # value is the rows, each an array of cells, as its type says (`[[button(..)]]`, an
+            # `Array(Array(Button))`, is one). What it builds at its top goes to a STAGE that only records it (a widget
+            # no tree holds, adopting nothing), never into the container around the grid: each cell is built once,
+            # without a parent, and the grid adopts every cell the rows name. A recorded widget whose parent is still the one it had
+            # when recorded was built and placed in no row - that raises.
             def recursive_grid(
                 id : String? = nil,
                 spacing : Float64 = 0.0,
                 border_color : Color? = nil,
                 cell_background_color : Color? = nil,
-                &block
-            )
-                ctx = GridContentContext.new
-                content = with ctx yield
-                grid = RecursiveGrid.new(content: content, id: id, spacing: spacing, cell_background_color: cell_background_color)
+                &block : -> Array(Array(Widget))
+            ) : RecursiveGrid
+                stage = GridStage.shared
+                mark = stage.mark
+                begin
+                    content = with_container(stage) { yield }
+                    raise "recursive_grid: two grid builds interleaved (builds run on the GUI thread, one at a time)" if stage.mark < mark
+                    grid = RecursiveGrid.new(content: content, id: id, spacing: spacing, cell_background_color: cell_background_color)
+                    left = stage.unplaced_since(mark)
+                ensure
+                    stage.drop_since(mark) # what this block recorded goes; an outer grid's block keeps its own
+                end
+                if left
+                    left = left.map { |w| w.id ? "#{w.class.name.split("::").last} #{w.id.inspect}" : w.class.name.split("::").last }
+                    raise "recursive_grid: #{left.size} widget(s) built in the block and placed in no row (#{left.join(", ")}) - " \
+                          "a grid's block must return every widget it builds in a row"
+                end
                 grid.border_color = border_color
                 current_container.add_child(grid)
                 grid
@@ -421,26 +397,15 @@ module CrymbleUI
             #       text("Hello")
             #     end
             #   end
-            def window(title : String, width : Int32, height : Int32, id : String? = nil, &block)
+            def window(title : String, width : Int32, height : Int32, id : String? = nil, &block) : Window
                 win = Window.new(title, width, height, id: id)
-                # Build content inside window context
-                # All widgets created in the block will be added as children via add_child()
-                stack = @container_stack ||= [] of Widget
-                depth = stack.size
-                stack.push(win)
-                begin
-                    yield  # Don't capture result - widgets are added via add_child()
-                ensure
-                    # Back to the depth on entry: a build that raised inside a container (they pop without an
-                    # ensure) leaves no stale window or container for the next build.
-                    stack.pop(stack.size - depth)
-                end
+                with_container(win) { yield } # widgets created in the block are added via add_child()
                 win
             end
 
             # The window this build is inside - the innermost on this builder's container stack; nil outside
             # `window(...)`. Per builder: a Widget building with the DSL has its own stack and sees none.
-            def current_window : Window?
+            private def current_window : Window?
                 @container_stack.try(&.reverse_each.find(&.is_a?(Window))).try(&.as(Window))
             end
 
@@ -452,9 +417,11 @@ module CrymbleUI
                 content : String,
                 id : String? = nil,
                 font_scale : Int32 = 0,
-                color : Color? = nil
-            )
-                widget = Text.new(content, id: id, font_scale: font_scale, color: color)
+                color : ThemeColor? = nil,
+                background_color : Color? = nil,
+                padding : Float64 = 0.0
+            ) : Text
+                widget = Text.new(content, id: id, font_scale: font_scale, color: color, background_color: background_color, padding: padding)
                 current_container.add_child(widget)
                 widget
             end
@@ -469,14 +436,14 @@ module CrymbleUI
                 shortcut : String? = nil,
                 id : String? = nil,
                 font_scale : Int32 = 0,
-                text_color : Color? = nil,
-                background_color : Color? = nil,
-                border_color : Color? = nil,
+                text_color : ThemeColor? = nil,
+                background_color : ThemeColor? = nil,
+                border_color : ThemeColor? = nil,
                 text_align : TextAlign = TextAlign::Center,
                 padding : Float64 = 10.0,
                 user_data : Hash(Symbol, String)? = nil,
                 &block : -> Nil
-            )
+            ) : Button
                 widget = Button.new(
                     label,
                     shortcut: shortcut,
@@ -491,12 +458,6 @@ module CrymbleUI
                 )
                 widget.user_data = user_data if user_data
                 current_container.add_child(widget)
-
-                # Register shortcut if provided
-                if shortcut
-                    register_shortcut(shortcut, &block)
-                end
-
                 widget
             end
 
@@ -523,7 +484,7 @@ module CrymbleUI
                 border_color : Color? = nil,
                 height : Float64 = 24.0,
                 padding : Float64 = 5.0
-            )
+            ) : StatusBar
                 widget = StatusBar.new(
                     text: text,
                     id: id,
@@ -540,13 +501,13 @@ module CrymbleUI
 
             # Image from a disk path (loaded at render time, relative to CWD).
             def image(path : String, id : String? = nil, tint : Color = Color.white,
-                      width : Float64? = nil, height : Float64? = nil)
+                      width : Float64? = nil, height : Float64? = nil) : Image
                 image(ImageSource.new(path), id: id, tint: tint, width: width, height: height)
             end
 
             # Image from a compile-time-embedded source (`embed_image`) — CWD-independent.
             def image(source : ImageSource, id : String? = nil, tint : Color = Color.white,
-                      width : Float64? = nil, height : Float64? = nil)
+                      width : Float64? = nil, height : Float64? = nil) : Image
                 widget = Image.new(source, id: id, tint: tint, width: width, height: height)
                 current_container.add_child(widget)
                 widget
@@ -569,8 +530,9 @@ module CrymbleUI
                 box_color : Color? = nil,
                 check_color : Color? = nil,
                 spacing : Float64 = 8.0,
+                background_color : Color? = nil,
                 &block : -> Nil
-            )
+            ) : Checkbox
                 widget = Checkbox.new(
                     label,
                     checked: checked,
@@ -581,6 +543,7 @@ module CrymbleUI
                     box_color: box_color,
                     check_color: check_color,
                     spacing: spacing,
+                    background_color: background_color,
                     &block
                 )
                 current_container.add_child(widget)
@@ -608,8 +571,9 @@ module CrymbleUI
                 box_color : Color? = nil,
                 check_color : Color? = nil,
                 spacing : Float64 = 8.0,
+                background_color : Color? = nil,
                 &block : -> Nil
-            )
+            ) : Checkbox
                 widget = Checkbox.new(
                     label,
                     check_state: state,
@@ -620,6 +584,7 @@ module CrymbleUI
                     box_color: box_color,
                     check_color: check_color,
                     spacing: spacing,
+                    background_color: background_color,
                     &block
                 )
                 current_container.add_child(widget)
@@ -658,7 +623,7 @@ module CrymbleUI
                 spacing : Float64 = 8.0,
                 background_color : Color? = nil,
                 on_click : Proc(Nil)? = nil,
-            )
+            ) : Checkbox
                 widget = Checkbox.new(
                     label,
                     id: id,
@@ -702,7 +667,7 @@ module CrymbleUI
                 user_data : Hash(Symbol, String)? = nil,
                 multiline : Bool = false,
                 &block : String -> Nil
-            )
+            ) : TextInput
                 widget = TextInput.new(
                     value: value,
                     id: id,
@@ -724,7 +689,7 @@ module CrymbleUI
                 widget
             end
 
-            # Create a text input widget with event callback
+            # Create a text input widget with an event callback, or with none (`on_event` left nil)
             # Events: Change, Submit (Enter), Cancel (Escape), Blur, ArrowUp, ArrowDown
             #
             # Example:
@@ -749,7 +714,7 @@ module CrymbleUI
                 on_event : Proc(String, TextInputEvent, Nil)? = nil,
                 bind : Source(String)? = nil,
                 multiline : Bool = false
-            )
+            ) : TextInput
                 widget = TextInput.new(
                     value: value,
                     bind: bind,
@@ -772,52 +737,13 @@ module CrymbleUI
                 widget
             end
 
-            # Create a text input widget without callback
-            def text_input(
-                value : String = "",
-                id : String? = nil,
-                width : Float64? = nil,
-                placeholder : String = "",
-                font_scale : Int32 = 0,
-                text_color : Color? = nil,
-                background_color : Color? = nil,
-                border_color : Color? = nil,
-                focused_border_color : Color? = nil,
-                placeholder_color : Color? = nil,
-                padding : Float64 = 4.0,
-                mode : TextInputMode = TextInputMode::FullEdit,
-                user_data : Hash(Symbol, String)? = nil,
-                bind : Source(String)? = nil,
-                multiline : Bool = false
-            )
-                widget = TextInput.new(
-                    value: value,
-                    bind: bind,
-                    id: id,
-                    width: width,
-                    placeholder: placeholder,
-                    font_scale: font_scale,
-                    text_color: text_color,
-                    background_color: background_color,
-                    border_color: border_color,
-                    focused_border_color: focused_border_color,
-                    placeholder_color: placeholder_color,
-                    padding: padding,
-                    mode: mode,
-                    multiline: multiline
-                )
-                widget.user_data = user_data if user_data
-                current_container.add_child(widget)
-                widget
-            end
-
             # Create a CPU monitor widget that displays process CPU usage
             #
             # Example:
             #   cpu_monitor
             #   cpu_monitor(font_scale: 3)
             #   cpu_monitor(font_scale: 3, text_color: Color.new(255, 0, 0, 255))
-            def cpu_monitor(id : String? = nil, font_scale : Int32 = 0, text_color : Color = Theme.current.text_default)
+            def cpu_monitor(id : String? = nil, font_scale : Int32 = 0, text_color : Color = Theme.current.text_default) : CPUMonitor
                 widget = CPUMonitor.new(id: id, font_scale: font_scale, text_color: text_color)
                 current_container.add_child(widget)
                 widget
@@ -844,7 +770,7 @@ module CrymbleUI
                 id : String? = nil,
                 home_focus : String? = nil,
                 &block
-            )
+            ) : WindowPanel
                 # Auto-assign z_index based on panel order if using default (0)
                 # This ensures the last panel created is topmost
                 auto_z_index = z_index
@@ -859,10 +785,7 @@ module CrymbleUI
                 current_container.add_child(panel)
                 # Build content inside panel context
                 # Widgets created in block will be added as children via add_child()
-                @container_stack ||= [] of Widget
-                @container_stack.not_nil!.push(panel)
-                yield  # Don't capture result - widgets are added via add_child()
-                @container_stack.not_nil!.pop
+                with_container(panel) { yield }
                 panel
             end
 
@@ -870,7 +793,7 @@ module CrymbleUI
             #
             # Examples:
             #   # Full-window overlay with auto z-index
-            #   layer { cpu_monitor }  # z=1, covers full window
+            #   layer { cpu_monitor }  # z=1, the window less its content padding
             #   layer { text("Overlay 2") }  # z=2, auto-increment
             #
             #   # Explicit positioning
@@ -886,15 +809,10 @@ module CrymbleUI
                 background_color : Color = Color.new(0, 0, 0, 0),  # Fully transparent by default
                 id : String? = nil,
                 &block
-            )
-                # Auto-increment z_index (start at 1, above root layer)
-                auto_z = z_index
-                if auto_z == 0
-                    existing = current_container.children.count { |c| c.is_a?(LayerBox) }
-                    auto_z = existing + 1
-                end
+            ) : LayerBox
+                auto_z = layer_z_index(z_index)
 
-                # Default to full window size if dimensions not specified
+                # Default to the window's content area (less CONTENT_PADDING) if dimensions not specified
                 w = width
                 h = height
                 x_pos = x
@@ -929,10 +847,7 @@ module CrymbleUI
                 # Add to current container (usually Window)
                 current_container.add_child(box)
                 # Build content inside layer context
-                @container_stack ||= [] of Widget
-                @container_stack.not_nil!.push(box)
-                yield
-                @container_stack.not_nil!.pop
+                with_container(box) { yield }
                 box
             end
 
@@ -962,13 +877,8 @@ module CrymbleUI
                 background_color : Color = Color.new(0, 0, 0, 0),
                 id : String? = nil,
                 &block
-            )
-                # Auto-increment z_index (start at 1, above root layer)
-                auto_z = z_index
-                if auto_z == 0
-                    existing = current_container.children.count { |c| c.is_a?(LayerBox) }
-                    auto_z = existing + 1
-                end
+            ) : LayerBox
+                auto_z = layer_z_index(z_index)
 
                 # Resolve initial pixel dimensions from specs for LayerBox constructor
                 initial_width = case width
@@ -981,7 +891,7 @@ module CrymbleUI
                                  end
 
                 box = LayerBox.new(
-                    0.0, 0.0,  # Initial position (will be calculated by constrain_to_window_bounds)
+                    0.0, 0.0,  # its place when unaligned; an aligned box places itself in its layout
                     initial_width, initial_height,
                     z_index: auto_z,
                     id: id,
@@ -996,10 +906,7 @@ module CrymbleUI
                 current_container.add_child(box)
 
                 # Build content inside layer context
-                @container_stack ||= [] of Widget
-                @container_stack.not_nil!.push(box)
-                yield
-                @container_stack.not_nil!.pop
+                with_container(box) { yield }
                 box
             end
 
@@ -1026,7 +933,7 @@ module CrymbleUI
                 z_index : Int32 = 1000,
                 id : String? = nil,
                 &block
-            )
+            ) : Popup
                 popup_widget = Popup.new(
                     width: width,
                     height: height,
@@ -1042,17 +949,12 @@ module CrymbleUI
                 popup_widget.target_y = y
 
                 # Build content inside popup context
-                @container_stack ||= [] of Widget
-                @container_stack.not_nil!.push(popup_widget)
-                yield
-                @container_stack.not_nil!.pop
+                with_container(popup_widget) { yield }
 
                 # Add popup as regular child (NOT overlay)
                 # Overlays persist across rebuilds, but DSL popups should
                 # disappear when their condition becomes false
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(popup_widget)
-                end
+                attach(popup_widget)
 
                 popup_widget
             end
@@ -1065,7 +967,7 @@ module CrymbleUI
             #       menu_item("New", "Ctrl+N") { new_file() }
             #     end
             #   end
-            def menubar(id : String? = nil, &block)
+            def menubar(id : String? = nil, &block) : MenuBar
                 bar = MenuBar.new(id: id)
                 # Add to parent container
                 current_container.add_child(bar)
@@ -1079,7 +981,7 @@ module CrymbleUI
             #   menu("File") do
             #     menu_item("New", "Ctrl+N") { new_file() }
             #   end
-            def menu(label : String, id : String? = nil, &block)
+            def menu(label : String, id : String? = nil, &block) : Menu
                 m = Menu.new(label, id: id)
                 current_container.add_child(m)
                 with_container(m, &block)
@@ -1100,19 +1002,14 @@ module CrymbleUI
                 tristate : Bool = false,
                 id : String? = nil,
                 &block : -> Nil
-            )
+            ) : MenuItem
                 item = MenuItem.new(label, shortcut, checked, checkable, check_state, tristate, id: id, &block)
                 current_container.add_child(item)
-
-                # Register shortcut if provided
-                if shortcut
-                    register_shortcut(shortcut, &block)
-                end
-
                 item
             end
 
-            # Create a menu item without block (for items that just exist)
+            # Create a menu item without block: its action is set later (on_click_action), or it just shows. The shortcut
+            # it shows clicks it all the same, whatever its action is by then (ShortcutManager).
             def menu_item(
                 label : String,
                 shortcut : String? = nil,
@@ -1121,10 +1018,9 @@ module CrymbleUI
                 check_state : CheckState? = nil,
                 tristate : Bool = false,
                 id : String? = nil
-            )
+            ) : MenuItem
                 item = MenuItem.new(label, shortcut, checked, checkable, check_state, tristate, id: id)
                 current_container.add_child(item)
-                # Note: No shortcut registration for menu items without action blocks
                 item
             end
 
@@ -1132,7 +1028,7 @@ module CrymbleUI
             #
             # Example:
             #   separator
-            def separator(id : String? = nil)
+            def separator(id : String? = nil) : Separator
                 sep = Separator.new(id: id)
                 current_container.add_child(sep)
                 sep
@@ -1146,7 +1042,7 @@ module CrymbleUI
             #       text("Task A")
             #     end
             #   end
-            def draggable(data : DragData?, id : String? = nil, &block)
+            def draggable(data : DragData?, id : String? = nil, &block) : DraggableBox
                 box = DraggableBox.new(data, id: id)
                 current_container.add_child(box)
                 with_container(box, &block)
@@ -1168,7 +1064,7 @@ module CrymbleUI
                 hover_color : ThemeColor? = nil,
                 id : String? = nil,
                 &block
-            )
+            ) : DropZoneBox
                 box = DropZoneBox.new(accept_types, on_drop, background_color, hover_color, id: id)
                 current_container.add_child(box)
                 with_container(box, &block)
@@ -1179,18 +1075,41 @@ module CrymbleUI
             #
             # Example:
             #   widget(MyCustomWidget.new("data"))
-            def widget(w : Widget)
+            def widget(w : Widget) : Widget
                 current_container.add_child(w)
                 w
             end
 
             # Execute block with the given container as the current context
-            # Widgets created in the block are automatically added to this container
+            # Widgets created in the block are automatically added to this container. The stack it pushes onto is
+            # the one every builder reads (a widget building with the DSL at its bottom), whether or not the container
+            # joined one first (popup joins after its block, window never).
             private def with_container(container : Widget)
-                @container_stack ||= [] of Widget
-                @container_stack.not_nil!.push(container)
-                yield
-                @container_stack.not_nil!.pop
+                ensure_container_stack
+                stack = @container_stack ||= [] of Widget
+                depth = stack.size
+                stack.push(container)
+                begin
+                    yield
+                ensure
+                    # Back to the depth on entry: a build that raised inside a container leaves no stale window or
+                    # container for the next build. One element at a time: `pop(n)` returns the popped ones in a new
+                    # array, an allocation per container built.
+                    (stack.size - depth).times { stack.pop }
+                end
+            end
+
+            # A layer's z: as asked, or (0, the default) one above the container's layers so far - the root layer is 0
+            private def layer_z_index(z_index : Int32) : Int32
+                return z_index unless z_index == 0
+                current_container.children.count { |c| c.is_a?(LayerBox) } + 1
+            end
+
+            # Put `widget` into the current container, if there is one (a widget building with the DSL is its own
+            # outermost container; an App's build has none until its window)
+            private def attach(widget : Widget) : Nil
+                ensure_container_stack
+                @container_stack.try(&.last?).try(&.add_child(widget))
             end
 
             # Get the current container (the innermost vstack in nested blocks)
@@ -1211,26 +1130,22 @@ module CrymbleUI
             end
 
             # A tab strip over a set of pages. Every page is built; only the active one is laid
-            # out — so the hidden pages' widgets stay findable and, importantly, the shortcuts
-            # they declare stay registered and keep firing (see Tabs).
+            # out — so the hidden pages' widgets stay findable; being hidden, they do not act (see Tabs).
             #
             #   tabs(id: "views") do
             #     tab("Perspective") { ... }
             #     tab("Config")      { ... }
             #   end
-            def tabs(id : String? = nil, active : Int32 = 0, &block)
-                ensure_container_stack
+            def tabs(id : String? = nil, active : Int32 = 0, &block) : Tabs
                 widget = Tabs.new(id: id, active: active)
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(widget)
-                end
+                attach(widget)
                 with_container(widget, &block)
                 widget
             end
 
             # One page of the enclosing `tabs`. The page is a vstack, so its block reads like any
             # other container's.
-            def tab(text : String, id : String? = nil, spacing : Float64 = 5.0, padding : Float64 = 5.0, &block)
+            def tab(text : String, id : String? = nil, spacing : Float64 = 5.0, padding : Float64 = 5.0, &block) : TabPage
                 ensure_container_stack
                 owner = @container_stack.not_nil!.last?
                 # A precondition, not a fallback: a `tab` outside `tabs` has nowhere to go, and
@@ -1250,8 +1165,7 @@ module CrymbleUI
                 text_color : Color? = nil,
                 indicator_color : Color? = nil,
                 &block
-            )
-                ensure_container_stack
+            ) : TreeNode
                 widget = TreeNode.new(
                     header,
                     expanded: expanded,
@@ -1260,22 +1174,18 @@ module CrymbleUI
                     text_color: text_color,
                     indicator_color: indicator_color
                 )
-                if @container_stack && !@container_stack.not_nil!.empty?
-                    @container_stack.not_nil!.last.add_child(widget)
-                end
+                attach(widget)
                 with_container(widget, &block)
                 widget
             end
 
-            # Register a keyboard shortcut with the ShortcutManager
-            # Note: ShortcutManager is initialized by the renderer, so this will be called
-            # during rebuild after the renderer is running. During initial build, shortcuts
-            # are registered when the renderer calls build_tree again.
-            private def register_shortcut(shortcut_str : String?, &block : -> Nil)
-                return unless shortcut_str
-
+            # Register a keyboard shortcut with the ShortcutManager, its action the block - the app's own, its context's
+            # act (it runs while its panel, else the window, acts); the shortcut a button or menu item SHOWS needs none: it follows the widget into the tree
+            # (ShortcutManager). Note: ShortcutManager is initialized by the renderer, so an action registers in a build
+            # after the renderer is running: a build before it registers none, the next rebuild does.
+            private def register_shortcut(shortcut_str : String, &block : -> Nil)
                 # Not yet initialized during the first build (before the renderer starts) — skip;
-                # shortcuts register on the first rebuild after. Predicate, not a blanket rescue, so a
+                # the app's actions register on the first rebuild after. Predicate, not a blanket rescue, so a
                 # real error in register() below still surfaces.
                 return unless manager = Widget.shortcut_manager?
 
@@ -1290,125 +1200,35 @@ module CrymbleUI
             end
         end
 
-        # Context for building grid content without auto-adding widgets to containers
-        # Used with `with` to evaluate recursive_grid blocks
-        class GridContentContext
-            # Create a text widget (returns without adding to container)
-            def text(
-                content : String,
-                id : String? = nil,
-                font_scale : Int32 = 0,
-                color : Color? = nil
-            ) : Widget
-                Text.new(content, id: id, font_scale: font_scale, color: color)
+        # The stage a DSL grid's block builds into: it RECORDS what the builder adds, each with the parent it had then,
+        # and adopts nothing - the grid adopts the cells (one adopt per cell, as with constructors). Its own list stays
+        # empty. A widget only because the container stack holds widgets; ONE for every grid build (a widget per build
+        # was most of a grid build's bytes): a nested grid's block records after its outer one's and drops its own.
+        # Assumes grid builds nest (LIFO) on one fiber, like the library's other build state; `recursive_grid` raises
+        # when one found its record cut below its mark.
+        private class GridStage < VStack
+            class_getter(shared : GridStage) { GridStage.new }
+            @recorded = [] of {Widget, Widget?}
+
+            def mark : Int32
+                @recorded.size
             end
 
-            # Create a button widget (returns without adding to container)
-            def button(
-                label : String,
-                shortcut : String? = nil,
-                id : String? = nil,
-                font_scale : Int32 = 0,
-                text_color : Color? = nil,
-                background_color : Color? = nil,
-                border_color : Color? = nil,
-                text_align : TextAlign = TextAlign::Center,
-                padding : Float64 = 10.0,
-                user_data : Hash(Symbol, String)? = nil,
-                &block : -> Nil
-            ) : Widget
-                widget = Button.new(
-                    label,
-                    shortcut: shortcut,
-                    id: id,
-                    font_scale: font_scale,
-                    text_color: text_color,
-                    background_color: background_color,
-                    border_color: border_color,
-                    text_align: text_align,
-                    padding: padding,
-                    &block
-                )
-                widget.user_data = user_data if user_data
-                widget
+            def drop_since(mark : Int32) : Nil
+                @recorded.truncate(0, mark) if @recorded.size > mark
             end
 
-            # Create a checkbox widget (returns without adding to container)
-            def checkbox(
-                label : String,
-                checked : Bool,
-                id : String? = nil,
-                font_scale : Int32 = 0,
-                text_color : Color? = nil,
-                box_scale : Int32 = 0,
-                box_color : Color? = nil,
-                check_color : Color? = nil,
-                spacing : Float64 = 8.0,
-                &block : -> Nil
-            ) : Widget
-                Checkbox.new(
-                    label,
-                    checked: checked,
-                    id: id,
-                    font_scale: font_scale,
-                    text_color: text_color,
-                    box_scale: box_scale,
-                    box_color: box_color,
-                    check_color: check_color,
-                    spacing: spacing,
-                    &block
-                )
+            def add_child(child : Widget) : Nil
+                @recorded << {child, child.parent}
             end
 
-            # Create a vstack (returns without adding to container)
-            def vstack(id : String? = nil, spacing : Float64 = 10.0, padding : Float64 = 0.0, background_color : Color? = nil, &block) : Widget
-                stack = VStack.new(id: id, spacing: spacing, padding: padding, background_color: background_color)
-                # Execute block with stack as container, collecting children
-                collector = ChildCollector.new
-                with collector yield
-                collector.children.each { |child| stack.add_child(child) }
-                stack
-            end
-
-            # Create an hstack (returns without adding to container)
-            def hstack(id : String? = nil, spacing : Float64 = 10.0, padding : Float64 = 0.0, background_color : Color? = nil, &block) : Widget
-                stack = HStack.new(id: id, spacing: spacing, padding: padding, background_color: background_color)
-                collector = ChildCollector.new
-                with collector yield
-                collector.children.each { |child| stack.add_child(child) }
-                stack
-            end
-
-            # Create a nested recursive_grid (returns without adding to container)
-            def recursive_grid(
-                id : String? = nil,
-                spacing : Float64 = 0.0,
-                border_color : Color? = nil,
-                cell_background_color : Color? = nil,
-                &block
-            ) : Widget
-                ctx = GridContentContext.new
-                content = with ctx yield
-                grid = RecursiveGrid.new(content: content, id: id, spacing: spacing, cell_background_color: cell_background_color)
-                grid.border_color = border_color
-                grid
-            end
-        end
-
-        # Helper to collect child widgets from a block
-        class ChildCollector
-            getter children : Array(Widget) = [] of Widget
-
-            def text(content : String, **opts) : Widget
-                widget = Text.new(content, **opts)
-                @children << widget
-                widget
-            end
-
-            def button(label : String, **opts, &block : -> Nil) : Widget
-                widget = Button.new(label, **opts, &block)
-                @children << widget
-                widget
+            # The widgets recorded from `mark` on whose parent is still the one they had then (each once), nil for none
+            def unplaced_since(mark : Int32) : Array(Widget)?
+                left = nil
+                @recorded.each(start: mark, count: @recorded.size - mark) do |(w, was)|
+                    (left ||= [] of Widget) << w if w.parent.same?(was) && !left.try(&.includes?(w))
+                end
+                left
             end
         end
     end

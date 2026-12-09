@@ -4,6 +4,7 @@ require "../../src/widgets/combo_box_item"
 require "../../src/widgets/text"
 require "../../src/layout/vstack"
 require "../../src/testing/test_renderer"
+require "../../src/testing/gui_test_helpers"
 
 # The X-only text clip, for the three non-editing text widgets. Same guard as
 # text_clip_spec.cr: an overflowing value must not ink glyphs at or past the box its text
@@ -52,20 +53,15 @@ class ItemClipApp < CrymbleUI::App
   end
 end
 
-# Columns of `widget`'s own backend carrying `color`, anywhere in its rows.
+# Columns (widget-local) of what `widget` shows on its layer carrying `color`, anywhere in its rows. Read through
+# shown_pixels, whatever the layer's model, and it RAISES on a layer with no buffer: a read of nothing must not
+# pass as "no ink past the edge". Checked to be the widget's whole, unscaled span, so an index is a local x.
 private def ink_columns(widget, color) : Array(Int32)
-  cols = [] of Int32
-  wb = widget.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-  return cols unless wb
-  (0...wb.width).each do |x|
-    (0...wb.height).each do |y|
-      if wb.get_pixel(x, y) == color
-        cols << x
-        break
-      end
-    end
-  end
-  cols
+  shown = shown_pixels(widget)
+  b = widget.absolute_bounds
+  shown.size.should eq(b.height.to_i)          # instrument: the whole span, not a cut of it
+  shown.each(&.size.should(eq(b.width.to_i))) # instrument: so index = widget-local x
+  (0...b.width.to_i).select { |x| shown.any? { |row| row[x] == color } }
 end
 
 # The columns the instrument WOULD ink unclipped — its own stripe model, so an example can
@@ -95,7 +91,6 @@ describe "the X-only text clip, across the non-editing text widgets" do
     app = settled(ComboClipApp)
     combo = app.find("combo").not_nil!.as(CrymbleUI::ComboBox)
     bounds = combo.absolute_bounds
-    wb = combo.widget_backend.as(CrymbleUI::Testing::TestRenderBackend)
 
     # ComboBox does NOT include FontScalable — it has no `font_size`; its own text is sized
     # from its FONT_SCALE constant, which is the expression the widget itself uses.
@@ -103,45 +98,51 @@ describe "the X-only text clip, across the non-editing text widgets" do
     right_edge = (bounds.width - CrymbleUI::ComboBox::PADDING).to_i
     # +1 char: the drawn string is "»#{value}", one glyph wider than the value.
     reachable_past(CrymbleUI::ComboBox::PADDING, combo_font_size, CLIP_SIBLING_VALUE.size + 1,
-      right_edge, wb.width).should_not be_empty
+      right_edge, bounds.width.to_i).should_not be_empty
 
-    ink_columns(combo, CrymbleUI::Theme.current.combo_text).select { |x| x >= right_edge }.should be_empty
+    inked = ink_columns(combo, CrymbleUI::Theme.current.combo_text)
+    inked.should_not be_empty # instrument: the widget really draws its text in that colour
+    inked.select { |x| x >= right_edge }.should be_empty
   end
 
   it "ComboBox keeps its border ring under an overflowing value" do
     app = settled(ComboClipApp)
     combo = app.find("combo").not_nil!.as(CrymbleUI::ComboBox)
     bounds = combo.absolute_bounds
-    wb = combo.widget_backend.as(CrymbleUI::Testing::TestRenderBackend)
 
     border_x = (bounds.width - 1.0).to_i
     mid_y = (bounds.height / 2.0).to_i
-    wb.get_pixel(border_x, mid_y).should eq(CrymbleUI::Theme.current.combo_border)
+    shown = shown_pixels(combo)
+    shown.size.should eq(bounds.height.to_i)          # instrument: the whole span, so index = local
+    shown[mid_y].size.should eq(bounds.width.to_i)
+    shown[mid_y][border_x].should eq(CrymbleUI::Theme.current.combo_border)
   end
 
   it "Text inks no glyph at or past its padded text box's right edge" do
     app = settled(TextClipApp)
     label = app.find("label").not_nil!.as(CrymbleUI::Text)
     bounds = label.absolute_bounds
-    wb = label.widget_backend.as(CrymbleUI::Testing::TestRenderBackend)
 
     right_edge = (bounds.width - label.padding).to_i
     reachable_past(label.padding, label.font_size, CLIP_SIBLING_VALUE.size,
-      right_edge, wb.width).should_not be_empty
+      right_edge, bounds.width.to_i).should_not be_empty
 
-    ink_columns(label, label.color).select { |x| x >= right_edge }.should be_empty
+    inked = ink_columns(label, label.color)
+    inked.should_not be_empty # instrument: the widget really draws its text in that colour
+    inked.select { |x| x >= right_edge }.should be_empty
   end
 
   it "ComboBoxItem inks no glyph at or past its text box's right edge" do
     app = settled(ItemClipApp)
     item = app.find("item").not_nil!.as(CrymbleUI::ComboBoxItem)
     bounds = item.absolute_bounds
-    wb = item.widget_backend.as(CrymbleUI::Testing::TestRenderBackend)
 
     right_edge = (bounds.width - CrymbleUI::ComboBoxItem::PADDING).to_i
     reachable_past(CrymbleUI::ComboBoxItem::PADDING, item.font_size, CLIP_SIBLING_VALUE.size,
-      right_edge, wb.width).should_not be_empty
+      right_edge, bounds.width.to_i).should_not be_empty
 
-    ink_columns(item, item.text_color).select { |x| x >= right_edge }.should be_empty
+    inked = ink_columns(item, item.text_color)
+    inked.should_not be_empty # instrument: the widget really draws its text in that colour
+    inked.select { |x| x >= right_edge }.should be_empty
   end
 end

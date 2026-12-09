@@ -41,30 +41,19 @@ module CrymbleUI
             "separator"
         end
 
-        # Measure separator. Width is MINIMAL at measure time so that layout
-        # containers (grids, popups) don't size themselves around the
-        # separator's preferred width — the separator visually stretches at
-        # `perform_layout` time when the parent allocates a tight width.
-        #
-        # Previously this returned `constraints.max_width`, which broke
-        # auto-sizing layouts: a parent's first measure (INFINITY constraints)
-        # got 150 px while a second measure under tight constraints (e.g.
-        # popup.perform_layout passing loose(available_width)) got the full
-        # available width — making the natural width balloon between the two
-        # passes and forcing RecursiveGrid#scale_to_fill to shrink ALL
-        # columns proportionally. Concrete bug: cell-context-menu shortcut
-        # column (e.g. "Ctrl+U") was scaled down ~15%, clipping the
-        # rightmost glyph.
-        def measure(constraints : BoxConstraints) : Size
-            Size.new(0.0, SEPARATOR_HEIGHT)
+        # One size for measure and layout: the width it is given - a bounded width whole, nothing (0) when
+        # unbounded - and its fixed height, constrained. A container sizing itself from its children's natural size
+        # asks unbounded, so a separator never claims a column's natural width; a column laid out at a bounded
+        # width measures it at that width too.
+        def perform_measure(constraints : BoxConstraints) : Size
+            own_size(constraints)
         end
 
-        # Layout separator — stretch to the allocated width (the parent has
-        # decided how much room we get; fill it). Falls back to 150 px if the
-        # parent gave an unbounded constraint, mirroring the pre-fix default.
-        def perform_layout(constraints : BoxConstraints, position : Vec2)
-            width = constraints.max_width.finite? ? constraints.max_width : 150.0
-            @bounds = Rect.new(position, Size.new(width, SEPARATOR_HEIGHT))
+        include LeafLayout
+
+        private def own_size(constraints : BoxConstraints) : Size
+            width = constraints.max_width.finite? ? constraints.max_width : 0.0
+            constraints.constrain(Size.new(width, SEPARATOR_HEIGHT))
         end
 
         # Generate primitives for rendering

@@ -1,5 +1,5 @@
 Crystal 1.22.0 for wasm32-wasi: exceptions, struct returns, Boehm GC, WASI file system fixes, optimized builds,
-layout numbers.
+layout numbers, procs stored as procs of another return type.
 
 A derivative of Crystal (https://github.com/crystal-lang/crystal, Apache License 2.0). Applies to tag 1.22.0
 (commit 39f3f4d08f70c3678b579f85dc6f8b7be69c7956) with `git apply`; tools/wasm/setup.sh does that.
@@ -18,6 +18,16 @@ What it changes, and why:
   the one it gives calls it cannot adapt) but emits invalid wasm with one. A call with fewer arguments reads a
   missing one natively too; one with more is harmless natively and traps here - neither runs for a proc Crystal
   builds. CRYMBLE_WASM_STUB_REPORT=1 prints how many calls and invokes were retargeted.
+- codegen/cast.cr, codegen/call.cr, codegen/codegen.cr: on wasm32 a proc cast to a proc type of another return type
+  (Proc(*T, R) to Proc(*T, Nil), Proc(*T, NoReturn) to Proc(*T, R)) - at an assignment, a call argument's
+  restriction, a return type, a union of procs - is an adapter: a closure of the target type, its data a
+  GC-allocated copy of the original, its function (`~proc_adapter<From, To>`, one per type pair) calling the
+  original through the Proc#call primitive and dropping the value. Stock stores the original as is; WebAssembly
+  checks every indirect call's signature, so calling it through the target type trapped ("null function or
+  function signature mismatch"). A proc going to C - a lib fun's argument, an extern struct's field - is never
+  adapted (an adapter is a closure; C gets the bare function, as stock). Other targets keep stock's store: native
+  codegen is identical for every program the stock compiler compiles. The one native difference: a union of procs
+  at a proc return type, which crashed the stock compiler (module validation), now compiles.
 - codegen/abi/wasm32.cr: a C function returning a struct returns it through a hidden pointer (StructRet), as
   clang does. Stock 1.22: ByVal there, so the call site never allocates the slot - the compiler crashes on any
   C function that returns a struct.
@@ -59,8 +69,154 @@ index 2927024..82ab52f 100644
      else
        ArgType.direct(rty)
      end
+diff --git a/src/compiler/crystal/codegen/call.cr b/src/compiler/crystal/codegen/call.cr
+index b9664eb..4d4b22e 100644
+--- a/src/compiler/crystal/codegen/call.cr
++++ b/src/compiler/crystal/codegen/call.cr
+@@ -194,7 +194,9 @@ class Crystal::CodeGenVisitor
+             call_arg = llvm_c_type(def_arg.type).null
+           else
+             if def_arg
+-              call_arg = downcast(call_arg, def_arg.type, arg.type, true)
++              # A proc goes to C as is, its bare function (check_proc_is_not_closure below): never adapted to
++              # the parameter's type, as an adapter is a closure (cast.cr, adapt_proc)
++              call_arg = downcast(call_arg, def_arg.type, arg.type, true) unless arg.type.proc?
+             else
+               # Def argument might be missing if it's a variadic call
+               if arg.type.nil_type?
+diff --git a/src/compiler/crystal/codegen/cast.cr b/src/compiler/crystal/codegen/cast.cr
+index 4c26aa3..9291aa1 100644
+--- a/src/compiler/crystal/codegen/cast.cr
++++ b/src/compiler/crystal/codegen/cast.cr
+@@ -259,19 +259,93 @@ class Crystal::CodeGenVisitor
+   end
+ 
+   def assign_distinct(target_pointer, target_type : ProcInstanceType, value_type : ProcInstanceType, value)
+-    # Cast of a non-void proc to a void proc
+-    value = to_rhs(value, target_type)
+-    store value, target_pointer
++    store adapt_proc(value, target_type, value_type), target_pointer
+   end
+ 
+   def assign_distinct(target_pointer, target_type : ProcInstanceType, value_type : MixedUnionType, value)
+     # The only case when a union is assigned to a proc is when
+     # target_type is Proc(*T, Nil) and all the types in the union are Proc(*T, R).
+-    # In that case we can simply get the union value and cast it to the target type.
+-    # Cast of a non-void proc to a void proc
+-    union_value_ptr = union_value(llvm_type(value_type), value)
+-    value = cast_to_pointer(union_value_ptr, target_type)
+-    store load(llvm_type(target_type), value), target_pointer
++    store adapt_proc(value, target_type, value_type), target_pointer
++  end
++
++  # A proc cast to a proc type of another return type - `Proc(*T, R)` to `Proc(*T, Nil)`, or `Proc(*T, NoReturn)`
++  # to `Proc(*T, R)` - is, on wasm32, an adapter: a closure of the target type whose data is the original proc and
++  # whose function calls the original with the original's own signature, dropping its value. WebAssembly checks the
++  # signature of every indirect call, so the original stored as is traps when it is called through the target type.
++  # Other targets store it as is (no allocation; a proc returning a large struct through a hidden pointer reads its
++  # arguments shifted there - crystal-lang/crystal#10911). A proc going to C is never adapted (an adapter is a
++  # closure): C gets the bare function (call.cr, codegen.cr's extern assign).
++  def adapt_proc(value, to_type : ProcInstanceType, from_type : ProcInstanceType)
++    return value unless adapts_procs?
++
++    original = malloc llvm_type(from_type)
++    store value, original
++    make_fun to_type, cast_to_void_pointer(proc_adapter(to_type, from_type).func), cast_to_void_pointer(original)
++  end
++
++  # The proc a union of procs holds, as a `to_type`: a member of another type is adapted (above)
++  def adapt_proc(union_pointer, to_type : ProcInstanceType, from_type : MixedUnionType)
++    value_pointer = union_value(llvm_type(from_type), union_pointer)
++    value = load(llvm_type(to_type), value_pointer) # every proc type has the same layout
++    return value unless adapts_procs?
++
++    type_id = load(llvm_context.int32, union_type_id(llvm_type(from_type), union_pointer))
++    result = alloca llvm_type(to_type)
++    store value, result
++    adapted_block = new_block "proc_adapted"
++    from_type.union_types.each do |member|
++      member_proc = member.remove_typedef.as(ProcInstanceType)
++      next if member_proc == to_type
++      adapt_block, next_block = new_blocks "adapt_proc", "next_proc"
++      cond equal?(type_id, type_id(member)), adapt_block, next_block
++      position_at_end adapt_block
++      store adapt_proc(value, to_type, member_proc), result
++      br adapted_block
++      position_at_end next_block
++    end
++    br adapted_block
++    position_at_end adapted_block
++    load llvm_type(to_type), result
++  end
++
++  def adapts_procs?
++    @program.has_flag?("wasm32")
++  end
++
++  # The function of the adapter from `from_type` to `to_type` (one per pair): `to_type`'s closure signature, its
++  # data the original proc, which it calls as `Proc#call` does
++  def proc_adapter(to_type, from_type)
++    name = Crystal.safe_mangling(@program, "~proc_adapter<#{from_type.llvm_name}, #{to_type.llvm_name}>")
++    func = typed_fun?(@main_mod, name) || in_main do
++      define_main_function(name, llvm_closure_type(to_type), needs_alloca: true) do |func|
++        set_internal_fun_debug_location(func, name)
++        call_args = [load(llvm_type(from_type), func.params[0])] of LLVM::Value
++        from_type.arg_types.each_with_index do |arg_type, i|
++          param = func.params[i + 1]
++          if arg_type.passed_by_value? # a call hands the primitive a struct by pointer
++            pointer = alloca llvm_type(arg_type)
++            store param, pointer
++            param = pointer
++          end
++          call_args << param
++        end
++        call = Def.new("call", from_type.arg_types.map_with_index { |arg_type, i| Arg.new("arg#{i}", type: arg_type) },
++          Primitive.new("proc_call", from_type.return_type))
++        call.type = from_type.return_type
++
++        # in_main restores @needs_value; the rest is the cast site's
++        old_type, old_call_location, old_last, old_sret_value = context.type, @call_location, @last, @sret_value
++        context.type, @call_location, @needs_value = from_type, nil, false
++        codegen_primitive_proc_call call.body, call, call_args
++        context.type, @call_location, @last, @sret_value = old_type, old_call_location, old_last, old_sret_value
++
++        unless @builder.end
++          return_type = llvm_closure_type(to_type).return_type
++          return_type.void? ? ret : ret(return_type.null)
++        end
++      end
++    end
++    check_main_fun name, func
+   end
+ 
+   def assign_distinct(target_pointer, target_type : Type, value_type : Type, value)
+@@ -445,8 +519,7 @@ class Crystal::CodeGenVisitor
+   end
+ 
+   def downcast_distinct(value, to_type : ProcInstanceType, from_type : ProcInstanceType)
+-    # Nothing to do
+-    value
++    adapt_proc value, to_type, from_type
+   end
+ 
+   def downcast_distinct(value, to_type : TupleInstanceType, from_type : TupleInstanceType)
+@@ -668,6 +741,14 @@ class Crystal::CodeGenVisitor
+     target_ptr
+   end
+ 
++  def upcast_distinct(value, to_type : ProcInstanceType, from_type : ProcInstanceType)
++    adapt_proc value, to_type, from_type
++  end
++
++  def upcast_distinct(value, to_type : ProcInstanceType, from_type : MixedUnionType)
++    adapt_proc value, to_type, from_type
++  end
++
+   def upcast_distinct(value, to_type : GenericClassInstanceType, from_type : Type)
+     cast_to value, to_type
+   end
 diff --git a/src/compiler/crystal/codegen/codegen.cr b/src/compiler/crystal/codegen/codegen.cr
-index b4b1355..1993d38 100644
+index b4b1355..4960f33 100644
 --- a/src/compiler/crystal/codegen/codegen.cr
 +++ b/src/compiler/crystal/codegen/codegen.cr
 @@ -174,44 +174,137 @@ module Crystal
@@ -250,6 +406,23 @@ index b4b1355..1993d38 100644
      end
  
      def visit(node : Include)
+@@ -1286,12 +1369,14 @@ module Crystal
+ 
+       # When setting an instance variable of an extern type, if it's a Proc
+       # type we need to check that the value is not a closure and just get
+-      # the function pointer
++      # the function pointer - stored as the field's type, never adapted to it (cast.cr, adapt_proc)
++      value_type = value.type
+       if target.is_a?(InstanceVar) && context.type.extern? && target.type.proc?
+         llvm_value = check_proc_is_not_closure(llvm_value, target.type)
++        value_type = target.type
+       end
+ 
+-      assign ptr, target_type, value.type, llvm_value
++      assign ptr, target_type, value_type, llvm_value
+ 
+       false
+     end
 diff --git a/src/compiler/crystal/codegen/exception.cr b/src/compiler/crystal/codegen/exception.cr
 index 944ac99..47be6f3 100644
 --- a/src/compiler/crystal/codegen/exception.cr

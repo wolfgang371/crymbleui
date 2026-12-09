@@ -18,14 +18,14 @@ private def flash_and_cell(zoom_steps : Int32)
   zoom_steps.times { CrymbleUI::FontSizing.zoom_in }
   matrix.mark_needs_layout
   renderer.settle_rendering(app)
-  matrix.set_cursor(3, 2)
-  matrix.cursor_overlay_widget.not_nil!.flash_on = true
+  matrix.set_cursor(3, 2) # the flash is on: a grid's flash starts on, and no flash tick has fired
   renderer.settle_rendering(app)
 
   cell = matrix.active_cells[{3, 2}].not_nil!
   overlay = matrix.cursor_overlay_widget.not_nil!
   ob = overlay.bounds
   fills = overlay.to_primitives(ob).select(CrymbleUI::FillRect).map(&.as(CrymbleUI::FillRect))
+  fills.size.should eq(3) # instrument: the row band, the column band and the flash - the flash is drawn
   # The cell flash is the smallest-area fill: row band = wide×row_h, col band = col_w×tall,
   # cell flash = col_w×row_h (a single cell at the cursor).
   flash = fills.min_by? { |fr| fr.bounds.width * fr.bounds.height }

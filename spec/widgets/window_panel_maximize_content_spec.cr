@@ -87,7 +87,7 @@ describe "WindowPanel maximize — content propagation" do
 
     it "subsequent window resize after maximize stretches the matrix" do
         # User flow: maximize the panel, then maximize the app window.
-        # constrain_to_window_bounds should pull the maximized panel to
+        # The panel's layout should pull the maximized panel to
         # the new window bounds AND re-flow the children. Built directly
         # (no DSL) so app rebuild doesn't reset the window size between
         # frames.
@@ -119,7 +119,7 @@ describe "WindowPanel maximize — content propagation" do
         small_vm_h = vm.absolute_bounds.height
 
         # Simulate the app window being maximized — Window gets new
-        # constraints. constrain_to_window_bounds should pull the
+        # constraints. The panel's layout should pull the
         # maximized panel to the new bounds and re-flow children.
         window.layout(
             CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(1600.0, 1200.0)),
@@ -131,7 +131,7 @@ describe "WindowPanel maximize — content propagation" do
         panel.absolute_bounds.height.should eq(1200.0)
 
         # VM should grow with the panel. Without the fix, the layout
-        # cascade on the panel happened BEFORE constrain_to_window_bounds
+        # cascade on the panel happened BEFORE the window fit
         # resized it — so VM bounds stay at the pre-resize size.
         vm.absolute_bounds.width.should  be > small_vm_w
         vm.absolute_bounds.height.should be > small_vm_h

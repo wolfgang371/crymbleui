@@ -15,7 +15,7 @@ private class ScriptedWindowRenderer < CrymbleUI::WindowRenderer
   property invalidate_before_iteration = false
 
   def initialize(width : Int32, height : Int32)
-    @window = CrymbleUI::Testing::TestRenderBackend.new(width, height)
+    @window = CrymbleUI::Testing::TestRenderBackend.window(width, height)
     super()
   end
 
@@ -79,32 +79,28 @@ private class ScriptedWindowRenderer < CrymbleUI::WindowRenderer
     invalidate_all_rendering(@app.try(&.root))
   end
 
-  protected def draw_primitives(primitives : Array(CrymbleUI::DrawPrimitive)) : Nil
-    @window.execute_primitives(primitives)
+  protected def window_backend : CrymbleUI::RenderBackend
+    @window
   end
 
+  # Recorded, then drawn as every window renderer draws them
   protected def draw_layer_region(backend : CrymbleUI::RenderBackend, region : CrymbleUI::LayerRenderer::CompositeRegion,
                                   opacity : Float64, blend_mode : CrymbleUI::BlendMode) : Nil
     @calls << "layer"
-    backend.as(CrymbleUI::Testing::TestRenderBackend).blit_region_to(@window, region.src_x, region.src_y,
-      region.width, region.height, region.dest_x, region.dest_y, use_alpha_blend: true, opacity: opacity,
-      blend_mode: blend_mode)
+    super
   end
 
   protected def draw_border_rect(bounds : CrymbleUI::Rect, color : CrymbleUI::Color) : Nil
     @calls << "border"
+    super
   end
 
   def create_layer_backend(width : Int32, height : Int32) : CrymbleUI::RenderBackend
     CrymbleUI::Testing::TestRenderBackend.new(width, height, CrymbleUI::Color.new(0, 0, 0, 0))
   end
 
-  def create_widget_backend(width : Int32, height : Int32) : CrymbleUI::RenderBackend
+  def create_scratch_backend(width : Int32, height : Int32) : CrymbleUI::RenderBackend
     CrymbleUI::Testing::TestRenderBackend.new(width, height, CrymbleUI::Color.new(0, 0, 0, 0))
-  end
-
-  def clear_window_background
-    @window.clear(@background_color)
   end
 end
 
@@ -121,7 +117,7 @@ private class RaiseOnce < CrymbleUI::Widget
     true
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(40.0, 20.0)
   end
 
@@ -157,10 +153,11 @@ private class RecordingApp < CrymbleUI::App
       vstack do
         text_input(id: "field", placeholder: "type")
         widget(RaiseOnce.new(id: "raiser"))
-        if app.with_panel
-          window_panel("Panel", id: "panel", x: 20.0, y: 20.0, width: 120.0, height: 80.0) do
-            text("inside")
-          end
+      end
+      # a panel is the window's own (layered) child: the window settles it and lays it out at its geometry
+      if app.with_panel
+        window_panel("Panel", id: "panel", x: 20.0, y: 20.0, width: 120.0, height: 80.0) do
+          text("inside")
         end
       end
     end
@@ -209,6 +206,68 @@ end
 private def settle(renderer : ScriptedWindowRenderer) : Nil
   60.times { return unless renderer.tick }
   raise "the renderer never went quiet"
+end
+
+# The blocking loop (WindowRenderer::BlockingLoop) over a scripted wait: each wait hands out its batch - the first
+# event returned, the rest queued behind it for the drain, as a window system's queue does. Its limits, where SFML
+# blocks: a wait with no batch left RAISES (a run that would block for good fails the example instead of hanging),
+# a pause raises (these examples schedule no timer), and an iteration past MAX_ITERATIONS raises (a loop that never
+# waits again fails too).
+private class LoopingWindowRenderer < ScriptedWindowRenderer
+  include CrymbleUI::WindowRenderer::BlockingLoop
+  MAX_ITERATIONS = 10
+
+  getter waits = Deque(Array(LibCSFML::Event)).new
+  getter iterations = 0
+
+  def run(app : CrymbleUI::App) : Nil # SFMLRenderer#run's sequence, on this thread
+    start(app)
+    run_loop(app)
+  end
+
+  def run_finished? : Bool
+    @run_finished
+  end
+
+  protected def before_iteration : Nil
+    @iterations += 1
+    raise "run_loop iterated #{@iterations} times: it did not return" if @iterations > MAX_ITERATIONS
+    super
+  end
+
+  protected def wait_event : LibCSFML::Event?
+    @calls << "wait"
+    batch = @waits.shift? || raise "run waited for an event that never comes: it did not return"
+    batch[1..].each { |e| push(e) }
+    batch.first?
+  end
+
+  protected def pause(span : Time::Span) : Nil
+    raise "run paused for a timer, and none is scheduled"
+  end
+end
+
+# A window with one line of text, no widget that schedules a timer; quits at the end of its first frame when asked.
+# A close request quits (App's own handle_close_request)
+private class QuittingApp < CrymbleUI::App
+  property quit_on_first_frame = false
+  getter frames = 0
+
+  def build : CrymbleUI::Widget
+    window("loop", 300, 200) { text("a line") }
+  end
+
+  def finish_frame : Bool
+    @frames += 1
+    quit if @quit_on_first_frame
+    super
+  end
+end
+
+private def event_focus_gained : LibCSFML::Event
+  e = LibCSFML::Event.new
+  e.type = LibCSFML::EventType::FocusGained
+  e
 end
 
 describe CrymbleUI::WindowRenderer do
@@ -346,7 +405,7 @@ describe CrymbleUI::WindowRenderer do
       settle(renderer)
       RaiseOnce.armed = true
       app.find("raiser").not_nil!.mark_needs_render
-      renderer.tick
+      CrymbleUI::LayerRenderer.expect_swallowed(1, /a widget failed to paint/) { renderer.tick }
       renderer.count("present_after_failure").should eq 1
     end
   end
@@ -360,6 +419,37 @@ describe CrymbleUI::WindowRenderer do
       renderer, _ = started(app)
       renderer.tick.should be_true
       renderer.count("border").should be > 0
+    end
+  end
+
+  # The guard the SFML run-loop autotest held (no timers, the app quits -> run returns), headless. FocusGained stands
+  # for the window system's map event, which ends a native run's first wait (the first frame waits for an event).
+  describe "run" do
+    it "returns on a quitting first frame" do
+      renderer = LoopingWindowRenderer.new(300, 200)
+      app = QuittingApp.new
+      app.quit_on_first_frame = true
+      renderer.waits << [event_focus_gained]
+      renderer.run(app)
+      renderer.scheduler.next_wake_time.should be_nil # instrument: the no-timer branch
+      app.frames.should eq(1)
+      renderer.count("display").should eq(1)
+      renderer.count("wait").should eq(1)
+      renderer.open?.should be_false
+      renderer.run_finished?.should be_true # the loop's tail ran: the ledgers closed
+    end
+
+    it "returns on a quit with no timer pending" do
+      renderer = LoopingWindowRenderer.new(300, 200)
+      app = QuittingApp.new
+      renderer.waits << [event_focus_gained] << [event_closed]
+      renderer.run(app)
+      renderer.scheduler.next_wake_time.should be_nil # instrument: the no-timer branch
+      renderer.count("wait").should eq(2) # the first frame's, then the one the close ended
+      renderer.count("close").should eq(1)
+      app.frames.should be >= 1
+      renderer.open?.should be_false
+      renderer.run_finished?.should be_true
     end
   end
 end

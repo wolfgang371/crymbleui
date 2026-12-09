@@ -67,10 +67,16 @@ private def line_y(input, text : String) : Float64?
     .find { |t| t.text == text }.try(&.position.y)
 end
 
+# Whether widget-local column `x` of what `widget` shows on its layer carries `color` - read through shown_pixels,
+# whatever the layer's model, and it RAISES on a layer with no buffer, so "not inked" cannot pass on a read of
+# nothing. Checked to be the widget's whole, unscaled span, so an index is a local x.
 private def inked_at?(widget, x : Int32, color) : Bool
-  wb = widget.widget_backend.as(CrymbleUI::Testing::TestRenderBackend)
-  return false if x < 0 || x >= wb.width
-  (0...wb.height).any? { |y| wb.get_pixel(x, y) == color }
+  shown = shown_pixels(widget)
+  b = widget.absolute_bounds
+  shown.size.should eq(b.height.to_i)          # instrument: the whole span, not a cut of it
+  shown.each(&.size.should(eq(b.width.to_i))) # instrument: so index = widget-local x
+  return false if x < 0 || x >= b.width.to_i
+  shown.any? { |row| row[x] == color }
 end
 
 describe "TextInput scroll-to-caret" do

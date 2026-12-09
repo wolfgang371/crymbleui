@@ -15,7 +15,7 @@ require "../../src/testing/configurable_matrix_adapter"
 class StaleCacheTestWidget < CrymbleUI::Widget
   @stale_mode = false
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100.0, 30.0)
   end
 
@@ -88,11 +88,15 @@ describe "Cache Validation" do
       CrymbleUI::CacheValidation.enabled?(:immediate_mode).should be_false
     end
 
+    # Every level the enum names, not a named one: a level leaves with the mechanism it validates (the matrix's
+    # blit-shift recenter went with the texture path), and the claim is about enable_all, not about which levels exist
     it "enable_all enables all levels" do
       CrymbleUI::CacheValidation.disable_all
+      CrymbleUI::CacheValidation.enabled?(:immediate_mode).should be_false # instrument: disable_all took them off
       CrymbleUI::CacheValidation.enable_all
-      CrymbleUI::CacheValidation.enabled?(:immediate_mode).should be_true
-      CrymbleUI::CacheValidation.enabled?(:blit_shift).should be_true
+      levels = CrymbleUI::CacheValidation::CacheLevel.values
+      levels.size.should be > 1 # instrument: more than one level to enable
+      levels.each { |level| CrymbleUI::CacheValidation.enabled?(level).should be_true, "#{level} not enabled" }
     end
 
     it "compares identical pixel arrays with no mismatches" do
@@ -153,7 +157,7 @@ describe "Cache Validation" do
 
   describe "capture_region_pixels" do
     it "captures pixels from TestRenderBackend" do
-      backend = CrymbleUI::Testing::TestRenderBackend.new(10, 10, CrymbleUI::Color.new(255, 0, 0, 255))
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(10, 10, CrymbleUI::Color.new(255, 0, 0, 255))
       pixels = backend.capture_region_pixels(0, 0, 2, 2)
       pixels.size.should eq 4
       # Red pixel packed: R=255, G=0, B=0, A=255 → 0xFF0000FF
@@ -161,7 +165,7 @@ describe "Cache Validation" do
     end
 
     it "captures mixed colors" do
-      backend = CrymbleUI::Testing::TestRenderBackend.new(10, 10, CrymbleUI::Color.new(255, 255, 255, 255))
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(10, 10, CrymbleUI::Color.new(255, 255, 255, 255))
       # Paint a green pixel at (1,0)
       backend.set_pixel(1, 0, CrymbleUI::Color.new(0, 255, 0, 255))
 
@@ -537,14 +541,51 @@ describe "Cache Validation" do
     end
   end
 end
+
+# The validator's fresh render: a surface it makes is released even when the render raises midway. Outside "Cache
+# Validation" above, so it runs as every suite example does (suite gate on, immediate mode only).
+private class CvOracleRaiser < CrymbleUI::Widget
+  include CrymbleUI::PrimitiveBuilder
+  property armed = false
+
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    CrymbleUI::Size.new(40.0, 20.0)
+  end
+
+  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+    @bounds = CrymbleUI::Rect.new(position, measure(constraints))
+  end
+
+  def to_primitives(bounds : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
+    raise "the oracle's render fails" if armed && !CrymbleUI::PrimitiveBuilder.drawing?
+    primitives { fill_rect(CrymbleUI::Rect.new(0.0, 0.0, 40.0, 20.0), CrymbleUI::Color.red) }
+  end
+end
+
+describe "Cache Validation: the validator's scratch" do
+  it "releases the fresh render's surface when the render raises between its creation and its release" do
+    raiser = CvOracleRaiser.new
+    renderer = CrymbleUI::Testing::TestRenderer.new(200, 120)
+    app = TestApp.new
+    window = CrymbleUI::Window.new("ORP", 200, 120)
+    window.add_child(raiser)
+    app.root_widget = window
+    renderer.settle_rendering(app)
+    raiser.armed = true
+    window.mark_needs_render # a pass, so the validator renders afresh
+    CrymbleUI::Testing::TestRenderBackend.census_start
+    CrymbleUI::Testing::TestRenderer.expect_swallowed(1, /oracle's render fails/) { renderer.render_frame(app) }
+    made = CrymbleUI::Testing::TestRenderBackend.census_take.select(&.scratch)
+    made.should_not be_empty # instrument: the validator made its fresh surface
+    made.all?(&.disposed?).should be_true
+    raiser.armed = false
+  end
+end
 {% else %}
 # Sanity check: without -Dcache_validation flag, CacheValidation module should not exist
 describe "Cache Validation (disabled)" do
   it "has zero overhead when compile flag is absent" do
-    {% if flag?(:cache_validation) %}
-      raise "This should not execute without -Dcache_validation"
-    {% end %}
-    true.should be_true
+    {{ CrymbleUI.has_constant?(:CacheValidation) }}.should be_false
   end
 end
 {% end %}

@@ -11,7 +11,7 @@ require "../../src/dsl/builder"
 
 # Regression: collapsing a TreeNode inside a ScrollView left a GHOST — the children vanished
 # for one frame, then a viewport_cache "visit-all-visible" pass re-blitted a grandchild's stale
-# widget_backend a frame later. Root cause: zero_bounds! released only the collapsing node's own
+# cached surface a frame later (the old per-widget texture path). Root cause: zero_bounds! released only the collapsing node's own
 # cached pixels, not its subtree's, so a grandchild kept stale bounds + a cached backend. Fixed by
 # making zero_bounds! recurse (a vacated footprint releases the whole subtree's cached pixels).
 private RED = CrymbleUI::Color.new(255_u8, 0_u8, 0_u8, 255_u8)
@@ -78,7 +78,7 @@ describe "TreeNode collapse clears its children inside a ScrollView (no stale gh
     click_on(app, node.children.first)
 
     # Drive EXPLICIT frames: settle_rendering stops at the first stable frame and would miss
-    # the deferred ghost (it re-blits a frame later). No frame may show the RED child.
+    # the deferred ghost (on the texture path it was re-blitted a frame later). No frame may show the RED child.
     worst = 0
     8.times do
       renderer.render_frame(app)

@@ -4,12 +4,16 @@
 # Windows GUI-subsystem shim (opt-in via -Dgui). MUST be first: it redirects the
 # std streams before anything else can write to a (non-existent) GUI console.
 require "./platform/windows_gui"
+require "./platform/sizeof_fold_guard" # a compile error for a type the compiler may size too early (crystal#17609)
 
 # Core types and foundation
 require "./core/types"
+require "./core/gui_thread"
+require "./core/fixed"
 require "./core/theme"
 require "./core/scheduler"
 require "./core/input_log"
+require "./core/diagnostics"
 require "./core/widget"
 require "./core/draggable"
 require "./core/drop_target"
@@ -40,7 +44,6 @@ require "./layout/split_view"
   require "./rendering/sfml_renderer"
 {% end %}
 require "./rendering/cache_validation"
-require "./rendering/blit_probe"
 
 # DSL and testing
 require "./dsl/builder"
@@ -68,19 +71,10 @@ module CrymbleUI
     # Usage:
     #   CrymbleUI.run(MyApp.new)
     def self.run(app : App)
-        # Crystal's multi-threaded execution-context scheduler (default since 1.21: a Parallel context
-        # that starts with one worker but auto-grows under load) migrates fibers across OS threads.
-        # SFML/OpenGL contexts are OS-thread-local, so a migrated render loop makes the window's GL
-        # context current on the wrong thread → X_GLXMakeCurrent BadAccess (an intermittent, idle-
-        # triggered crash). Pin the ENTIRE GUI — window creation AND the render loop — to one dedicated,
-        # non-migrating thread so GL never leaves it. Guarded on the API actually EXISTING (not a Crystal
-        # version — a `-Dpreview_mt` build has no execution_context module even at 1.21+); Isolated is
-        # always safe when present, and when absent the runtime is single-threaded anyway (run inline).
-        {% if Fiber.has_constant?("ExecutionContext") %}
-          Fiber::ExecutionContext::Isolated.new("crymbleui-gui") { run_gui(app) }.wait
-        {% else %}
-          run_gui(app)
-        {% end %}
+        # The whole GUI - build_tree, the window's creation and the loop - on the GUI thread (src/core/gui_thread.cr):
+        # GL contexts are current per OS thread, and the runtime moves a fiber blocked in a syscall to another one.
+        # SFMLRenderer#run, called from there, finds itself on it and runs inline.
+        on_gui_thread { run_gui(app) }
     end
 
     private def self.run_gui(app : App)

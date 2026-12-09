@@ -18,7 +18,7 @@ private class StatedCell < CrymbleUI::Widget
     @lines
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@content_px, 20.0 * @lines)
   end
 

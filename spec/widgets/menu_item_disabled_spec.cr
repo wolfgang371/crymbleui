@@ -29,7 +29,7 @@ describe CrymbleUI::MenuItem do
             item = CrymbleUI::MenuItem.new("Save file") { clicked = true }
 
             item.enabled = false
-            item.on_click
+            item.trigger_click
 
             clicked.should be_false
         end
@@ -39,7 +39,7 @@ describe CrymbleUI::MenuItem do
             item = CrymbleUI::MenuItem.new("Save file") { clicked = true }
 
             item.enabled = true
-            item.on_click
+            item.trigger_click
 
             clicked.should be_true
         end

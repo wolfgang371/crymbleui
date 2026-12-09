@@ -41,7 +41,7 @@ class StatusIndicator < CrymbleUI::Widget
     super()
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@size, @size)
   end
 
@@ -118,6 +118,10 @@ class ShowcaseDemo < CrymbleUI::App
   state items_count : Int32 = 10
 
   THEMES = ["Light", "Dark"]
+
+  # One adapter for the app's lifetime: a new adapter in every build would make the matrix remake its
+  # cells at each rebuild, and a cell being edited would lose its edit.
+  @matrix_adapter = ShowcaseMatrixAdapter.new
 
   # Embed the logo at compile time → the standalone binary needs no external files.
   LOGO = embed_image("tutorials/crystal_logo.png")
@@ -302,7 +306,7 @@ class ShowcaseDemo < CrymbleUI::App
                    resizable: true) do
         expanded do
           widget(CrymbleUI::VirtualMatrix.new(
-            adapter: ShowcaseMatrixAdapter.new,
+            adapter: @matrix_adapter,
             id: "showcase_matrix",
           ))
         end
@@ -364,4 +368,8 @@ class ShowcaseDemo < CrymbleUI::App
   end
 end
 
-CrymbleUI.run(ShowcaseDemo.new)
+# A spec requires this file and drives the app headless (spec/layout/fixed_layout_spec.cr), so it must not open a
+# window there.
+{% unless @top_level.has_constant?("Spec") %}
+  CrymbleUI.run(ShowcaseDemo.new)
+{% end %}

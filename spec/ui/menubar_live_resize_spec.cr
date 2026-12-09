@@ -20,7 +20,7 @@ class MenubarLiveResizeTestApp < CrymbleUI::App
   # Fix: Also set inherited @root so render_all_layers executes
   def root_widget=(widget : CrymbleUI::Widget)
     @root_widget = widget
-    @root = widget
+    self.root = widget
   end
 end
 
@@ -44,14 +44,16 @@ describe "MenuBar live resize during drag" do
     renderer.render_frame(app)
 
     # Start resizing panel from right edge
-    panel_right_edge = panel.x + panel.width
+    panel_right_edge = panel.x + panel.width - 1.0 # the panel's last column: it paints x .. x + width - 1
     edge_y = panel.y + panel.height / 2
+    width_before = panel.width
     renderer.mouse_down(panel_right_edge, edge_y)
     renderer.render_frame(app)
 
     # Drag right edge outward by 100px (panel width: 300 → 400)
     renderer.mouse_move(panel_right_edge + 100.0, edge_y)
     renderer.render_frame(app)
+    panel.width.should eq width_before + 100.0 # instrument: the drag resized (the check below holds without one)
 
     # Verify MenuBar width matches panel width during drag (live resize)
     menubar.bounds.width.should eq(panel.width)

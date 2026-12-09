@@ -22,7 +22,7 @@ describe "VStack measure count optimization" do
     renderer.render_frame(app)
 
     # Reset measure counter
-    CrymbleUI::Widget.reset_measure_count
+    CrymbleUI::Widget::Counters.measure_count = 0
 
     # Trigger layout (simulates panel resize)
     # This calls VStack.perform_layout which should measure each child once
@@ -30,7 +30,7 @@ describe "VStack measure count optimization" do
     renderer.render_frame(app)
 
     # Get measure count
-    measure_count = CrymbleUI::Widget.measure_count
+    measure_count = CrymbleUI::Widget::Counters.measure_count
 
     # Debug output
     # puts "Measure count for 20 buttons: #{measure_count}"
@@ -64,14 +64,13 @@ describe "VStack measure count optimization" do
     renderer.render_frame(app)
 
     # Reset and measure
-    CrymbleUI::Widget.reset_measure_count
+    CrymbleUI::Widget::Counters.measure_count = 0
     vstack.mark_needs_layout
     renderer.render_frame(app)
 
-    # With Expanded, two-pass layout is expected and acceptable
-    # The 5 fixed buttons will be measured in Pass 1 AND Pass 2 (10 total)
-    # Plus the Expanded button - this is acceptable overhead for flex layout
-    measure_count = CrymbleUI::Widget.measure_count
-    measure_count.should be >= 5  # At least measure some buttons
+    # With Expanded, two-pass layout is expected and acceptable - at most the 5 fixed buttons in Pass 1 AND Pass 2 plus
+    # the Expanded button. Nothing under the buttons changed: each answers from its held answer (no measure at all)
+    measure_count = CrymbleUI::Widget::Counters.measure_count
+    measure_count.should be <= 11
   end
 end

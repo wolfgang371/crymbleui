@@ -7,12 +7,10 @@ require "../../src/layout/vstack"
 require "../../src/layout/flow"
 require "../../src/testing/test_renderer"
 
-# A panel-resize drag renders SELECTIVELY on purpose: `on_mouse_move` flags @resize_relayout_pending and
-# marks needs_render (never needs_layout), and pre_render_flush re-lays the content out ONCE per frame,
-# so only changed widgets repaint. Selective rendering repairs CONTENT, never GEOMETRY — it repaints a
-# chip at its new spot, but nothing owns the pixels it VACATED. A beta tester saw exactly that: leftovers
-# in the gaps between filter chips while the mouse was held, gone on release (mouse-up marks needs_layout
-# = a full render).
+# A panel-resize drag repaints only its damage on purpose: `on_mouse_move` writes the geometry and the panel lays
+# itself out ONCE per frame (never a walk to the root), so only changed widgets repaint. Selective rendering (the texture path, since removed) repaired CONTENT, never
+# GEOMETRY — it repainted a chip at its new spot, but nothing owned the pixels it VACATED. A beta tester saw that:
+# leftovers in the gaps between filter chips while the mouse was held, gone on release (then a full render).
 #
 # The metric is deliberately two-sided. A one-sided "no stale pixels" count is passed by a BLANK panel —
 # which is the failure mode of a fix that clears the buffer and then renders nothing into it — so every
@@ -85,7 +83,7 @@ describe "panel resize re-flow repairs vacated pixels" do
         # the panel's whole content area, so a chip stranded anywhere in the panel counts.
         stale = ->do
             rects = flow.children.map { |c| snapped.call(c.absolute_bounds) }
-            area = panel.content_area
+            area = CrymbleUI::Rect.new(panel.x, panel.y + panel.title_bar_height, panel.width, panel.height - panel.title_bar_height)
             px0, py0, pw, ph = snapped.call(area)
             n = 0
             (px0...(px0 + pw)).each do |x|

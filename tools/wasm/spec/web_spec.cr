@@ -2,6 +2,7 @@
 #   - the event round trip: crymble.js's event and key tables (CRYMBLE_JS_TABLES, dumped from the module by spec.sh)
 #     name the same CSFML values crymble-ui decodes, and WebRenderer.event rebuilds every field of every kind
 #   - the notices this flavour reports to an app's About
+#   - an app's callbacks that end in a value, stored as crymble-ui's Proc(Nil) properties
 require "spec"
 require "json"
 require "../../../src/crymble-ui"
@@ -70,5 +71,44 @@ describe "CrymbleUI.backend_notices (web flavour)" do
     notices.none?(&.includes?("SFML")).should be_true
     notices.should contain(CrymbleUI::EmbeddedFont::ATTRIBUTION.first)
     notices.last.should contain("NOTICES")
+  end
+end
+
+class ProcCastApp < CrymbleUI::App
+  def build : CrymbleUI::Widget
+    CrymbleUI::Text.new("")
+  end
+end
+
+# The click, out of the optimizer's sight: seen through, the stored proc's call is direct and checks no signature
+@[NoInline]
+private def click(widget : CrymbleUI::Widget) : Nil
+  widget.trigger_click
+end
+
+@[NoInline]
+private def pick(combo : CrymbleUI::ComboBox, index : Int32, value : String) : Nil
+  combo.select_and_close(index, value)
+end
+
+# A callback the app writes ends in whatever it ends in; crymble-ui stores it as a Proc(Nil) (the patch adapts it,
+# codegen/cast.cr). Without that, each callback below traps.
+describe "an app's callbacks that end in a value (web flavour)" do
+  it "runs a Button's on_click ending in an Int32 write, a Timer (after), a predicate" do
+    CrymbleUI::Widget.scheduler = CrymbleUI::Scheduler.new
+    app = ProcCastApp.new
+    clicks = 0
+    timer = nil
+    click(CrymbleUI::Button.new("count", on_click: -> { clicks += 1 }))
+    click(CrymbleUI::Button.new("later", on_click: -> { timer = app.after(1.second) { } }))
+    click(CrymbleUI::Button.new("ask", on_click: -> { clicks += 1; clicks > 1 }))
+    {clicks, timer.nil?}.should eq({2, false})
+  end
+
+  it "runs a ComboBox's on_select (its index and value) ending in a String" do
+    picked = ""
+    combo = CrymbleUI::ComboBox.new(["a", "b"], on_select: ->(index : Int32, value : String) { picked = "#{index} #{value}" })
+    pick(combo, 1, "b")
+    picked.should eq "1 b"
   end
 end

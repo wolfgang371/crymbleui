@@ -1,0 +1,826 @@
+# CPU AND GPU CALIBRATION - NOT A GATE. Wall clock against the scorecard's exact counters on ONE machine (docs/perf/README.md,
+# "Calibration"). Nothing reads this file to pass or fail; re-measure when the machine, OS, compiler or backend changes.
+signature:
+  date: "2026-11-05"
+  machine: "host secret: AMD Ryzen 7 2700 (Zen+, 8 cores / 16 threads; effective 3.98 GHz single-thread boost measured), 31 GB"
+  os: "Ubuntu 26.04.1, Linux 7.0.0-42-generic, glibc 2.43-2ubuntu2.4 (masked to baseline x86-64 by the scorecard's GLIBC_TUNABLES)"
+  compiler: "Crystal 1.22.2 / LLVM 22.1.3 (the snap; --release), the budgets' compiler"
+  libraries: "crymble-ui 33cdc024 (= 8c1a4da2 + backlog), embrace c49b4adb"
+  counters_from: "the measuring arms' scorecard runs (2026-11-05) (callgrind 3.26.0 Ir, cpuid f9b7020f; the GPU ledger; the frame thread's GC bytes), every scenario x 6 arms"
+  environment: "the scorecard's fixed measuring process (env -i, setarch -R, fixed hash seed and clock, GC_MARKERS=1, no runtime monitor, headless TestRenderer pixels: false)"
+  gpu: "measured 2026-11-05 evening: the top-level `gpu` section at the end of this file (NVIDIA RTX 3060, driver 580.196.07)"
+method:
+  runs: "138 points (23 scenarios x 6 arms), 3 rounds each, arms interleaved; every run idle-gated (>= 97 % idle over 2 s, load1 < 0.5) outside the lock, then cpu-lock -x, idle re-checked inside; 0 runs disturbed or rerun (other cores busy <= 0.48 during any run, load1 <= 0.49 at start)"
+  timing: "rdtsc around the halves only (forth, back), converted by CLOCK_MONOTONIC via raw syscall; nogc = blocks >= 0.2 s each after GC.collect with the collector off (first block dropped), 2.5 s; gc = collector on, never forced, 2.5 s"
+  fit: "non-negative least squares, weighted by 1/time (relative error); held out: every arm of a scenario left out together (LOO), and one repo predicting the other; 95 % intervals by bootstrap over scenarios (1000)"
+models:
+  mutator:
+    target: "collector off (the scorecard window): ns per cycle"
+    ir: {value: 0.123, ci95: [0.1187, 0.1281], unit: "ns/Ir"}
+    r2: 0.9606
+    r2_log: 0.9977
+    r2_held_out: 0.9581
+    median_abs_residual: 0.088
+    median_abs_residual_held_out: 0.091
+    max_abs_residual_held_out: 0.215
+    cross_repo: {cui_predicts_core: {median: 0.051, max: 0.170}, core_predicts_cui: {median: 0.106, max: 0.207}}
+  collection:
+    target: "gc on minus gc off: ns per cycle"
+    gcb: {value: 0.08919, ci95: [0.06663, 0.1341], unit: "ns/B"}
+    r2: 0.5405
+    r2_log: 0.8594
+    r2_held_out: 0.5284
+    median_abs_residual: 0.489
+    median_abs_residual_held_out: 0.496
+    max_abs_residual_held_out: 2.617
+    cross_repo: {cui_predicts_core: {median: 0.452, max: 0.914}, core_predicts_cui: {median: 0.507, max: 2.218}}
+  total:
+    target: "collector on: ns per cycle"
+    ir: {value: 0.1192, ci95: [0.1048, 0.1427], unit: "ns/Ir"}
+    gcb: {value: 0.2003, ci95: [0.001114, 0.3717], unit: "ns/B"}
+    r2: 0.9645
+    r2_log: 0.9958
+    r2_held_out: 0.9606
+    median_abs_residual: 0.105
+    median_abs_residual_held_out: 0.109
+    max_abs_residual_held_out: 0.407
+    cross_repo: {cui_predicts_core: {median: 0.108, max: 0.397}, core_predicts_cui: {median: 0.137, max: 0.341}}
+  cycles_check: {ns_per_user_cycle: 0.2510, r2: 0.9999, median_abs_residual: 0.006}  # time IS cycles: the Ir model's residual is IPC (1.59 - 2.42)
+  per_allocation_counter: {instructions: 11, source: "docs/perf/README.md microbench (77 -> 88)", share_of_ir_max: 0.048}  # app Ir = Ir - 11 x allocations
+  reader_overhead_in_window: {ir_per_cycle: "~65-95 K", gc_bytes_per_cycle: "~25 KB", note: "LiveSource#read builds its Hash inside the measured window (two reads a cycle); seen where it dominates: panel_drag, popup_open_close, spawn_dup_model"}
+scenarios:  # default arm; per frame (renderer.layer.frames a cycle), per cycle where a scenario has no frame
+  column_drag:
+    repo: cui
+    per: frame
+    frames_per_cycle: 21
+    ir_per_cycle: 86839523
+    allocations_per_cycle: 61257
+    gc_bytes_per_cycle: 6887401
+    estimated_mutator_ms: 0.5084
+    measured_mutator_ms: 0.4562
+    held_out_residual: +0.117
+    measured_gc_on_ms: 0.5035
+    ipc: 2.27
+    run_spread: {gc_off: 0.004, gc_on: 0.007}
+  dsl_scroll_view_2000_rebuild:
+    repo: cui
+    per: frame
+    frames_per_cycle: 2
+    ir_per_cycle: 162510977
+    allocations_per_cycle: 245097
+    gc_bytes_per_cycle: 10113316
+    estimated_mutator_ms: 9.9908
+    measured_mutator_ms: 9.2513
+    held_out_residual: +0.084
+    measured_gc_on_ms: 9.6190
+    ipc: 2.23
+    run_spread: {gc_off: 0.013, gc_on: 0.022}
+  kept_list_readd_in_order:
+    repo: cui
+    per: frame
+    frames_per_cycle: 2
+    ir_per_cycle: 176488757
+    allocations_per_cycle: 640632
+    gc_bytes_per_cycle: 13690820
+    estimated_mutator_ms: 10.8501
+    measured_mutator_ms: 12.3808
+    held_out_residual: -0.128
+    measured_gc_on_ms: 13.0170
+    ipc: 1.79
+    run_spread: {gc_off: 0.003, gc_on: 0.009}
+  kept_list_readd_reversed:
+    repo: cui
+    per: frame
+    frames_per_cycle: 2
+    ir_per_cycle: 180655419
+    allocations_per_cycle: 641403
+    gc_bytes_per_cycle: 13717524
+    estimated_mutator_ms: 11.1062
+    measured_mutator_ms: 12.7462
+    held_out_residual: -0.133
+    measured_gc_on_ms: 13.3999
+    ipc: 1.79
+    run_spread: {gc_off: 0.011, gc_on: 0.014}
+  kept_list_readd_shuffled:
+    repo: cui
+    per: frame
+    frames_per_cycle: 2
+    ir_per_cycle: 556057858
+    allocations_per_cycle: 641485
+    gc_bytes_per_cycle: 13722484
+    estimated_mutator_ms: 34.1851
+    measured_mutator_ms: 32.4684
+    held_out_residual: +0.060
+    measured_gc_on_ms: 33.4267
+    ipc: 2.13
+    run_spread: {gc_off: 0.011, gc_on: 0.003}
+  matrix_wheel:
+    repo: cui
+    per: frame
+    frames_per_cycle: 20
+    ir_per_cycle: 60661121
+    allocations_per_cycle: 56520
+    gc_bytes_per_cycle: 4419197
+    estimated_mutator_ms: 0.3729
+    measured_mutator_ms: 0.3157
+    held_out_residual: +0.190
+    measured_gc_on_ms: 0.3359
+    ipc: 2.42
+    run_spread: {gc_off: 0.008, gc_on: 0.011}
+  panel_drag:
+    repo: cui
+    per: frame
+    frames_per_cycle: 21
+    ir_per_cycle: 514999
+    allocations_per_cycle: 891
+    gc_bytes_per_cycle: 69036
+    estimated_mutator_ms: 0.0030
+    measured_mutator_ms: 0.0027
+    held_out_residual: +0.104
+    measured_gc_on_ms: 0.0028
+    ipc: 1.93
+    run_spread: {gc_off: 0.008, gc_on: 0.007}
+  pin_drag:
+    repo: cui
+    per: frame
+    frames_per_cycle: 21
+    ir_per_cycle: 93540107
+    allocations_per_cycle: 124569
+    gc_bytes_per_cycle: 10189608
+    estimated_mutator_ms: 0.5477
+    measured_mutator_ms: 0.5028
+    held_out_residual: +0.092
+    measured_gc_on_ms: 0.5638
+    ipc: 2.23
+    run_spread: {gc_off: 0.002, gc_on: 0.004}
+  popup_open_close:
+    repo: cui
+    per: frame
+    frames_per_cycle: 2
+    ir_per_cycle: 651169
+    allocations_per_cycle: 1193
+    gc_bytes_per_cycle: 72342
+    estimated_mutator_ms: 0.0400
+    measured_mutator_ms: 0.0355
+    held_out_residual: +0.133
+    measured_gc_on_ms: 0.0460
+    ipc: 1.98
+    run_spread: {gc_off: 0.007, gc_on: 0.020}
+  rebuild_bottom_up:
+    repo: cui
+    per: frame
+    frames_per_cycle: 2
+    ir_per_cycle: 901790916
+    allocations_per_cycle: 3812508
+    gc_bytes_per_cycle: 120345192
+    estimated_mutator_ms: 55.4399
+    measured_mutator_ms: 67.3691
+    held_out_residual: -0.183
+    measured_gc_on_ms: 78.6984
+    ipc: 1.65
+    run_spread: {gc_off: 0.006, gc_on: 0.006}
+  rebuild_top_down:
+    repo: cui
+    per: frame
+    frames_per_cycle: 2
+    ir_per_cycle: 894923323
+    allocations_per_cycle: 3856202
+    gc_bytes_per_cycle: 121044296
+    estimated_mutator_ms: 55.0177
+    measured_mutator_ms: 68.1915
+    held_out_residual: -0.199
+    measured_gc_on_ms: 79.8014
+    ipc: 1.62
+    run_spread: {gc_off: 0.009, gc_on: 0.015}
+  second_build_tree:
+    repo: cui
+    per: frame
+    frames_per_cycle: 2
+    ir_per_cycle: 905842615
+    allocations_per_cycle: 3732900
+    gc_bytes_per_cycle: 118539322
+    estimated_mutator_ms: 55.6890
+    measured_mutator_ms: 65.6284
+    held_out_residual: -0.156
+    measured_gc_on_ms: 76.2501
+    ipc: 1.69
+    run_spread: {gc_off: 0.006, gc_on: 0.002}
+  thumb_drag:
+    repo: cui
+    per: frame
+    frames_per_cycle: 21
+    ir_per_cycle: 136511219
+    allocations_per_cycle: 147547
+    gc_bytes_per_cycle: 13449949
+    estimated_mutator_ms: 0.7993
+    measured_mutator_ms: 0.7451
+    held_out_residual: +0.074
+    measured_gc_on_ms: 0.8287
+    ipc: 2.19
+    run_spread: {gc_off: 0.007, gc_on: 0.005}
+  typing_autosize:
+    repo: cui
+    per: frame
+    frames_per_cycle: 22
+    ir_per_cycle: 114128002
+    allocations_per_cycle: 125822
+    gc_bytes_per_cycle: 7403974
+    estimated_mutator_ms: 0.6378
+    measured_mutator_ms: 0.6045
+    held_out_residual: +0.055
+    measured_gc_on_ms: 0.7127
+    ipc: 2.18
+    run_spread: {gc_off: 0.006, gc_on: 0.010}
+  branch_switch:
+    repo: core
+    per: frame
+    frames_per_cycle: 4
+    ir_per_cycle: 309773384
+    allocations_per_cycle: 1280369
+    gc_bytes_per_cycle: 43833117
+    estimated_mutator_ms: 9.5220
+    measured_mutator_ms: 9.7767
+    held_out_residual: -0.027
+    measured_gc_on_ms: 11.4428
+    ipc: 2.00
+    run_spread: {gc_off: 0.006, gc_on: 0.007}
+  embrace_cell_edit:
+    repo: core
+    per: frame
+    frames_per_cycle: 16
+    ir_per_cycle: 769881202
+    allocations_per_cycle: 2892711
+    gc_bytes_per_cycle: 105993488
+    estimated_mutator_ms: 5.9163
+    measured_mutator_ms: 5.8776
+    held_out_residual: +0.007
+    measured_gc_on_ms: 6.7433
+    ipc: 2.06
+    run_spread: {gc_off: 0.006, gc_on: 0.003}
+  embrace_hover:
+    repo: core
+    per: frame
+    frames_per_cycle: 22
+    ir_per_cycle: 14167191
+    allocations_per_cycle: 5338
+    gc_bytes_per_cycle: 1209489
+    estimated_mutator_ms: 0.0792
+    measured_mutator_ms: 0.0831
+    held_out_residual: -0.049
+    measured_gc_on_ms: 0.0901
+    ipc: 1.97
+    run_spread: {gc_off: 0.067, gc_on: 0.010}
+  embrace_scroll:
+    repo: core
+    per: frame
+    frames_per_cycle: 22
+    ir_per_cycle: 201459614
+    allocations_per_cycle: 828233
+    gc_bytes_per_cycle: 20129350
+    estimated_mutator_ms: 1.1259
+    measured_mutator_ms: 1.0548
+    held_out_residual: +0.069
+    measured_gc_on_ms: 1.2304
+    ipc: 2.16
+    run_spread: {gc_off: 0.002, gc_on: 0.009}
+  embrace_typing:
+    repo: core
+    per: frame
+    frames_per_cycle: 38
+    ir_per_cycle: 28641138
+    allocations_per_cycle: 16569
+    gc_bytes_per_cycle: 2280603
+    estimated_mutator_ms: 0.0927
+    measured_mutator_ms: 0.0950
+    held_out_residual: -0.026
+    measured_gc_on_ms: 0.1042
+    ipc: 2.00
+    run_spread: {gc_off: 0.002, gc_on: 0.004}
+  spawn_diff_frame:
+    repo: core
+    per: frame
+    frames_per_cycle: 4
+    ir_per_cycle: 17358779
+    allocations_per_cycle: 72711
+    gc_bytes_per_cycle: 2517831
+    estimated_mutator_ms: 0.5336
+    measured_mutator_ms: 0.6324
+    held_out_residual: -0.161
+    measured_gc_on_ms: 0.7221
+    ipc: 1.72
+    run_spread: {gc_off: 0.010, gc_on: 0.007}
+  spawn_diff_model:
+    repo: core
+    per: cycle
+    frames_per_cycle: 0
+    ir_per_cycle: 1901048
+    allocations_per_cycle: 8358
+    gc_bytes_per_cycle: 292244
+    estimated_mutator_ms: 0.2337
+    measured_mutator_ms: 0.2432
+    held_out_residual: -0.041
+    measured_gc_on_ms: 0.2735
+    ipc: 2.00
+    run_spread: {gc_off: 0.005, gc_on: 0.007}
+  spawn_diff_model_500:
+    repo: core
+    per: cycle
+    frames_per_cycle: 0
+    ir_per_cycle: 51412432
+    allocations_per_cycle: 179546
+    gc_bytes_per_cycle: 7186585
+    estimated_mutator_ms: 6.3214
+    measured_mutator_ms: 5.7966
+    held_out_residual: +0.095
+    measured_gc_on_ms: 6.1511
+    ipc: 2.27
+    run_spread: {gc_off: 0.006, gc_on: 0.018}
+  spawn_dup_model:
+    repo: core
+    per: cycle
+    frames_per_cycle: 0
+    ir_per_cycle: 489669
+    allocations_per_cycle: 1457
+    gc_bytes_per_cycle: 90807
+    estimated_mutator_ms: 0.0602
+    measured_mutator_ms: 0.0539
+    held_out_residual: +0.123
+    measured_gc_on_ms: 0.0655
+    ipc: 1.90
+    run_spread: {gc_off: 0.009, gc_on: 0.025}
+points:  # every (repo, arm, scenario): measured / held-out prediction, ns per cycle
+  - {repo: core, arm: default, scenario: branch_switch, gc_off: 39106770, gc_off_held_out: 38046525, gc_on: 45771130, gc_on_held_out: 45689898}
+  - {repo: core, arm: default, scenario: embrace_cell_edit, gc_off: 94041534, gc_off_held_out: 94662100, gc_on: 107892041, gc_on_held_out: 113248643}
+  - {repo: core, arm: default, scenario: embrace_hover, gc_off: 1828538, gc_off_held_out: 1739418, gc_on: 1982849, gc_on_held_out: 1922638}
+  - {repo: core, arm: default, scenario: embrace_scroll, gc_off: 23205304, gc_off_held_out: 24794935, gc_on: 27068502, gc_on_held_out: 28004817}
+  - {repo: core, arm: default, scenario: embrace_typing, gc_off: 3610635, gc_off_held_out: 3516262, gc_on: 3959397, gc_on_held_out: 3856011}
+  - {repo: core, arm: default, scenario: spawn_diff_frame, gc_off: 2529425, gc_off_held_out: 2121251, gc_on: 2888447, gc_on_held_out: 2552341}
+  - {repo: core, arm: default, scenario: spawn_diff_model, gc_off: 243242, gc_off_held_out: 233293, gc_on: 273499, gc_on_held_out: 286253}
+  - {repo: core, arm: default, scenario: spawn_diff_model_500, gc_off: 5796608, gc_off_held_out: 6348800, gc_on: 6151104, gc_on_held_out: 7716218}
+  - {repo: core, arm: default, scenario: spawn_dup_model, gc_off: 53914, gc_off_held_out: 60547, gc_on: 65491, gc_on_held_out: 79684}
+  - {repo: core, arm: fresh_prims, scenario: branch_switch, gc_off: 38885699, gc_off_held_out: 38050921, gc_on: 45944339, gc_on_held_out: 45694167}
+  - {repo: core, arm: fresh_prims, scenario: embrace_cell_edit, gc_off: 94087428, gc_off_held_out: 94815620, gc_on: 107555551, gc_on_held_out: 113440528}
+  - {repo: core, arm: fresh_prims, scenario: embrace_hover, gc_off: 1804013, gc_off_held_out: 1739423, gc_on: 1993885, gc_on_held_out: 1922643}
+  - {repo: core, arm: fresh_prims, scenario: embrace_scroll, gc_off: 24501471, gc_off_held_out: 25851551, gc_on: 29195803, gc_on_held_out: 29616114}
+  - {repo: core, arm: fresh_prims, scenario: embrace_typing, gc_off: 4133200, gc_off_held_out: 3958296, gc_on: 4737547, gc_on_held_out: 4538481}
+  - {repo: core, arm: fresh_prims, scenario: spawn_diff_frame, gc_off: 2523984, gc_off_held_out: 2121362, gc_on: 2898726, gc_on_held_out: 2552451}
+  - {repo: core, arm: fresh_prims, scenario: spawn_diff_model, gc_off: 242405, gc_off_held_out: 233293, gc_on: 272653, gc_on_held_out: 286253}
+  - {repo: core, arm: fresh_prims, scenario: spawn_diff_model_500, gc_off: 5779974, gc_off_held_out: 6348800, gc_on: 6156554, gc_on_held_out: 7716218}
+  - {repo: core, arm: fresh_prims, scenario: spawn_dup_model, gc_off: 54080, gc_off_held_out: 60547, gc_on: 65396, gc_on_held_out: 79684}
+  - {repo: core, arm: full_layout, scenario: branch_switch, gc_off: 41754003, gc_off_held_out: 40712946, gc_on: 48631278, gc_on_held_out: 48696971}
+  - {repo: core, arm: full_layout, scenario: embrace_cell_edit, gc_off: 111163485, gc_off_held_out: 113208604, gc_on: 127046039, gc_on_held_out: 134162024}
+  - {repo: core, arm: full_layout, scenario: embrace_hover, gc_off: 29018744, gc_off_held_out: 31194831, gc_on: 32767982, gc_on_held_out: 34995426}
+  - {repo: core, arm: full_layout, scenario: embrace_scroll, gc_off: 45131323, gc_off_held_out: 47500991, gc_on: 52782459, gc_on_held_out: 53571524}
+  - {repo: core, arm: full_layout, scenario: embrace_typing, gc_off: 50231120, gc_off_held_out: 54283460, gc_on: 56082647, gc_on_held_out: 60885565}
+  - {repo: core, arm: full_layout, scenario: spawn_diff_frame, gc_off: 2913002, gc_off_held_out: 2447433, gc_on: 3252944, gc_on_held_out: 2920002}
+  - {repo: core, arm: full_layout, scenario: spawn_diff_model, gc_off: 244538, gc_off_held_out: 233294, gc_on: 277449, gc_on_held_out: 286254}
+  - {repo: core, arm: full_layout, scenario: spawn_diff_model_500, gc_off: 5811218, gc_off_held_out: 6348339, gc_on: 6188578, gc_on_held_out: 7715781}
+  - {repo: core, arm: full_layout, scenario: spawn_dup_model, gc_off: 54361, gc_off_held_out: 60545, gc_on: 66088, gc_on_held_out: 79682}
+  - {repo: core, arm: full_repaint, scenario: branch_switch, gc_off: 39803474, gc_off_held_out: 38684879, gc_on: 47307938, gc_on_held_out: 46411622}
+  - {repo: core, arm: full_repaint, scenario: embrace_cell_edit, gc_off: 99309755, gc_off_held_out: 98272700, gc_on: 115783205, gc_on_held_out: 117393228}
+  - {repo: core, arm: full_repaint, scenario: embrace_hover, gc_off: 8378752, gc_off_held_out: 7428489, gc_on: 13993410, gc_on_held_out: 8300025}
+  - {repo: core, arm: full_repaint, scenario: embrace_scroll, gc_off: 29818582, gc_off_held_out: 29487957, gc_on: 38576742, gc_on_held_out: 33411824}
+  - {repo: core, arm: full_repaint, scenario: embrace_typing, gc_off: 14776652, gc_off_held_out: 13127661, gc_on: 24624432, gc_on_held_out: 14670105}
+  - {repo: core, arm: full_repaint, scenario: spawn_diff_frame, gc_off: 2886316, gc_off_held_out: 2385990, gc_on: 3484258, gc_on_held_out: 2852308}
+  - {repo: core, arm: full_repaint, scenario: spawn_diff_model, gc_off: 246411, gc_off_held_out: 233293, gc_on: 276357, gc_on_held_out: 286253}
+  - {repo: core, arm: full_repaint, scenario: spawn_diff_model_500, gc_off: 5832494, gc_off_held_out: 6348800, gc_on: 6218983, gc_on_held_out: 7716218}
+  - {repo: core, arm: full_repaint, scenario: spawn_dup_model, gc_off: 54708, gc_off_held_out: 60547, gc_on: 66126, gc_on_held_out: 79684}
+  - {repo: core, arm: immediate, scenario: branch_switch, gc_off: 42977386, gc_off_held_out: 41638789, gc_on: 50424193, gc_on_held_out: 49805697}
+  - {repo: core, arm: immediate, scenario: embrace_cell_edit, gc_off: 118946773, gc_off_held_out: 118048163, gc_on: 139297403, gc_on_held_out: 140144880}
+  - {repo: core, arm: immediate, scenario: embrace_hover, gc_off: 40501703, gc_off_held_out: 39944680, gc_on: 51099300, gc_on_held_out: 45540562}
+  - {repo: core, arm: immediate, scenario: embrace_scroll, gc_off: 54056694, gc_off_held_out: 53218367, gc_on: 64839707, gc_on_held_out: 60752603}
+  - {repo: core, arm: immediate, scenario: embrace_typing, gc_off: 65760716, gc_off_held_out: 64650443, gc_on: 79753056, gc_on_held_out: 73786948}
+  - {repo: core, arm: immediate, scenario: spawn_diff_frame, gc_off: 3351495, gc_off_held_out: 2775196, gc_on: 3958865, gc_on_held_out: 3303104}
+  - {repo: core, arm: immediate, scenario: spawn_diff_model, gc_off: 245562, gc_off_held_out: 233294, gc_on: 275674, gc_on_held_out: 286254}
+  - {repo: core, arm: immediate, scenario: spawn_diff_model_500, gc_off: 5866466, gc_off_held_out: 6348339, gc_on: 6220598, gc_on_held_out: 7715781}
+  - {repo: core, arm: immediate, scenario: spawn_dup_model, gc_off: 54089, gc_off_held_out: 60545, gc_on: 65441, gc_on_held_out: 79682}
+  - {repo: core, arm: pixels, scenario: branch_switch, gc_off: 39935681, gc_off_held_out: 39121830, gc_on: 47535466, gc_on_held_out: 46944571}
+  - {repo: core, arm: pixels, scenario: embrace_cell_edit, gc_off: 101528257, gc_off_held_out: 100146842, gc_on: 118640501, gc_on_held_out: 119862038}
+  - {repo: core, arm: pixels, scenario: embrace_hover, gc_off: 13137589, gc_off_held_out: 11954526, gc_on: 20272067, gc_on_held_out: 13888295}
+  - {repo: core, arm: pixels, scenario: embrace_scroll, gc_off: 31968368, gc_off_held_out: 31132979, gc_on: 41083519, gc_on_held_out: 35789867}
+  - {repo: core, arm: pixels, scenario: embrace_typing, gc_off: 18781885, gc_off_held_out: 16395145, gc_on: 31405289, gc_on_held_out: 19200837}
+  - {repo: core, arm: pixels, scenario: spawn_diff_frame, gc_off: 2979146, gc_off_held_out: 2463758, gc_on: 3594292, gc_on_held_out: 2950545}
+  - {repo: core, arm: pixels, scenario: spawn_diff_model, gc_off: 244910, gc_off_held_out: 233293, gc_on: 274349, gc_on_held_out: 286253}
+  - {repo: core, arm: pixels, scenario: spawn_diff_model_500, gc_off: 5838269, gc_off_held_out: 6348800, gc_on: 6176097, gc_on_held_out: 7716218}
+  - {repo: core, arm: pixels, scenario: spawn_dup_model, gc_off: 54445, gc_off_held_out: 60547, gc_on: 65823, gc_on_held_out: 79684}
+  - {repo: cui, arm: default, scenario: column_drag, gc_off: 9579772, gc_off_held_out: 10704153, gc_on: 10573169, gc_on_held_out: 11760169}
+  - {repo: cui, arm: default, scenario: dsl_scroll_view_2000_rebuild, gc_off: 18502670, gc_off_held_out: 20056849, gc_on: 19237951, gc_on_held_out: 21761008}
+  - {repo: cui, arm: default, scenario: kept_list_readd_in_order, gc_off: 24761597, gc_off_held_out: 21593758, gc_on: 26033926, gc_on_held_out: 23630586}
+  - {repo: cui, arm: default, scenario: kept_list_readd_reversed, gc_off: 25492409, gc_off_held_out: 22105305, gc_on: 26799877, gc_on_held_out: 24118240}
+  - {repo: cui, arm: default, scenario: kept_list_readd_shuffled, gc_off: 64936745, gc_off_held_out: 68823562, gc_on: 66853360, gc_on_held_out: 72912969}
+  - {repo: cui, arm: default, scenario: matrix_wheel, gc_off: 6313279, gc_off_held_out: 7511081, gc_on: 6717987, gc_on_held_out: 8190030}
+  - {repo: cui, arm: default, scenario: panel_drag, gc_off: 57471, gc_off_held_out: 63466, gc_on: 59589, gc_on_held_out: 75610}
+  - {repo: cui, arm: default, scenario: pin_drag, gc_off: 10558479, gc_off_held_out: 11524978, gc_on: 11839057, gc_on_held_out: 13217069}
+  - {repo: cui, arm: default, scenario: popup_open_close, gc_off: 71026, gc_off_held_out: 80502, gc_on: 92043, gc_on_held_out: 91942}
+  - {repo: cui, arm: default, scenario: rebuild_bottom_up, gc_off: 134738214, gc_off_held_out: 110139705, gc_on: 157396779, gc_on_held_out: 130540400}
+  - {repo: cui, arm: default, scenario: rebuild_top_down, gc_off: 136382999, gc_off_held_out: 109251838, gc_on: 159602863, gc_on_held_out: 129765100}
+  - {repo: cui, arm: default, scenario: second_build_tree, gc_off: 131256795, gc_off_held_out: 110743997, gc_on: 152500222, gc_on_held_out: 130874743}
+  - {repo: cui, arm: default, scenario: thumb_drag, gc_off: 15646074, gc_off_held_out: 16804647, gc_on: 17401908, gc_on_held_out: 18988315}
+  - {repo: cui, arm: default, scenario: typing_autosize, gc_off: 13299957, gc_off_held_out: 14036516, gc_on: 15679875, gc_on_held_out: 15043127}
+  - {repo: cui, arm: fresh_prims, scenario: column_drag, gc_off: 15478431, gc_off_held_out: 15944541, gc_on: 17525602, gc_on_held_out: 19706237}
+  - {repo: cui, arm: fresh_prims, scenario: dsl_scroll_view_2000_rebuild, gc_off: 18591035, gc_off_held_out: 20057235, gc_on: 19329888, gc_on_held_out: 21761394}
+  - {repo: cui, arm: fresh_prims, scenario: kept_list_readd_in_order, gc_off: 24519281, gc_off_held_out: 21600860, gc_on: 25813642, gc_on_held_out: 23639783}
+  - {repo: cui, arm: fresh_prims, scenario: kept_list_readd_reversed, gc_off: 24930845, gc_off_held_out: 22040944, gc_on: 26334717, gc_on_held_out: 24058848}
+  - {repo: cui, arm: fresh_prims, scenario: kept_list_readd_shuffled, gc_off: 57344083, gc_off_held_out: 68811763, gc_on: 59447292, gc_on_held_out: 72902290}
+  - {repo: cui, arm: fresh_prims, scenario: matrix_wheel, gc_off: 7367645, gc_off_held_out: 8625595, gc_on: 7936589, gc_on_held_out: 9590888}
+  - {repo: cui, arm: fresh_prims, scenario: panel_drag, gc_off: 63376, gc_off_held_out: 69856, gc_on: 65617, gc_on_held_out: 83452}
+  - {repo: cui, arm: fresh_prims, scenario: pin_drag, gc_off: 17135377, gc_off_held_out: 17284033, gc_on: 19589934, gc_on_held_out: 22050160}
+  - {repo: cui, arm: fresh_prims, scenario: popup_open_close, gc_off: 82558, gc_off_held_out: 92116, gc_on: 106251, gc_on_held_out: 106325}
+  - {repo: cui, arm: fresh_prims, scenario: rebuild_bottom_up, gc_off: 131929710, gc_off_held_out: 110142485, gc_on: 155037863, gc_on_held_out: 130543126}
+  - {repo: cui, arm: fresh_prims, scenario: rebuild_top_down, gc_off: 132861895, gc_off_held_out: 109441205, gc_on: 156775128, gc_on_held_out: 129951123}
+  - {repo: cui, arm: fresh_prims, scenario: second_build_tree, gc_off: 127686165, gc_off_held_out: 110746605, gc_on: 150439875, gc_on_held_out: 130877293}
+  - {repo: cui, arm: fresh_prims, scenario: thumb_drag, gc_off: 22161780, gc_off_held_out: 22482110, gc_on: 25416973, gc_on_held_out: 27710344}
+  - {repo: cui, arm: fresh_prims, scenario: typing_autosize, gc_off: 22195856, gc_off_held_out: 21113891, gc_on: 29109000, gc_on_held_out: 25959410}
+  - {repo: cui, arm: full_layout, scenario: column_drag, gc_off: 10096966, gc_off_held_out: 11167418, gc_on: 11054721, gc_on_held_out: 12235892}
+  - {repo: cui, arm: full_layout, scenario: dsl_scroll_view_2000_rebuild, gc_off: 18610074, gc_off_held_out: 20061276, gc_on: 19233354, gc_on_held_out: 21765424}
+  - {repo: cui, arm: full_layout, scenario: kept_list_readd_in_order, gc_off: 29647909, gc_off_held_out: 25769130, gc_on: 31259325, gc_on_held_out: 28316237}
+  - {repo: cui, arm: full_layout, scenario: kept_list_readd_reversed, gc_off: 29748767, gc_off_held_out: 26265375, gc_on: 31433008, gc_on_held_out: 28787928}
+  - {repo: cui, arm: full_layout, scenario: kept_list_readd_shuffled, gc_off: 63427981, gc_off_held_out: 72996394, gc_on: 65719248, gc_on_held_out: 77650327}
+  - {repo: cui, arm: full_layout, scenario: matrix_wheel, gc_off: 6654692, gc_off_held_out: 7595553, gc_on: 7080151, gc_on_held_out: 8276608}
+  - {repo: cui, arm: full_layout, scenario: panel_drag, gc_off: 268747, gc_off_held_out: 283774, gc_on: 280183, gc_on_held_out: 322029}
+  - {repo: cui, arm: full_layout, scenario: pin_drag, gc_off: 10854064, gc_off_held_out: 11814956, gc_on: 12079596, gc_on_held_out: 13523562}
+  - {repo: cui, arm: full_layout, scenario: popup_open_close, gc_off: 111577, gc_off_held_out: 124825, gc_on: 136234, gc_on_held_out: 140929}
+  - {repo: cui, arm: full_layout, scenario: rebuild_bottom_up, gc_off: 135559259, gc_off_held_out: 110102164, gc_on: 158780563, gc_on_held_out: 130503582}
+  - {repo: cui, arm: full_layout, scenario: rebuild_top_down, gc_off: 137176664, gc_off_held_out: 109200956, gc_on: 159386547, gc_on_held_out: 129715116}
+  - {repo: cui, arm: full_layout, scenario: second_build_tree, gc_off: 130938832, gc_off_held_out: 110698019, gc_on: 152795114, gc_on_held_out: 130829783}
+  - {repo: cui, arm: full_layout, scenario: thumb_drag, gc_off: 16125408, gc_off_held_out: 17325366, gc_on: 18057679, gc_on_held_out: 19525977}
+  - {repo: cui, arm: full_layout, scenario: typing_autosize, gc_off: 15648951, gc_off_held_out: 16265565, gc_on: 18738502, gc_on_held_out: 17491455}
+  - {repo: cui, arm: full_repaint, scenario: column_drag, gc_off: 14211738, gc_off_held_out: 15041101, gc_on: 17144979, gc_on_held_out: 16456023}
+  - {repo: cui, arm: full_repaint, scenario: dsl_scroll_view_2000_rebuild, gc_off: 18691413, gc_off_held_out: 20069291, gc_on: 19485936, gc_on_held_out: 21777078}
+  - {repo: cui, arm: full_repaint, scenario: kept_list_readd_in_order, gc_off: 25192288, gc_off_held_out: 21666989, gc_on: 26359353, gc_on_held_out: 23705849}
+  - {repo: cui, arm: full_repaint, scenario: kept_list_readd_reversed, gc_off: 25727517, gc_off_held_out: 22192309, gc_on: 27066554, gc_on_held_out: 24200805}
+  - {repo: cui, arm: full_repaint, scenario: kept_list_readd_shuffled, gc_off: 66058665, gc_off_held_out: 68867673, gc_on: 67377737, gc_on_held_out: 72957264}
+  - {repo: cui, arm: full_repaint, scenario: matrix_wheel, gc_off: 9184097, gc_off_held_out: 10291346, gc_on: 11249138, gc_on_held_out: 11272163}
+  - {repo: cui, arm: full_repaint, scenario: panel_drag, gc_off: 353520, gc_off_held_out: 359092, gc_on: 510292, gc_on_held_out: 393319}
+  - {repo: cui, arm: full_repaint, scenario: pin_drag, gc_off: 14024893, gc_off_held_out: 14895776, gc_on: 16891458, gc_on_held_out: 16278671}
+  - {repo: cui, arm: full_repaint, scenario: popup_open_close, gc_off: 112331, gc_off_held_out: 124412, gc_on: 160193, gc_on_held_out: 139004}
+  - {repo: cui, arm: full_repaint, scenario: rebuild_bottom_up, gc_off: 135796957, gc_off_held_out: 109139345, gc_on: 158858508, gc_on_held_out: 129453113}
+  - {repo: cui, arm: full_repaint, scenario: rebuild_top_down, gc_off: 137457365, gc_off_held_out: 108243378, gc_on: 160433300, gc_on_held_out: 128669240}
+  - {repo: cui, arm: full_repaint, scenario: second_build_tree, gc_off: 131411015, gc_off_held_out: 110952321, gc_on: 154542067, gc_on_held_out: 131078454}
+  - {repo: cui, arm: full_repaint, scenario: thumb_drag, gc_off: 21197495, gc_off_held_out: 21700842, gc_on: 25946476, gc_on_held_out: 24231936}
+  - {repo: cui, arm: full_repaint, scenario: typing_autosize, gc_off: 17649359, gc_off_held_out: 18286596, gc_on: 21540176, gc_on_held_out: 19526729}
+  - {repo: cui, arm: immediate, scenario: column_drag, gc_off: 20903645, gc_off_held_out: 20851717, gc_on: 27483225, gc_on_held_out: 25255192}
+  - {repo: cui, arm: immediate, scenario: dsl_scroll_view_2000_rebuild, gc_off: 18553262, gc_off_held_out: 20061239, gc_on: 19307760, gc_on_held_out: 21769046}
+  - {repo: cui, arm: immediate, scenario: kept_list_readd_in_order, gc_off: 29056959, gc_off_held_out: 25922772, gc_on: 30711873, gc_on_held_out: 28471129}
+  - {repo: cui, arm: immediate, scenario: kept_list_readd_reversed, gc_off: 29427234, gc_off_held_out: 26343611, gc_on: 31250353, gc_on_held_out: 28864458}
+  - {repo: cui, arm: immediate, scenario: kept_list_readd_shuffled, gc_off: 62821172, gc_off_held_out: 73089032, gc_on: 64631786, gc_on_held_out: 77746245}
+  - {repo: cui, arm: immediate, scenario: matrix_wheel, gc_off: 10373834, gc_off_held_out: 11477211, gc_on: 13384378, gc_on_held_out: 12760824}
+  - {repo: cui, arm: immediate, scenario: panel_drag, gc_off: 645125, gc_off_held_out: 645337, gc_on: 868053, gc_on_held_out: 724693}
+  - {repo: cui, arm: immediate, scenario: pin_drag, gc_off: 20709419, gc_off_held_out: 20764575, gc_on: 27083208, gc_on_held_out: 25240263}
+  - {repo: cui, arm: immediate, scenario: popup_open_close, gc_off: 164606, gc_off_held_out: 180022, gc_on: 226896, gc_on_held_out: 202061}
+  - {repo: cui, arm: immediate, scenario: rebuild_bottom_up, gc_off: 134084569, gc_off_held_out: 109152191, gc_on: 157608127, gc_on_held_out: 129465712}
+  - {repo: cui, arm: immediate, scenario: rebuild_top_down, gc_off: 135821461, gc_off_held_out: 108214426, gc_on: 158745675, gc_on_held_out: 128640799}
+  - {repo: cui, arm: immediate, scenario: second_build_tree, gc_off: 130541464, gc_off_held_out: 110910251, gc_on: 152020222, gc_on_held_out: 131037315}
+  - {repo: cui, arm: immediate, scenario: thumb_drag, gc_off: 28824077, gc_off_held_out: 28228742, gc_on: 35845295, gc_on_held_out: 34081851}
+  - {repo: cui, arm: immediate, scenario: typing_autosize, gc_off: 28914966, gc_off_held_out: 28183447, gc_on: 37599893, gc_on_held_out: 33827784}
+  - {repo: cui, arm: pixels, scenario: column_drag, gc_off: 20539423, gc_off_held_out: 20634806, gc_on: 26934921, gc_on_held_out: 25033276}
+  - {repo: cui, arm: pixels, scenario: dsl_scroll_view_2000_rebuild, gc_off: 18543308, gc_off_held_out: 20069330, gc_on: 19339934, gc_on_held_out: 21777117}
+  - {repo: cui, arm: pixels, scenario: kept_list_readd_in_order, gc_off: 25232129, gc_off_held_out: 21737564, gc_on: 26494438, gc_on_held_out: 23776028}
+  - {repo: cui, arm: pixels, scenario: kept_list_readd_reversed, gc_off: 25879613, gc_off_held_out: 22199094, gc_on: 27190224, gc_on_held_out: 24209700}
+  - {repo: cui, arm: pixels, scenario: kept_list_readd_shuffled, gc_off: 58840613, gc_off_held_out: 68876709, gc_on: 60493567, gc_on_held_out: 72968102}
+  - {repo: cui, arm: pixels, scenario: matrix_wheel, gc_off: 10257509, gc_off_held_out: 11431022, gc_on: 13259174, gc_on_held_out: 12713168}
+  - {repo: cui, arm: pixels, scenario: panel_drag, gc_off: 422075, gc_off_held_out: 425599, gc_on: 640273, gc_on_held_out: 478818}
+  - {repo: cui, arm: pixels, scenario: pin_drag, gc_off: 20335395, gc_off_held_out: 20512341, gc_on: 26625111, gc_on_held_out: 24984337}
+  - {repo: cui, arm: pixels, scenario: popup_open_close, gc_off: 123006, gc_off_held_out: 135807, gc_on: 171650, gc_on_held_out: 153177}
+  - {repo: cui, arm: pixels, scenario: rebuild_bottom_up, gc_off: 135318142, gc_off_held_out: 109143249, gc_on: 158531648, gc_on_held_out: 129456942}
+  - {repo: cui, arm: pixels, scenario: rebuild_top_down, gc_off: 137848661, gc_off_held_out: 108247281, gc_on: 160560815, gc_on_held_out: 128673073}
+  - {repo: cui, arm: pixels, scenario: second_build_tree, gc_off: 132350647, gc_off_held_out: 110956229, gc_on: 154757358, gc_on_held_out: 131082275}
+  - {repo: cui, arm: pixels, scenario: thumb_drag, gc_off: 28292895, gc_off_held_out: 27827629, gc_on: 35377965, gc_on_held_out: 33662819}
+  - {repo: cui, arm: pixels, scenario: typing_autosize, gc_off: 26776530, gc_off_held_out: 26010123, gc_on: 35502659, gc_on_held_out: 31439208}
+gpu:  # GPU CALIBRATION - NOT A GATE (docs/perf/README.md, "Calibration", GPU SIDE)
+  signature:
+    date: "2026-11-05"
+    measured: "20:37:34 - 21:07:52 CET (the last timed run ended 21:07:52)"
+    gpu: "NVIDIA GeForce RTX 3060/PCIe/SSE2"
+    driver: "NVIDIA 580.196.07 (proprietary; not Mesa)"
+    gl: "OpenGL 4.6.0 NVIDIA 580.196.07, vendor NVIDIA Corporation, GLX (SFML 3.0.0 / CSFML 3.0.0-rc.3)"
+    display_server: "GNOME Wayland session (seat0, session 3), the window through Xwayland :0"
+    resolution: "desktop 2560x1440x24; windows 1200x800 (crymble-ui), 1400x1000 (embrace)"
+    machine: "host secret (the CPU signature above), Ubuntu 26.04.1, Linux 7.0.0-42-generic"
+    compiler: "Crystal 1.22.2 / LLVM 22.1.3 (the snap; --release)"
+    libraries: "crymble-ui 1261fb90, embrace 686127db"
+  method:
+    renderer: "the scenarios' own code on an SFMLRenderer subclass (temp/calib/gpu.cr; input through the loop's MouseDispatch / KeyboardDispatch), framerate_limit 0, vsync off, the embedded font"
+    gpu_time: "gpu_busy = sum over every SFML clear / draw and the window's display of (GL_TIMESTAMP after - GL_TIMESTAMP before), read after glFinish; GL_TIME_ELAPSED around the frame and a glFinish-bracketed wall time beside it; 0 GL errors, all queries in the window's context"
+    why_not_time_elapsed: "it counts the GPU's idle waits for the CPU: a 5 ms CPU spin after a glFlush mid-frame adds 5 ms to it (panel_drag 0.077 -> 5.10 ms, matrix_wheel 0.43 -> 5.19) and nothing to gpu_busy (0.036 / 0.308 ms both)"
+    runs: "156 (round 1: 20 scenarios with frames x 6 builds; round 2: 36, cut by the deadline); >= 1 s and >= 3 cycles each after 2 warm-up cycles; idle-gated outside the lock (>= 97 % / 2 s, load1 < 0.5), cpu-lock -x, lock state and idle re-checked inside; 6 reruns; load1 <= 0.49 at start, idle >= 0.975; other cores busy beyond the run's own 0.32 - 0.89 (the compositor / Xwayland presenting the window: every run; limit 1.0); round spread of the mean busy median 0.4 %, max 2.1 %"
+    fit: "frame classes (within a run the frames with one ledger vector, their median gpu_busy), default build only (the arms do not act on the real backend's GPU); NNLS on relative error, held out by scenario, 500 bootstrap resamples over scenarios"
+  findings:
+    arms_inert_on_sfml: "full_repaint / pixels / immediate plant their damage in Testing::TestRenderer#render_frame only (src/testing/scorecard_plants.cr): on SFMLRenderer the ledger is identical to the default build in every scenario; fresh_prims / full_layout move CPU only. GPU per frame across the 6 builds within 2 %, except glyph re-rasterisation under fresh_prims (typing_autosize +19 %, rebuild_top_down +40 %)"
+    spawn_diff_frame: "its cycle does not return to its start state on the real backend (965 of 965 cycles): its frames are measured, its scenario check fails"
+    frames_differ: "embrace's scenarios render 3.7 - 5.5x the headless frames a cycle on SFMLRenderer (cell_edit 70 vs 16, typing 146 vs 38, branch_switch 22 vs 4, spawn_diff_frame 22 vs 4); typing_autosize draws 3,828-draw frames (SFML font metrics): per cycle the two backends are not the same work"
+    uncounted: "glyph-atlas uploads (a text whose glyphs SFML rasterises inside the draw call) - no ledger counter; the kept-list re-adds: 6 draws, 5 glyphs, 1.4 Mpx in 0.51 - 0.57 ms where dsl_scroll_view's 11 draws, 2.6 Mpx take 0.08 ms"
+  models:
+    reduced:
+      points: 252
+      scenarios: 20
+      frame: {value: 2.09e+04, ci95: [1.194e+04, 7.079e+04], identified: true}
+      draw_calls: {value: 858.6, ci95: [781.9, 1182], identified: true}
+      pixels: {value: 0.007925, ci95: [0.002216, 0.009741], identified: true}
+      target_switches: {value: 6220, ci95: [0, 9730], identified: false}
+      r2: 0.4033
+      r2_log: 0.8487
+      r2_held_out: 0.3782
+      median_abs_residual: 0.052
+      median_abs_residual_held_out: 0.068
+      max_abs_residual_held_out: 0.895
+      condition: 7
+    full_ledger:
+      points: 252
+      scenarios: 20
+      frame: {value: 1.956e+04, ci95: [4364, 7.088e+04], identified: true}
+      draw_calls: {value: 452.7, ci95: [0, 833.1], identified: false}
+      vertices: {value: 15.26, ci95: [0, 47.03], identified: false}
+      glyph_quads: {value: 0, ci95: [0, 394.5], identified: false}
+      fill_px: {value: 0.00937, ci95: [0, 0.0111], identified: false}
+      clear_px: {value: 0.008796, ci95: [0, 0.0301], identified: false}
+      target_switches: {value: 6156, ci95: [0, 1.095e+04], identified: false}
+      texture_switches: {value: 0, ci95: [0, 1954], identified: false}
+      blend_switches: {value: 0, ci95: [0, 1.228e+04], identified: false}
+      clip_changes: {value: 361.6, ci95: [0, 1174], identified: false}
+      blit_pixels: {value: 0, ci95: [0, 0.005446], identified: false}
+      move_pixels: {value: 0, ci95: [0, 0.01772], identified: false}
+      r2: 0.4290
+      r2_log: 0.8759
+      r2_held_out: 0.3849
+      median_abs_residual: 0.033
+      median_abs_residual_held_out: 0.051
+      max_abs_residual_held_out: 1.417
+      condition: 913
+      collinear: ["glyph_quads ~ clip_changes r 0.988", "vertices ~ clip_changes r 0.983", "blit_pixels ~ move_pixels r 0.982", "vertices ~ glyph_quads r 0.946", "draw_calls ~ vertices r 0.932", "fill_px ~ blend_switches r 0.919"]
+    reduced_per_run:
+      points: 20
+      scenarios: 20
+      frame: {value: 2.179e+04, ci95: [1.42e+04, 9.539e+04], identified: true}
+      draw_calls: {value: 1119, ci95: [793.3, 1855], identified: true}
+      pixels: {value: 0.006079, ci95: [0, 0.008315], identified: false}
+      target_switches: {value: 1.051e+04, ci95: [0, 2.364e+04], identified: false}
+      r2: 0.4788
+      r2_log: 0.7044
+      r2_held_out: 0.4294
+      median_abs_residual: 0.248
+      median_abs_residual_held_out: 0.394
+      max_abs_residual_held_out: 1.431
+      condition: 3
+  units: {frame: ns a frame, draw_calls: ns a draw, pixels: ns a pixel (fill_px + clear_px), fill_px: ns a pixel, clear_px: ns a pixel, blit_pixels: ns a pixel, move_pixels: ns a pixel, others: ns each}
+  scenarios:  # default build; ms a cycle unless named; cpu_headless = the CPU calibration above (gc on); cpu_sfml = the frame thread on SFMLRenderer (SFML, the driver's CPU and the timestamp queries included)
+    branch_switch:
+      repo: core
+      frames_per_cycle: {headless: 4, sfml: 22.0}
+      cpu_headless_ms: 45.771
+      cpu_sfml_ms: 38.773
+      gpu_busy_ms: 4.512
+      frame_ms_headless_cpu_plus_gpu: 50.283
+      gpu_busy_ms_a_frame: 0.2051
+      gpu_elapsed_ms_a_frame: 0.2789
+      fitted_ms_a_frame_run_model: 0.1990
+      held_out_residual: -0.034
+      gpu_ms_a_frame_by_build: {default: 0.2051, full_repaint: 0.2058, fresh_prims: 0.2068, full_layout: 0.2064, pixels: 0.2058, immediate: 0.2065}
+      ledger_a_frame: {draw_calls: 90.5, vertices: 538.9, glyph_quads: 19.6, fill_px: 10227525.8, clear_px: 1472596.9, target_switches: 0.5, texture_switches: 30.4, blend_switches: 6.0, clip_changes: 30.0, blit_pixels: 0.0, move_pixels: 0.0}
+    embrace_cell_edit:
+      repo: core
+      frames_per_cycle: {headless: 16, sfml: 70.0}
+      cpu_headless_ms: 107.893
+      cpu_sfml_ms: 17.873
+      gpu_busy_ms: 10.945
+      frame_ms_headless_cpu_plus_gpu: 118.838
+      gpu_busy_ms_a_frame: 0.1564
+      gpu_elapsed_ms_a_frame: 0.1946
+      fitted_ms_a_frame_run_model: 0.1431
+      held_out_residual: -0.109
+      gpu_ms_a_frame_by_build: {default: 0.1564, full_repaint: 0.1555, fresh_prims: 0.1553, full_layout: 0.1557, pixels: 0.1556, immediate: 0.1561}
+      ledger_a_frame: {draw_calls: 43.6, vertices: 195.4, glyph_quads: 0.1, fill_px: 10211203.6, clear_px: 1423009.6, target_switches: 0.2, texture_switches: 30.1, blend_switches: 6.0, clip_changes: 0.6, blit_pixels: 0.0, move_pixels: 0.0}
+    embrace_hover:
+      repo: core
+      frames_per_cycle: {headless: 22, sfml: 22.0}
+      cpu_headless_ms: 1.982
+      cpu_sfml_ms: 7.832
+      gpu_busy_ms: 3.486
+      frame_ms_headless_cpu_plus_gpu: 5.468
+      gpu_busy_ms_a_frame: 0.1584
+      gpu_elapsed_ms_a_frame: 0.1961
+      fitted_ms_a_frame_run_model: 0.1475
+      held_out_residual: -0.087
+      gpu_ms_a_frame_by_build: {default: 0.1584, full_repaint: 0.1554, fresh_prims: 0.1582, full_layout: 0.1589, pixels: 0.1569, immediate: 0.1589}
+      ledger_a_frame: {draw_calls: 44.1, vertices: 197.7, glyph_quads: 0.4, fill_px: 10218097.9, clear_px: 1409545.5, target_switches: 0.5, texture_switches: 30.3, blend_switches: 6.0, clip_changes: 1.1, blit_pixels: 0.0, move_pixels: 0.0}
+    embrace_scroll:
+      repo: core
+      frames_per_cycle: {headless: 22, sfml: 22.0}
+      cpu_headless_ms: 27.069
+      cpu_sfml_ms: 36.005
+      gpu_busy_ms: 6.736
+      frame_ms_headless_cpu_plus_gpu: 33.805
+      gpu_busy_ms_a_frame: 0.3062
+      gpu_elapsed_ms_a_frame: 0.4398
+      fitted_ms_a_frame_run_model: 0.3564
+      held_out_residual: +0.195
+      gpu_ms_a_frame_by_build: {default: 0.3062, full_repaint: 0.3067, fresh_prims: 0.3069, full_layout: 0.3064, pixels: 0.3070, immediate: 0.3073}
+      ledger_a_frame: {draw_calls: 171.1, vertices: 1141.5, glyph_quads: 65.2, fill_px: 11500415.2, clear_px: 1985773.5, target_switches: 5.8, texture_switches: 36.2, blend_switches: 8.8, clip_changes: 67.8, blit_pixels: 2187476.9, move_pixels: 608529.4}
+    embrace_typing:
+      repo: core
+      frames_per_cycle: {headless: 38, sfml: 146.0}
+      cpu_headless_ms: 3.960
+      cpu_sfml_ms: 47.701
+      gpu_busy_ms: 21.642
+      frame_ms_headless_cpu_plus_gpu: 25.601
+      gpu_busy_ms_a_frame: 0.1482
+      gpu_elapsed_ms_a_frame: 0.1854
+      fitted_ms_a_frame_run_model: 0.1432
+      held_out_residual: -0.046
+      gpu_ms_a_frame_by_build: {default: 0.1482, full_repaint: 0.1486, fresh_prims: 0.1478, full_layout: 0.1470, pixels: 0.1481, immediate: 0.1468}
+      ledger_a_frame: {draw_calls: 43.7, vertices: 198.4, glyph_quads: 0.5, fill_px: 10209082.3, clear_px: 1405653.0, target_switches: 0.2, texture_switches: 30.1, blend_switches: 6.0, clip_changes: 0.5, blit_pixels: 0.0, move_pixels: 0.0}
+    spawn_diff_frame:
+      repo: core
+      frames_per_cycle: {headless: 4, sfml: 22.0}
+      cpu_headless_ms: 2.888
+      cpu_sfml_ms: 2.954
+      gpu_busy_ms: 1.897
+      frame_ms_headless_cpu_plus_gpu: 4.786
+      gpu_busy_ms_a_frame: 0.0862
+      gpu_elapsed_ms_a_frame: 0.1046
+      fitted_ms_a_frame_run_model: 0.0761
+      held_out_residual: -0.142
+      gpu_ms_a_frame_by_build: {default: 0.0862, full_repaint: 0.0869, fresh_prims: 0.0868, full_layout: 0.0890, pixels: 0.0874, immediate: 0.0888}
+      ledger_a_frame: {draw_calls: 17.0, vertices: 72.0, glyph_quads: 0.0, fill_px: 4410538.0, clear_px: 1400000.0, target_switches: 0.0, texture_switches: 12.0, blend_switches: 2.0, clip_changes: 0.0, blit_pixels: 0.0, move_pixels: 0.0}
+    column_drag:
+      repo: cui
+      frames_per_cycle: {headless: 21, sfml: 21.0}
+      cpu_headless_ms: 10.573
+      cpu_sfml_ms: 65.052
+      gpu_busy_ms: 11.161
+      frame_ms_headless_cpu_plus_gpu: 21.734
+      gpu_busy_ms_a_frame: 0.5315
+      gpu_elapsed_ms_a_frame: 0.9207
+      fitted_ms_a_frame_run_model: 0.6887
+      held_out_residual: +0.410
+      gpu_ms_a_frame_by_build: {default: 0.5315, full_repaint: 0.5316, fresh_prims: 0.5314, full_layout: 0.5323, pixels: 0.5302, immediate: 0.5293}
+      ledger_a_frame: {draw_calls: 510.6, vertices: 5271.0, glyph_quads: 464.3, fill_px: 7999502.5, clear_px: 1127796.2, target_switches: 3.8, texture_switches: 12.8, blend_switches: 3.9, clip_changes: 301.7, blit_pixels: 2522331.4, move_pixels: 958781.0}
+    dsl_scroll_view_2000_rebuild:
+      repo: cui
+      frames_per_cycle: {headless: 2, sfml: 2.0}
+      cpu_headless_ms: 19.238
+      cpu_sfml_ms: 7.714
+      gpu_busy_ms: 0.164
+      frame_ms_headless_cpu_plus_gpu: 19.402
+      gpu_busy_ms_a_frame: 0.0819
+      gpu_elapsed_ms_a_frame: 0.0953
+      fitted_ms_a_frame_run_model: 0.0768
+      held_out_residual: -0.084
+      gpu_ms_a_frame_by_build: {default: 0.0819, full_repaint: 0.0828, fresh_prims: 0.0818, full_layout: 0.0812, pixels: 0.0814, immediate: 0.0853}
+      ledger_a_frame: {draw_calls: 11.0, vertices: 57.0, glyph_quads: 2.5, fill_px: 2608204.0, clear_px: 961584.0, target_switches: 2.0, texture_switches: 4.0, blend_switches: 0.0, clip_changes: 4.0, blit_pixels: 0.0, move_pixels: 0.0}
+    kept_list_readd_in_order:
+      repo: cui
+      frames_per_cycle: {headless: 2, sfml: 2.0}
+      cpu_headless_ms: 26.034
+      cpu_sfml_ms: 30.713
+      gpu_busy_ms: 1.131
+      frame_ms_headless_cpu_plus_gpu: 27.165
+      gpu_busy_ms_a_frame: 0.5655
+      gpu_elapsed_ms_a_frame: 0.5752
+      fitted_ms_a_frame_run_model: 0.0641
+      held_out_residual: -0.892
+      gpu_ms_a_frame_by_build: {default: 0.5655, full_repaint: 0.5501, fresh_prims: 0.5748, full_layout: 0.5667, pixels: 0.5569, immediate: 0.5764}
+      ledger_a_frame: {draw_calls: 6.0, vertices: 42.0, glyph_quads: 5.0, fill_px: 1431024.0, clear_px: 960768.0, target_switches: 2.0, texture_switches: 4.0, blend_switches: 0.0, clip_changes: 4.0, blit_pixels: 0.0, move_pixels: 0.0}
+    kept_list_readd_reversed:
+      repo: cui
+      frames_per_cycle: {headless: 2, sfml: 2.0}
+      cpu_headless_ms: 26.800
+      cpu_sfml_ms: 31.536
+      gpu_busy_ms: 1.017
+      frame_ms_headless_cpu_plus_gpu: 27.816
+      gpu_busy_ms_a_frame: 0.5083
+      gpu_elapsed_ms_a_frame: 0.5404
+      fitted_ms_a_frame_run_model: 0.1061
+      held_out_residual: -0.801
+      gpu_ms_a_frame_by_build: {default: 0.5083, full_repaint: 0.4996, fresh_prims: 0.5018, full_layout: 0.4879, pixels: 0.4972, immediate: 0.5164}
+      ledger_a_frame: {draw_calls: 34.0, vertices: 696.0, glyph_quads: 114.0, fill_px: 1441074.0, clear_px: 979668.0, target_switches: 3.0, texture_switches: 4.0, blend_switches: 0.0, clip_changes: 60.0, blit_pixels: 0.0, move_pixels: 0.0}
+    kept_list_readd_shuffled:
+      repo: cui
+      frames_per_cycle: {headless: 2, sfml: 2.0}
+      cpu_headless_ms: 66.853
+      cpu_sfml_ms: 38.932
+      gpu_busy_ms: 1.118
+      frame_ms_headless_cpu_plus_gpu: 67.972
+      gpu_busy_ms_a_frame: 0.5591
+      gpu_elapsed_ms_a_frame: 0.5899
+      fitted_ms_a_frame_run_model: 0.1050
+      held_out_residual: -0.821
+      gpu_ms_a_frame_by_build: {default: 0.5591, full_repaint: 0.5301, fresh_prims: 0.5573, full_layout: 0.5631, pixels: 0.5546, immediate: 0.5617}
+      ledger_a_frame: {draw_calls: 33.0, vertices: 660.0, glyph_quads: 108.0, fill_px: 1440524.0, clear_px: 978532.0, target_switches: 3.0, texture_switches: 4.0, blend_switches: 0.0, clip_changes: 58.0, blit_pixels: 0.0, move_pixels: 0.0}
+    matrix_wheel:
+      repo: cui
+      frames_per_cycle: {headless: 20, sfml: 20.0}
+      cpu_headless_ms: 6.718
+      cpu_sfml_ms: 24.468
+      gpu_busy_ms: 5.206
+      frame_ms_headless_cpu_plus_gpu: 11.924
+      gpu_busy_ms_a_frame: 0.2603
+      gpu_elapsed_ms_a_frame: 0.3589
+      fitted_ms_a_frame_run_model: 0.2880
+      held_out_residual: +0.137
+      gpu_ms_a_frame_by_build: {default: 0.2603, full_repaint: 0.2596, fresh_prims: 0.2610, full_layout: 0.2593, pixels: 0.2604, immediate: 0.2606}
+      ledger_a_frame: {draw_calls: 120.4, vertices: 1495.3, glyph_quads: 200.3, fill_px: 8355768.0, clear_px: 2202467.2, target_switches: 6.4, texture_switches: 14.8, blend_switches: 5.1, clip_changes: 67.4, blit_pixels: 4389998.4, move_pixels: 1317963.2}
+    panel_drag:
+      repo: cui
+      frames_per_cycle: {headless: 21, sfml: 21.0}
+      cpu_headless_ms: 0.059
+      cpu_sfml_ms: 1.324
+      gpu_busy_ms: 0.731
+      frame_ms_headless_cpu_plus_gpu: 0.790
+      gpu_busy_ms_a_frame: 0.0348
+      gpu_elapsed_ms_a_frame: 0.0470
+      fitted_ms_a_frame_run_model: 0.0419
+      held_out_residual: +1.431
+      gpu_ms_a_frame_by_build: {default: 0.0348, full_repaint: 0.0347, fresh_prims: 0.0348, full_layout: 0.0348, pixels: 0.0348, immediate: 0.0347}
+      ledger_a_frame: {draw_calls: 7.0, vertices: 32.0, glyph_quads: 0.0, fill_px: 1054840.0, clear_px: 960000.0, target_switches: 0.0, texture_switches: 2.0, blend_switches: 0.0, clip_changes: 0.0, blit_pixels: 0.0, move_pixels: 0.0}
+    pin_drag:
+      repo: cui
+      frames_per_cycle: {headless: 21, sfml: 21.0}
+      cpu_headless_ms: 11.840
+      cpu_sfml_ms: 70.458
+      gpu_busy_ms: 10.488
+      frame_ms_headless_cpu_plus_gpu: 22.327
+      gpu_busy_ms_a_frame: 0.4994
+      gpu_elapsed_ms_a_frame: 0.8417
+      fitted_ms_a_frame_run_model: 0.6515
+      held_out_residual: +0.388
+      gpu_ms_a_frame_by_build: {default: 0.4994, full_repaint: 0.5003, fresh_prims: 0.4992, full_layout: 0.4986, pixels: 0.5019, immediate: 0.5008}
+      ledger_a_frame: {draw_calls: 445.2, vertices: 4175.0, glyph_quads: 338.6, fill_px: 8121120.2, clear_px: 1977036.7, target_switches: 6.7, texture_switches: 14.2, blend_switches: 3.9, clip_changes: 262.6, blit_pixels: 2522331.4, move_pixels: 1053737.1}
+    popup_open_close:
+      repo: cui
+      frames_per_cycle: {headless: 2, sfml: 2.0}
+      cpu_headless_ms: 0.092
+      cpu_sfml_ms: 1.029
+      gpu_busy_ms: 0.170
+      frame_ms_headless_cpu_plus_gpu: 0.262
+      gpu_busy_ms_a_frame: 0.0852
+      gpu_elapsed_ms_a_frame: 0.4469
+      fitted_ms_a_frame_run_model: 0.0862
+      held_out_residual: +0.023
+      gpu_ms_a_frame_by_build: {default: 0.0852, full_repaint: 0.0850, fresh_prims: 0.0916, full_layout: 0.0866, pixels: 0.0880, immediate: 0.0895}
+      ledger_a_frame: {draw_calls: 18.5, vertices: 256.0, glyph_quads: 35.0, fill_px: 1011636.5, clear_px: 998533.5, target_switches: 3.0, texture_switches: 3.5, blend_switches: 0.0, clip_changes: 20.0, blit_pixels: 0.0, move_pixels: 0.0}
+    rebuild_bottom_up:
+      repo: cui
+      frames_per_cycle: {headless: 2, sfml: 2.0}
+      cpu_headless_ms: 157.397
+      cpu_sfml_ms: 166.965
+      gpu_busy_ms: 12.409
+      frame_ms_headless_cpu_plus_gpu: 169.806
+      gpu_busy_ms_a_frame: 6.2045
+      gpu_elapsed_ms_a_frame: 7.6444
+      fitted_ms_a_frame_run_model: 2.1785
+      held_out_residual: -0.675
+      gpu_ms_a_frame_by_build: {default: 6.2045, full_repaint: 6.1220, fresh_prims: 6.1555, full_layout: 6.1202, pixels: 6.1388, immediate: 6.0804}
+      ledger_a_frame: {draw_calls: 1889.5, vertices: 45283.0, glyph_quads: 7546.5, fill_px: 1596064.0, clear_px: 1888256.0, target_switches: 2.0, texture_switches: 2.0, blend_switches: 0.0, clip_changes: 3775.0, blit_pixels: 0.0, move_pixels: 0.0}
+    rebuild_top_down:
+      repo: cui
+      frames_per_cycle: {headless: 2, sfml: 2.0}
+      cpu_headless_ms: 159.603
+      cpu_sfml_ms: 166.573
+      gpu_busy_ms: 12.480
+      frame_ms_headless_cpu_plus_gpu: 172.083
+      gpu_busy_ms_a_frame: 6.2401
+      gpu_elapsed_ms_a_frame: 7.6762
+      fitted_ms_a_frame_run_model: 2.1785
+      held_out_residual: -0.677
+      gpu_ms_a_frame_by_build: {default: 6.2401, full_repaint: 6.1255, fresh_prims: 8.7349, full_layout: 6.2231, pixels: 6.1779, immediate: 6.2038}
+      ledger_a_frame: {draw_calls: 1889.5, vertices: 45283.0, glyph_quads: 7546.5, fill_px: 1596064.0, clear_px: 1888256.0, target_switches: 2.0, texture_switches: 2.0, blend_switches: 0.0, clip_changes: 3775.0, blit_pixels: 0.0, move_pixels: 0.0}
+    second_build_tree:
+      repo: cui
+      frames_per_cycle: {headless: 2, sfml: 2.0}
+      cpu_headless_ms: 152.500
+      cpu_sfml_ms: 173.695
+      gpu_busy_ms: 8.143
+      frame_ms_headless_cpu_plus_gpu: 160.643
+      gpu_busy_ms_a_frame: 4.0714
+      gpu_elapsed_ms_a_frame: 23.9741
+      fitted_ms_a_frame_run_model: 2.1882
+      held_out_residual: -0.508
+      gpu_ms_a_frame_by_build: {default: 4.0714, full_repaint: 3.9393, fresh_prims: 3.9008, full_layout: 4.3346, pixels: 3.9585, immediate: 3.9566}
+      ledger_a_frame: {draw_calls: 1890.5, vertices: 45283.0, glyph_quads: 7546.5, fill_px: 1596064.0, clear_px: 3302400.0, target_switches: 2.0, texture_switches: 2.0, blend_switches: 0.0, clip_changes: 3775.0, blit_pixels: 0.0, move_pixels: 0.0}
+    thumb_drag:
+      repo: cui
+      frames_per_cycle: {headless: 21, sfml: 21.0}
+      cpu_headless_ms: 17.403
+      cpu_sfml_ms: 109.304
+      gpu_busy_ms: 16.777
+      frame_ms_headless_cpu_plus_gpu: 34.180
+      gpu_busy_ms_a_frame: 0.7989
+      gpu_elapsed_ms_a_frame: 1.3825
+      fitted_ms_a_frame_run_model: 1.0336
+      held_out_residual: +0.400
+      gpu_ms_a_frame_by_build: {default: 0.7989, full_repaint: 0.7988, fresh_prims: 0.8013, full_layout: 0.8040, pixels: 0.8024, immediate: 0.8028}
+      ledger_a_frame: {draw_calls: 763.8, vertices: 7715.9, glyph_quads: 675.7, fill_px: 10349124.3, clear_px: 2305048.6, target_switches: 7.6, texture_switches: 17.6, blend_switches: 5.8, clip_changes: 459.8, blit_pixels: 6430851.4, move_pixels: 2193833.4}
+    typing_autosize:
+      repo: cui
+      frames_per_cycle: {headless: 22, sfml: 22.0}
+      cpu_headless_ms: 15.679
+      cpu_sfml_ms: 265.323
+      gpu_busy_ms: 167.556
+      frame_ms_headless_cpu_plus_gpu: 183.235
+      gpu_busy_ms_a_frame: 7.6162
+      gpu_elapsed_ms_a_frame: 9.5615
+      fitted_ms_a_frame_run_model: 2.9918
+      held_out_residual: -0.635
+      gpu_ms_a_frame_by_build: {default: 7.6162, full_repaint: 7.8430, fresh_prims: 9.0287, full_layout: 7.7605, pixels: 8.9514, immediate: 8.9215}
+      ledger_a_frame: {draw_calls: 2553.5, vertices: 28041.5, glyph_quads: 2557.1, fill_px: 6619314.3, clear_px: 3789628.4, target_switches: 4.7, texture_switches: 10.6, blend_switches: 2.0, clip_changes: 1684.5, blit_pixels: 0.0, move_pixels: 0.0}

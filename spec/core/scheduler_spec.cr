@@ -35,6 +35,7 @@ describe CrymbleUI::Scheduler do
         end
     end
 
+    # The spec clock is held (src/core/clock.cr): time passes here only by Clock.advance, so every bound is exact.
     describe "next_wake_time" do
         it "returns nil when no timers scheduled" do
             scheduler = CrymbleUI::Scheduler.new
@@ -44,11 +45,11 @@ describe CrymbleUI::Scheduler do
         it "returns time until next timer" do
             scheduler = CrymbleUI::Scheduler.new
             scheduler.schedule(100.milliseconds) { }
-
-            next_wake = scheduler.next_wake_time
-            next_wake.should_not be_nil
-            next_wake.not_nil!.should be > Time::Span.zero
-            next_wake.not_nil!.should be <= 100.milliseconds
+            scheduler.next_wake_time.should eq(100.milliseconds)
+            CrymbleUI::Clock.advance(30.milliseconds)
+            scheduler.next_wake_time.should eq(70.milliseconds)
+            CrymbleUI::Clock.advance(100.milliseconds)
+            scheduler.next_wake_time.should eq(Time::Span.zero) # overdue: zero, never negative
         end
 
         it "returns soonest timer when multiple scheduled" do
@@ -56,11 +57,7 @@ describe CrymbleUI::Scheduler do
             scheduler.schedule(100.milliseconds) { }
             scheduler.schedule(50.milliseconds) { }
             scheduler.schedule(150.milliseconds) { }
-
-            next_wake = scheduler.next_wake_time
-            next_wake.should_not be_nil
-            # Should be time until the 50ms timer
-            next_wake.not_nil!.should be <= 50.milliseconds
+            scheduler.next_wake_time.should eq(50.milliseconds)
         end
     end
 
@@ -68,30 +65,20 @@ describe CrymbleUI::Scheduler do
         it "fires timer after delay" do
             scheduler = CrymbleUI::Scheduler.new
             fired = false
+            scheduler.schedule(10.milliseconds) { fired = true }
 
-            scheduler.schedule(10.milliseconds) {
-                fired = true
-            }
-
-            # Wait for timer to expire
-            sleep(15.milliseconds)
-
-            count = scheduler.run_expired_timers
-            count.should eq(1)
+            CrymbleUI::Clock.advance(10.milliseconds) # due exactly now
+            scheduler.run_expired_timers.should eq(1)
             fired.should be_true
         end
 
         it "does not fire timer before delay" do
             scheduler = CrymbleUI::Scheduler.new
             fired = false
+            scheduler.schedule(50.milliseconds) { fired = true }
 
-            scheduler.schedule(50.milliseconds) {
-                fired = true
-            }
-
-            # Check immediately
-            count = scheduler.run_expired_timers
-            count.should eq(0)
+            CrymbleUI::Clock.advance(49.milliseconds)
+            scheduler.run_expired_timers.should eq(0)
             fired.should be_false
         end
 
@@ -99,57 +86,50 @@ describe CrymbleUI::Scheduler do
             scheduler = CrymbleUI::Scheduler.new
             count1 = 0
             count2 = 0
-
             scheduler.schedule(10.milliseconds) { count1 += 1 }
             scheduler.schedule(15.milliseconds) { count2 += 1 }
 
-            sleep(20.milliseconds)
-
-            fired = scheduler.run_expired_timers
-            fired.should eq(2)
+            CrymbleUI::Clock.advance(20.milliseconds)
+            scheduler.run_expired_timers.should eq(2)
             count1.should eq(1)
             count2.should eq(1)
         end
 
-        it "repeating timer fires multiple times" do
+        it "repeating timer fires once per interval" do
             scheduler = CrymbleUI::Scheduler.new
             fire_count = 0
+            scheduler.schedule(20.milliseconds, repeating: true) { fire_count += 1 }
 
-            scheduler.schedule(20.milliseconds, repeating: true) {
-                fire_count += 1
-            }
-
-            # Wait for ~3 cycles
-            sleep(70.milliseconds)
-
-            # Fire all expired
-            scheduler.run_expired_timers
-            first_count = fire_count
-
-            # Wait for another cycle
-            sleep(25.milliseconds)
-            scheduler.run_expired_timers
-
-            fire_count.should be > first_count
+            3.times do
+                CrymbleUI::Clock.advance(20.milliseconds)
+                scheduler.run_expired_timers
+            end
+            fire_count.should eq(3)
         end
 
         it "one-shot timer fires only once" do
             scheduler = CrymbleUI::Scheduler.new
             fire_count = 0
+            scheduler.schedule(10.milliseconds) { fire_count += 1 }
 
-            scheduler.schedule(10.milliseconds) {
-                fire_count += 1
-            }
-
-            sleep(15.milliseconds)
+            CrymbleUI::Clock.advance(15.milliseconds)
             scheduler.run_expired_timers
-            first_count = fire_count
-
-            sleep(15.milliseconds)
+            CrymbleUI::Clock.advance(15.milliseconds)
             scheduler.run_expired_timers
+            fire_count.should eq(1)
+        end
 
-            # Should not fire again
-            fire_count.should eq(first_count)
+        it "reads the clock once per pass: a callback that moves it fires nothing more in that pass" do
+            scheduler = CrymbleUI::Scheduler.new
+            fired = [] of Symbol
+            scheduler.schedule(10.milliseconds) { fired << :first; CrymbleUI::Clock.advance(1.second) }
+            scheduler.schedule(20.milliseconds) { fired << :second }
+
+            CrymbleUI::Clock.advance(10.milliseconds)
+            scheduler.run_expired_timers.should eq(1)
+            fired.should eq([:first])
+            scheduler.run_expired_timers.should eq(1) # the next pass reads the moved clock
+            fired.should eq([:first, :second])
         end
     end
 
@@ -157,44 +137,39 @@ describe CrymbleUI::Scheduler do
         it "prevents timer from firing" do
             scheduler = CrymbleUI::Scheduler.new
             fired = false
-
-            timer_id = scheduler.schedule(10.milliseconds) {
-                fired = true
-            }
+            timer_id = scheduler.schedule(10.milliseconds) { fired = true }
 
             scheduler.cancel(timer_id)
-            sleep(15.milliseconds)
-            scheduler.run_expired_timers
-
+            CrymbleUI::Clock.advance(15.milliseconds)
+            scheduler.run_expired_timers.should eq(0)
             fired.should be_false
         end
 
         it "stops repeating timer" do
             scheduler = CrymbleUI::Scheduler.new
             fire_count = 0
+            timer_id = scheduler.schedule(10.milliseconds, repeating: true) { fire_count += 1 }
 
-            timer_id = scheduler.schedule(10.milliseconds, repeating: true) {
-                fire_count += 1
-            }
-
-            # Fire once
-            sleep(15.milliseconds)
+            CrymbleUI::Clock.advance(10.milliseconds)
             scheduler.run_expired_timers
-            first_count = fire_count
+            fire_count.should eq(1) # instrument: it ran
 
-            # Cancel and wait
             scheduler.cancel(timer_id)
-            sleep(20.milliseconds)
+            CrymbleUI::Clock.advance(20.milliseconds)
             scheduler.run_expired_timers
-
-            # Should not fire again
-            fire_count.should eq(first_count)
+            fire_count.should eq(1)
         end
 
-        it "does nothing for invalid timer ID" do
+        it "does nothing for invalid timer ID: the scheduled timer stays and fires" do
             scheduler = CrymbleUI::Scheduler.new
-            # Should not crash
+            fired = false
+            scheduler.schedule(10.milliseconds) { fired = true }
+
             scheduler.cancel(9999)
+            scheduler.pending_count.should eq(1)
+            CrymbleUI::Clock.advance(10.milliseconds)
+            scheduler.run_expired_timers.should eq(1)
+            fired.should be_true
         end
     end
 
@@ -205,7 +180,8 @@ describe CrymbleUI::Scheduler do
             t0 = scheduler.first_wake_time.not_nil! # scheduled wake = start + 100ms
 
             # Service the timer 250ms LATE (past 2 full intervals) — a long GC pause / busy loop.
-            scheduler.run_expired_timers(t0 + 250.milliseconds)
+            CrymbleUI::Clock.advance(350.milliseconds) # t0 + 250ms
+            scheduler.run_expired_timers
 
             # Absolute grid: the next wake is the first t0 + k·100ms strictly after `now`
             # (t0+100, +200 are <= now; +300 lands). A "reschedule from now" regression would
@@ -218,7 +194,8 @@ describe CrymbleUI::Scheduler do
             scheduler.schedule(100.milliseconds, repeating: true) { }
             t0 = scheduler.first_wake_time.not_nil!
 
-            scheduler.run_expired_timers(t0 + 15.milliseconds) # serviced 15ms late
+            CrymbleUI::Clock.advance(115.milliseconds) # t0 + 15ms
+            scheduler.run_expired_timers # serviced 15ms late
             scheduler.first_wake_time.not_nil!.should eq(t0 + 100.milliseconds)
         end
     end

@@ -32,7 +32,7 @@ class FitSwatch < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@w, @h)
   end
 
@@ -63,7 +63,7 @@ end
 class FitBackdrop < CrymbleUI::Widget
   getter downs = 0
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width, constraints.max_height)
   end
 
@@ -110,6 +110,15 @@ private def fit_run(app : CrymbleUI::App, w : Int32 = 400, h : Int32 = 300) : Cr
   CrymbleUI::Widget.app = app
   app.build_tree
   renderer.settle_rendering(app)
+  renderer
+end
+
+# A fixture fitted refuses: built, then ONE frame - the one that refuses, a swallowed frame exception matching `refusal`.
+private def fit_refused(app : CrymbleUI::App, refusal : Regex) : CrymbleUI::Testing::TestRenderer
+  renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+  CrymbleUI::Widget.app = app
+  app.build_tree
+  CrymbleUI::Testing::TestRenderer.expect_swallowed(1, refusal) { renderer.render_frame(app) }
   renderer
 end
 
@@ -217,15 +226,23 @@ private def fit_subtree(w : CrymbleUI::Widget) : Array(CrymbleUI::Widget)
 end
 
 # How many of `made` (a census) are surfaces of the fitted's subtree or its layer - the window's own root layer is
-# created afresh on every rebuild, and is no business of the fitted's.
-private def fit_subtree_surfaces(fitted : CrymbleUI::Widget, made : Array(CrymbleUI::Testing::TestRenderBackend)) : Int32
-  mine = [] of CrymbleUI::RenderBackend
-  fit_subtree(fitted).each do |w|
-    w.widget_backend.try { |b| mine << b }
-    w.background_backend.try { |b| mine << b }
-    w.layer.try(&.backend).try { |b| mine << b }
+# created afresh on every rebuild, and is no business of the fitted's. Counted from the OTHER side: every surface
+# made that nothing OUTSIDE the subtree owns (another layer's buffer, the window buffer; the validator's scratch
+# render is not the app's). Every surface the app makes is a layer's, so read that way a surface the subtree made -
+# and dropped again within the census - still counts: "allocates nothing" cannot pass by not looking.
+private def fit_subtree_surfaces(fitted : CrymbleUI::Widget, made : Array(CrymbleUI::Testing::TestRenderBackend),
+                                 renderer : CrymbleUI::Testing::TestRenderer) : Int32
+  mine = fit_subtree(fitted)
+  root = fitted
+  while up = root.parent
+    root = up
   end
-  made.count { |b| mine.any?(&.same?(b)) }
+  outside = [renderer.backend.as(CrymbleUI::RenderBackend)]
+  CrymbleUI::Layer.active_layers(root).each do |layer|
+    next if (owner = layer.owner_widget) && mine.any?(&.same?(owner))
+    layer.backend.try { |b| outside << b }
+  end
+  made.count { |b| !b.scratch && outside.none?(&.same?(b)) } # the validator's scratch render is not the app's
 end
 
 private def fit_finite?(p : CrymbleUI::Vec2) : Bool
@@ -626,7 +643,7 @@ describe "fitted { }" do
   end
 
   it "5: rasterises text at its final size" do
-    CrymbleUI::Testing::TestRenderBackend.text_log = [] of {String, Float64}
+    CrymbleUI::Testing::TestRenderBackend.text_draws = [] of CrymbleUI::Testing::TestRenderBackend::TextDraw
     begin
       app = FitTextApp.new
       r = fit_run(app, 216, 44)
@@ -639,10 +656,10 @@ describe "fitted { }" do
       expected = {CrymbleUI::Testing::TestFont.line_step(s * g.f).to_i, (s * g.f).to_i.clamp(6, 30)}.min
       column = g.c.x.floor.to_i + 1 # inside the first 'A''s left stripe
       fit_ink_rows(r, column, 0, 44, FIT_INK).should eq(expected)
-      log = CrymbleUI::Testing::TestRenderBackend.text_log.not_nil!
-      log.any? { |(text, size)| text == "AA" && (size - s * g.f).abs < 0.01 }.should be_true
+      log = CrymbleUI::Testing::TestRenderBackend.text_draws.not_nil!
+      log.any? { |(_, text, _, size)| text == "AA" && (size - s * g.f).abs < 0.01 }.should be_true
     ensure
-      CrymbleUI::Testing::TestRenderBackend.text_log = nil
+      CrymbleUI::Testing::TestRenderBackend.text_draws = nil
     end
   end
 
@@ -771,7 +788,7 @@ describe "fitted { }" do
     # A text whose glyphs fall below a pixel while its box still covers device pixels: the drop is what keeps it
     # from being rasterised (in a 1px-high box the text's box spans no pixel, and it is never drawn at all).
     it "rasterises no text below one pixel even where its box spans pixels" do
-      CrymbleUI::Testing::TestRenderBackend.text_log = [] of {String, Float64}
+      CrymbleUI::Testing::TestRenderBackend.text_draws = [] of CrymbleUI::Testing::TestRenderBackend::TextDraw
       begin
         app = FitDropTextApp.new
         r = fit_run(app)
@@ -782,10 +799,10 @@ describe "fitted { }" do
         painted = g.paint_rect(label.absolute_bounds)
         (painted.right.floor - painted.x.floor).should be >= 1.0 # ...while the text's box spans device pixels
         (painted.bottom.floor - painted.y.floor).should be >= 1.0
-        CrymbleUI::Testing::TestRenderBackend.text_log.not_nil!.each { |(_, size)| size.should be >= 1.0 }
+        CrymbleUI::Testing::TestRenderBackend.text_draws.not_nil!.each { |(_, _, _, size)| size.should be >= 1.0 }
         r.exceptions_caught.should eq(0)
       ensure
-        CrymbleUI::Testing::TestRenderBackend.text_log = nil
+        CrymbleUI::Testing::TestRenderBackend.text_draws = nil
       end
     end
 
@@ -974,7 +991,7 @@ describe "fitted { }" do
       app = FitScrollApp.new
       r = fit_run(app)
       sv = fit_find(app, "sv").as(CrymbleUI::ScrollView)
-      sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 100.0))
+      sv.scroll_offset = CrymbleUI::Vec2.new(0.0, 100.0)
       r.settle_rendering(app)
       fitted = fit_find(app, "f")
       probe = fit_find(app, "probe").as(FitSwatch)
@@ -1067,8 +1084,12 @@ describe "fitted { }" do
       CrymbleUI::Fitted.apply_scale_calls = 0
       app.request_rebuild
       CrymbleUI::Testing::TestRenderBackend.census_start
+      probe = CrymbleUI::Testing::TestRenderBackend.new(1, 1) # instrument: the census sees what is made in its window
       r.settle_rendering(app)
-      fit_subtree_surfaces(fit_find(app, "f"), CrymbleUI::Testing::TestRenderBackend.census_take).should eq(0) # an unchanged rebuild allocates nothing there
+      made = CrymbleUI::Testing::TestRenderBackend.census_take
+      made.any?(&.same?(probe)).should be_true
+      probe.dispose
+      fit_subtree_surfaces(fit_find(app, "f"), made.reject(&.same?(probe)), r).should eq(0) # an unchanged rebuild allocates nothing there
       CrymbleUI::Fitted.apply_scale_calls.should eq(0)
 
       # a clock tick of the same width: one widget re-renders, at most one surface per re-rendered widget
@@ -1077,7 +1098,7 @@ describe "fitted { }" do
       CrymbleUI::LayerRenderer.reset_frame_counters
       CrymbleUI::Testing::TestRenderBackend.census_start
       r.settle_rendering(app)
-      made = fit_subtree_surfaces(fit_find(app, "f"), CrymbleUI::Testing::TestRenderBackend.census_take)
+      made = fit_subtree_surfaces(fit_find(app, "f"), CrymbleUI::Testing::TestRenderBackend.census_take, r)
       rendered = CrymbleUI::LayerRenderer.rendered_widgets.count(&.includes?("/f/"))
       rendered.should be >= 1
       made.should be <= rendered
@@ -1086,7 +1107,7 @@ describe "fitted { }" do
   end
 
   it "13: a combo box inside opens its popup at natural size, anchored under the scaled combo (GUARD: the limit)" do
-    CrymbleUI::Testing::TestRenderBackend.text_log = [] of {String, Float64}
+    CrymbleUI::Testing::TestRenderBackend.text_draws = [] of CrymbleUI::Testing::TestRenderBackend::TextDraw
     begin
       app = FitComboApp.new
       r = fit_run(app)
@@ -1106,17 +1127,17 @@ describe "fitted { }" do
       above = (popup.bounds.y - (painted.y - popup.bounds.height)).abs <= 0.5
       (below || above).should be_true
       natural = CrymbleUI::FontSizing.calculate_size(0)
-      log = CrymbleUI::Testing::TestRenderBackend.text_log.not_nil!
-      log.any? { |(text, size)| text.includes?("Banana") && size < natural * 1.5 }.should be_true
+      log = CrymbleUI::Testing::TestRenderBackend.text_draws.not_nil!
+      log.any? { |(_, text, _, size)| text.includes?("Banana") && size < natural * 1.5 }.should be_true
     ensure
-      CrymbleUI::Testing::TestRenderBackend.text_log = nil
+      CrymbleUI::Testing::TestRenderBackend.text_draws = nil
     end
   end
 
   describe "14: a layer owner inside is refused" do
     it "refuses a scroll view as the child, naming it, where it is and what to do" do
       app = FitRefuseScrollApp.new
-      r = fit_run(app)
+      r = fit_refused(app, /fitted cannot scale a ScrollView/)
       r.exceptions_caught.should be > 0
       message = r.last_exception_message.not_nil!
       message.should contain("fitted cannot scale a ScrollView")
@@ -1128,7 +1149,7 @@ describe "fitted { }" do
 
     it "refuses two children" do
       app = FitTwoChildrenApp.new
-      r = fit_run(app)
+      r = fit_refused(app, /fitted takes one child/)
       r.exceptions_caught.should be > 0
       r.last_exception_message.not_nil!.should contain("fitted takes one child - wrap several in a vstack or hstack")
     end
@@ -1139,14 +1160,16 @@ describe "fitted { }" do
       r.exceptions_caught.should eq(0)
       app.flag = true
       app.request_rebuild
-      r.render_frame(app)
+      CrymbleUI::Testing::TestRenderer.expect_swallowed(1, /fitted cannot scale a ScrollView/) { r.render_frame(app) }
       r.exceptions_caught.should eq(1)
       r.last_exception_message.not_nil!.should contain("fitted cannot scale a ScrollView")
     end
 
     it "fails loud on the backstop when a layer owner slips past the refusal" do
       app = FitBackstopApp.new
-      r = fit_run(app)
+      # Recovered, as production recovers today: whether an invariant violation should escape a frame instead is an
+      # open decision (bugs crash vs degrade), not this spec's.
+      r = fit_refused(app, /enclosing_scroll/)
       r.exceptions_caught.should be > 0
       r.last_exception_message.not_nil!.should contain("enclosing_scroll")
     end
@@ -1195,19 +1218,19 @@ describe "fitted { }" do
       CrymbleUI::Fitted.apply_scale_calls = 0
       CrymbleUI::Fitted.refusal_walk_visits = 0
       FitSwatch.layouts = 0
-      CrymbleUI::Widget.reset_layout_count
+      CrymbleUI::Widget::Counters.layout_count = 0
       CrymbleUI::Testing::TestRenderBackend.census_start
       r.resize(440, 300)
       app.root.not_nil!.mark_needs_layout
       2.times { r.render_frame(app) }
-      made = CrymbleUI::Testing::TestRenderBackend.census_take.size
+      made = CrymbleUI::Testing::TestRenderBackend.census_take.reject(&.scratch).size # the validator's fresh render left out
       rendered = CrymbleUI::LayerRenderer.rendered_widgets.count { |name| subtree.any? { |w| name.ends_with?("##{w.path_id}") } }
       rendered.should be <= subtree.size
-      made.should be <= 2 * subtree.size + 1 # a widget surface and its background each, plus the layer's
+      made.should be <= 1 # the layer's buffer at most: no widget holds a surface of its own
       FitSwatch.layouts.should eq(0) # the child keeps its natural size: not laid out again
       CrymbleUI::Fitted.apply_scale_calls.should be <= 1
       CrymbleUI::Fitted.refusal_walk_visits.should be <= subtree.size * 2
-      CrymbleUI::Widget.layout_count.should be <= 8 # the ancestors' relayouts, measured
+      CrymbleUI::Widget::Counters.layout_count.should be <= 8 # the ancestors' relayouts, measured
       g = fit_geo_loose(fitted, fitted.viewport_bounds.position, fit_find(app, "col").viewport_bounds.width, Float64::INFINITY)
       fit_px(r, g.image.right - 2.0, g.image.center.y).should eq(FIT_BLUE)
     end

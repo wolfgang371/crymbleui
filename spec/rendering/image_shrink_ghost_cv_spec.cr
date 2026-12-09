@@ -35,7 +35,7 @@ private class AspectCell < CrymbleUI::Widget
   end
 
   # The same rule Image#measure now follows: one factor for both axes, never enlarging.
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     scale = {constraints.max_width / @asked, constraints.max_height / @asked, 1.0}.min
     scale = 1.0 unless scale.finite?
     CrymbleUI::Size.new(@asked * scale, @asked * scale)
@@ -57,7 +57,7 @@ private class PlainCell < CrymbleUI::Widget
 
   COLOR = CrymbleUI::Color.new(45, 50, 55, 255)
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new({constraints.max_width, 400.0}.min, 24.0)
   end
 

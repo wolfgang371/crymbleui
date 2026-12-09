@@ -1,6 +1,7 @@
 require "../spec_helper"
 require "../../src/crymble-ui"
 require "../../src/testing/test_renderer"
+require "../../src/testing/surface_leaks"
 
 # WHERE THE DROP HIGHLIGHT SHOWS: over the part of its target that is visible - never outside a scroll view,
 # a panel's content or a popup that clips the target, never over a panel, a sticky band or a popup in front
@@ -20,7 +21,7 @@ class DhpSwatch < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@width || (constraints.max_width.finite? ? constraints.max_width : 200.0), @height)
   end
 
@@ -116,17 +117,35 @@ private def pixel(app, renderer, at : CrymbleUI::Vec2) : CrymbleUI::Color
   renderer.backend.get_pixel(at.x.to_i, at.y.to_i).not_nil!
 end
 
+# How many pixels of `buffer` satisfy the block.
+private def dhp_count(buffer : CrymbleUI::Testing::TestRenderBackend, & : CrymbleUI::Color -> Bool) : Int32
+  n = 0
+  buffer.height.times { |y| buffer.width.times { |x| (px = buffer.get_pixel(x, y)) && yield(px) && (n += 1) } }
+  n
+end
+
 private def target_id(app) : String?
   app.drag_manager.state.current_target.try(&.id)
 end
 
 describe "the drop highlight" do
+  it "is not shown over a target that wants none (highlight_opacity 0) while it is the target" do
+    app, renderer = run do
+      one_panel(CrymbleUI::DropZoneBox.new(accept_types: ["text"], hover_color: WASH, highlight_opacity: 0.0, id: "z")
+        .tap(&.add_child(DhpSwatch.new(200.0, GREY))))
+    end
+    z = find(app, "z").viewport_bounds
+    hover(app, renderer, CrymbleUI::Vec2.new(z.x + 30.0, z.center.y))
+    target_id(app).should eq "z" # instrument: the zone is the target
+    pixel(app, renderer, CrymbleUI::Vec2.new(z.x + 30.0 + GHOST_CLEAR, z.center.y)).should eq(GREY)
+  end
+
   it "shows only over the part of the target a scroll view keeps visible" do
     app, renderer = run do
       one_panel(vstack(DhpSwatch.new(80.0, CrymbleUI::Color.new(0, 150, 0, 255)),
         scroller("sv", 120.0, vstack(zone("a"), DhpSwatch.new(400.0, NAVY)))))
     end
-    find(app, "sv").as(CrymbleUI::ScrollView).set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 50.0))
+    find(app, "sv").as(CrymbleUI::ScrollView).scroll_offset = CrymbleUI::Vec2.new(0.0, 50.0)
     renderer.settle_rendering(app)
     a = find(app, "a").viewport_bounds
     view = find(app, "sv").viewport_bounds
@@ -208,11 +227,11 @@ describe "the drop highlight" do
     hover(app, renderer, CrymbleUI::Vec2.new(f.right - 10.0, f.bottom - 10.0))
     target_id(app).should eq("f") # instrument
     pixel(app, renderer, covered).should eq(WASH)
-    before = CrymbleUI::LayerRenderer.frame_layer_recollect_count
+    before = CrymbleUI::LayerRenderer::FrameCounters.frame_layer_recollect_count
     at = CrymbleUI::Vec2.new(b.x + 30.0, b.y + 150.0)
     move(app, renderer, at)
     target_id(app).should eq("b") # instrument
-    CrymbleUI::LayerRenderer.frame_layer_recollect_count.should eq(before)
+    CrymbleUI::LayerRenderer::FrameCounters.frame_layer_recollect_count.should eq(before)
     pixel(app, renderer, at - CrymbleUI::Vec2.new(0.0, GHOST_CLEAR)).should eq(WASH) # the back zone, uncovered
     pixel(app, renderer, covered).should eq(GREY)                                     # the front zone over it, unwashed
   end
@@ -228,10 +247,10 @@ describe "the drop highlight" do
     top = CrymbleUI::Vec2.new(view.x + 30.0 + GHOST_CLEAR, view.y + 5.0)
     hover(app, renderer, CrymbleUI::Vec2.new(view.x + 30.0, view.y + 80.0)) # over A before the scroll and after
     pixel(app, renderer, top).should eq(WASH)
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 60.0))
+    sv.scroll_offset = CrymbleUI::Vec2.new(0.0, 60.0)
     renderer.render_frame(app)
     target_id(app).should eq("a") # instrument: still over A
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 0.0))
+    sv.scroll_offset = CrymbleUI::Vec2.new(0.0, 0.0)
     renderer.render_frame(app)
     pixel(app, renderer, top).should eq(WASH) # the part that had scrolled out
   end
@@ -354,7 +373,7 @@ describe "the drop highlight" do
     view = sv.viewport_bounds
     at = CrymbleUI::Vec2.new(view.x + 30.0, view.y + 50.0)
     hover(app, renderer, at)
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 150.0))
+    sv.scroll_offset = CrymbleUI::Vec2.new(0.0, 150.0)
     renderer.render_frame(app)
     target_id(app).should be_nil # instrument
     pixel(app, renderer, at + CrymbleUI::Vec2.new(GHOST_CLEAR, 0.0)).should eq(NAVY)
@@ -446,13 +465,30 @@ describe "the drop highlight" do
     baseline = CrymbleUI::Layer.registry_size
     z = find(app, "z").viewport_bounds
     at = CrymbleUI::Vec2.new(z.x + 30.0, z.center.y)
+    CrymbleUI::Testing::TestRenderBackend.census_start # every surface the drag makes, whatever its layers' model
     hover(app, renderer, at)
-    released = [app.drag_manager.ghost_layer, app.drag_manager.highlight_layer].map(&.not_nil!.widgets.first)
-    released.each(&.widget_backend.should_not(be_nil)) # instrument: both painted
+    layers = [app.drag_manager.ghost_layer, app.drag_manager.highlight_layer].map(&.not_nil!)
+    released = layers.map(&.widgets.first)
+    # instrument: both painted, read off each layer's own buffer whatever its model (these widgets stand on a layer
+    # with no parent, so painting_layer cannot find it). The ghost layer holds the ghost alone on a transparent
+    # background; the highlight's buffer must show the highlight's own colour.
+    ghost_buf, wash_buf = layers.map { |l| l.backend.as(CrymbleUI::Testing::TestRenderBackend) }
+    dhp_count(ghost_buf) { |px| px != layers[0].background_color }.should be > 0
+    dhp_count(wash_buf) { |px| px == released[1].as(CrymbleUI::HighlightWidget).color }.should be > 0
+    # Every surface the drag made - each layer's buffer - is what the
+    # release must free, unless the live tree still holds it (the census, asked the general way: unreachable but
+    # unreleased). The two buffers exist, so the census cannot be empty.
+    held = [] of CrymbleUI::RenderBackend
+    layers.each { |l| l.backend.try { |b| held << b } }
+    held.size.should eq(layers.size) # instrument: both layers' buffers are held
+    held.each(&.disposed?.should(be_false))
     app.handle_mouse_up(at)
     renderer.render_frame(app)
+    made = CrymbleUI::Testing::TestRenderBackend.census_take.reject(&.scratch)
+    held.each { |b| made.any?(&.same?(b)).should be_true } # instrument: the census saw the drag's own surfaces
     CrymbleUI::Layer.registry_size.should eq(baseline)
-    released.each(&.widget_backend.should(be_nil))
+    held.each(&.disposed?.should(be_true))
+    CrymbleUI::Testing::SurfaceLeaks.stranded(app.root.not_nil!, renderer, made, app).should be_empty
     hover(app, renderer, at)
     pixel(app, renderer, at + CrymbleUI::Vec2.new(GHOST_CLEAR, 0.0)).should eq(WASH)
     renderer.backend.get_pixel(at.x.to_i, at.y.to_i).not_nil!.should_not eq(WASH) # the ghost over the wash

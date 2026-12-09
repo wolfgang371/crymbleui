@@ -29,7 +29,10 @@ REM    The vendored SFML/CSFML win32 libs are already static, so the result need
 REM    no runtime DLLs.
 REM    -Dgui: build as a true windowed app (Windows GUI subsystem, no console window)
 REM    for the shipped binary. Drop -Dgui for a dev build that keeps a console.
-shards build showcase_demo --release --no-debug --static -Dgui || (echo build failed & exit /b 1)
+REM    --emit=llvm-ir writes bin\showcase_demo.ll beside it: the IR of THIS build, which
+REM    the Release workflow scans for x87 tail jumps before it uploads anything (README,
+REM    "Build note"). shards wants the `=` form.
+shards build showcase_demo --release --no-debug --static -Dgui --emit=llvm-ir || (echo build failed & exit /b 1)
 
 echo.
 echo OK: bin\showcase_demo.exe built (static, self-contained, GUI subsystem).

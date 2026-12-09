@@ -1,8 +1,9 @@
 # Tutorial 30: Fitted - a clock that follows the window
 # ====================================================
 # A clock whose digits grow and shrink with the window: `fitted { }` shows its one child scaled to
-# the space it is given, and no widget inside knows about it. The text is rasterised at its final
-# size (crisp at any size), and a click lands where it is drawn.
+# the space it is given, and no widget inside knows about it. The text is rasterised at a whole
+# size (crisp at any size; the largest at which it stays within its box), and a click lands where
+# it is drawn.
 #
 # Key concepts:
 # - `fitted { text(now) }` - no font_scale: the box decides the size. The child is laid out at its

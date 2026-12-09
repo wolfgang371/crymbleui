@@ -90,7 +90,7 @@ describe "LayerBox alignment pixel tests" do
 
             # Create backend matching layer size (100x50)
             layer = box.layer.not_nil!
-            backend = CrymbleUI::Testing::TestRenderBackend.new(100, 50)
+            backend = CrymbleUI::Testing::TestRenderBackend.fixture(100, 50)
 
             # Render box background
             LayerBoxPixelTestHelper.render_box_to_backend(box, backend)
@@ -127,7 +127,7 @@ describe "LayerBox alignment pixel tests" do
             layer.bounds.height.should eq(50.0)
 
             # Render to layer-sized backend
-            backend = CrymbleUI::Testing::TestRenderBackend.new(100, 50)
+            backend = CrymbleUI::Testing::TestRenderBackend.fixture(100, 50)
             LayerBoxPixelTestHelper.render_box_to_backend(box, backend)
 
             # Pixel should be orange

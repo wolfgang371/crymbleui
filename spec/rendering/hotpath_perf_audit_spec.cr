@@ -19,7 +19,7 @@ private class PerfFiller < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(10.0, 10.0)
   end
 
@@ -43,7 +43,7 @@ private class PerfDraggable < CrymbleUI::Widget
     CrymbleUI::TextDragData.new("x")
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(20.0, 20.0)
   end
 
@@ -70,7 +70,7 @@ private class PerfDropTarget < CrymbleUI::Widget
   def on_drop(data : CrymbleUI::DragData, position : CrymbleUI::Vec2)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(20.0, 20.0)
   end
 
@@ -88,7 +88,7 @@ private class PerfRoot < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(2000.0, 2000.0)
   end
 
@@ -122,19 +122,6 @@ private def matrix_panel_app(n_panels : Int32) : {CrymbleUI::App, Array(CrymbleU
   end
   app.root_widget = window
   {app, panels}
-end
-
-# A plain ScrollView with `n` Buttons in a VStack.
-private def scrollview_app(n : Int32) : {CrymbleUI::App, CrymbleUI::ScrollView}
-  app = TestApp.new
-  window = CrymbleUI::Window.new("W", 600, 400)
-  sv = CrymbleUI::ScrollView.new(direction: CrymbleUI::ScrollDirection::Vertical, id: "sv")
-  vstack = CrymbleUI::VStack.new(spacing: 2.0)
-  n.times { vstack.add_child(CrymbleUI::Button.new("B") { }) }
-  sv.set_content(vstack)
-  window.add_child(sv)
-  app.root_widget = window
-  {app, sv}
 end
 
 # A single WindowPanel (CONSTANT panel count) holding `n_buttons` Buttons in a VStack — for
@@ -228,16 +215,16 @@ describe "hot-path tree-walk perf audit" do
         renderer.settle_rendering(app)
 
         if mode == :idle
-          CrymbleUI::Widget.reset_panel_walk_visits
+          CrymbleUI::Widget::Counters.panel_walk_visits = 0
           renderer.render_frame(app)
-          results << CrymbleUI::Widget.panel_walk_visits
+          results << CrymbleUI::Widget::Counters.panel_walk_visits
         else # drag the (only) panel by its title bar
           renderer.mouse_down(panel.x + 60.0, panel.y + 10.0)
           renderer.render_frame(app)
-          CrymbleUI::Widget.reset_panel_walk_visits
+          CrymbleUI::Widget::Counters.panel_walk_visits = 0
           renderer.mouse_move(panel.x + 100.0, panel.y + 10.0)
           renderer.render_frame(app)
-          results << CrymbleUI::Widget.panel_walk_visits
+          results << CrymbleUI::Widget::Counters.panel_walk_visits
           renderer.mouse_up(panel.x + 100.0, panel.y + 10.0)
         end
       end
@@ -250,7 +237,7 @@ describe "hot-path tree-walk perf audit" do
 
     # ===================== A7 — absolute_bounds recomputation (in-frame double-calc) =====================
     # absolute_bounds is UNCACHED and re-walks the parent chain on EVERY call (~85 call sites). Measures
-    # Widget.absolute_bounds_count per frame at a CONSTANT 1 panel, 50 vs 100 Buttons. If it scales with
+    # Widget::Counters.absolute_bounds_count per frame at a CONSTANT 1 panel, 50 vs 100 Buttons. If it scales with
     # content it is an O(visible×depth) IN-FRAME recomputation — a frame-scoped-cache target. PRINT-ONLY
     # (not fixed): no assertion, just the magnitude/scaling for prioritisation.
     {"A7 idle" => :idle, "A7 drag" => :drag}.each do |label, mode|
@@ -262,16 +249,16 @@ describe "hot-path tree-walk perf audit" do
         app, panel = panel_buttons_app(n)
         renderer.settle_rendering(app)
         if mode == :idle
-          CrymbleUI::Widget.reset_absolute_bounds_count
+          CrymbleUI::Widget::Counters.absolute_bounds_count = 0
           renderer.render_frame(app)
-          results << CrymbleUI::Widget.absolute_bounds_count
+          results << CrymbleUI::Widget::Counters.absolute_bounds_count
         else
           renderer.mouse_down(panel.x + 60.0, panel.y + 10.0)
           renderer.render_frame(app)
-          CrymbleUI::Widget.reset_absolute_bounds_count
+          CrymbleUI::Widget::Counters.absolute_bounds_count = 0
           renderer.mouse_move(panel.x + 100.0, panel.y + 10.0)
           renderer.render_frame(app)
-          results << CrymbleUI::Widget.absolute_bounds_count
+          results << CrymbleUI::Widget::Counters.absolute_bounds_count
           renderer.mouse_up(panel.x + 100.0, panel.y + 10.0)
         end
       end
@@ -279,8 +266,8 @@ describe "hot-path tree-walk perf audit" do
     end
 
     # ============================ A2 — hover (panel + popup walk) ============================
-    # update_hover(pt) + get_cursor_for_point(pt). get_cursor_for_point walks find_all_popups
-    # AND find_all_panels. Same CONSTANT-panel-count / scaling-buttons setup as A1.
+    # update_hover(pt) + get_cursor_for_point(pt). get_cursor_for_point is one hit_test (no popup or panel
+    # list walk of its own). Same CONSTANT-panel-count / scaling-buttons setup as A1.
     panel_res = [] of Int32
     popup_res = [] of Int32
     [50, 100].each do |n|
@@ -291,12 +278,12 @@ describe "hot-path tree-walk perf audit" do
       renderer.settle_rendering(app)
       pt = CrymbleUI::Vec2.new(panel.x + 20.0, panel.y + 30.0)
 
-      CrymbleUI::Widget.reset_panel_walk_visits
-      CrymbleUI::Widget.reset_popup_walk_visits
+      CrymbleUI::Widget::Counters.panel_walk_visits = 0
+      CrymbleUI::Widget::Counters.popup_walk_visits = 0
       app.update_hover(pt)
       app.get_cursor_for_point(pt)
-      panel_res << CrymbleUI::Widget.panel_walk_visits
-      popup_res << CrymbleUI::Widget.popup_walk_visits
+      panel_res << CrymbleUI::Widget::Counters.panel_walk_visits
+      popup_res << CrymbleUI::Widget::Counters.popup_walk_visits
     end
     audit_row("A2 hover", "panel_walk_visits", panel_res[0], panel_res[1])
     audit_row("A2 hover", "popup_walk_visits", popup_res[0], popup_res[1])
@@ -311,22 +298,6 @@ describe "hot-path tree-walk perf audit" do
       "A2 hover: popup_walk_visits scaled with content (#{popup_res[0]} -> #{popup_res[1]}, " \
       "ratio #{popup_ratio.round(2)}) though 0 popups are registered — the walk must be O(#popups)"
 
-    # ============================ A3 — scroll plain ScrollView ============================
-    # collect_all_widgets_recursive walks all N child widgets when the scroll content layer
-    # re-renders. Scale = N buttons.
-    a3 = [] of Int32
-    [50, 100].each do |n|
-      renderer = CrymbleUI::Testing::TestRenderer.new(600, 400)
-      app, sv = scrollview_app(n)
-      renderer.settle_rendering(app)
-
-      CrymbleUI::LayerRenderer.collect_widgets_visits = 0
-      sv.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), CrymbleUI::Vec2.new(300.0, 200.0))
-      renderer.render_frame(app)
-      a3 << CrymbleUI::LayerRenderer.collect_widgets_visits
-    end
-    audit_row("A3 scroll", "collect_widgets_visits", a3[0], a3[1])
-
     # ============================ A4 — render-state sweep ============================
     # clear_render_state_recursive runs on every NON-layout frame, whole-tree.
     a4 = [] of Int32
@@ -335,9 +306,9 @@ describe "hot-path tree-walk perf audit" do
       app, _ = matrix_panel_app(n)
       renderer.settle_rendering(app)
       renderer.render_frame(app) # ensure a clean, non-layout frame follows
-      CrymbleUI::Widget.reset_state_sweep_visits
+      CrymbleUI::Widget::Counters.state_sweep_visits = 0
       renderer.render_frame(app)
-      a4 << CrymbleUI::Widget.state_sweep_visits
+      a4 << CrymbleUI::Widget::Counters.state_sweep_visits
     end
     audit_row("A4 state sweep", "state_sweep_visits", a4[0], a4[1])
 
@@ -358,9 +329,9 @@ describe "hot-path tree-walk perf audit" do
       manager = CrymbleUI::DragManager.new
       manager.begin_drag_tracking(draggable, CrymbleUI::Vec2.new(5.0, 5.0))
       manager.update_drag(CrymbleUI::Vec2.new(20.0, 20.0), root) # pass threshold -> Active
-      CrymbleUI::DragManager.drop_target_visits = 0
+      CrymbleUI::DragManager::Counters.drop_target_visits = 0
       manager.update_drag(target.viewport_bounds.center, root) # measured move (over the target)
-      a5 << CrymbleUI::DragManager.drop_target_visits
+      a5 << CrymbleUI::DragManager::Counters.drop_target_visits
     end
     audit_row("A5 DnD move", "drop_target_visits", a5[0], a5[1])
 
@@ -379,26 +350,25 @@ describe "hot-path tree-walk perf audit" do
       m.resize_start_mouse = 0.0
       m.resize_start_size = m.get_col_width(0)
 
-      CrymbleUI::VirtualMatrix.reset_row_cache_rebuild_rows
+      CrymbleUI::VirtualMatrix::Counters.row_cache_rebuild_rows = 0
       m.on_mouse_move(CrymbleUI::Vec2.new(m.absolute_bounds.x + 120.0, m.absolute_bounds.y + 20.0))
       renderer.render_frame(app) # pre_render_flush -> flush_resize_update -> update_visible_cells
-      a6 << CrymbleUI::VirtualMatrix.row_cache_rebuild_rows
+      a6 << CrymbleUI::VirtualMatrix::Counters.row_cache_rebuild_rows
     end
     audit_row("A6 col resize", "row_cache_rebuild_rows", a6[0], a6[1])
 
     puts "=" * 108
-    puts "NOTE: small/big content sizes: A1/A2/A4 = 1 vs 2 matrix panels (tree size); A3/A5 = 50 vs 100"
+    puts "NOTE: small/big content sizes: A1/A2/A4 = 1 vs 2 matrix panels (tree size); A5 = 50 vs 100"
     puts "      child/filler widgets; A6 = 101 vs 201 TOTAL rows at a CONSTANT viewport."
     puts "=" * 108
     puts ""
 
-    # A3-A6 are KNOWN O(n) content-dependent walks (each mechanism documented per-row above; A4 is the
+    # A4-A6 are KNOWN O(n) content-dependent walks (each mechanism documented per-row above; A4 is the
     # per-frame render-state sweep tracked as its own optimization ticket) — UNLIKE A1/A2's O(1) (asserted
     # <= 1.3). Content roughly DOUBLES between the small/big runs, so a linear path lands near 2.0 and an
     # O(n^2) REGRESSION would land near 4.0. Guard "not worse than linear" (<= 3.0 — headroom on both
-    # sides): this catches a quadratic regression in scroll / state-sweep / DnD / col-resize WITHOUT
+    # sides): this catches a quadratic regression in state-sweep / DnD / col-resize WITHOUT
     # pinning the current linear value.
-    content_independence_ratio(a3[0], a3[1]).should be <= 3.0, "A3 scroll: collect_widgets_visits went super-linear (#{a3[0]} -> #{a3[1]})"
     content_independence_ratio(a4[0], a4[1]).should be <= 3.0, "A4 state sweep: state_sweep_visits went super-linear (#{a4[0]} -> #{a4[1]})"
     a5.all?(&.positive?).should be_true, "A5 DnD move measured no visits (#{a5[0]}, #{a5[1]}) - the point missed the target"
     a5[1].should eq(a5[0]), "A5 DnD move: drop_target_visits grew with the tree (#{a5[0]} -> #{a5[1]})"

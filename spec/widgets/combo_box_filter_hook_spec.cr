@@ -75,4 +75,20 @@ describe "ComboBox#on_filter" do
     CrymbleUI::Widget.focus_manager.handle_text_input('C')
     app.log.should eq([{2, "C"}])
   end
+
+  # Escape abandons the typed filter: the list closes, nothing is picked, and the consumer hears the filter go
+  # back to what it was when the list opened (empty: the opening character is the first change it heard).
+  # Mutation: Escape restoring the filter without a change notification.
+  it "hears the filter go back when Escape closes the list" do
+    app, renderer = filter_app
+    CrymbleUI::Widget.focus_manager.focus(combo(app))
+    CrymbleUI::Widget.focus_manager.handle_text_input('B')
+    renderer.render_frame(app)
+    CrymbleUI::Widget.focus_manager.handle_text_input('a')
+    CrymbleUI::Widget.focus_manager.handle_key_down(SF::Keyboard::Key::Escape, false, false)
+    renderer.render_frame(app)
+    combo(app).popup_open?.should be_false
+    combo(app).selected_value.should eq "Apple"
+    app.log.should eq([{1, "B"}, {1, "Ba"}, {1, ""}])
+  end
 end

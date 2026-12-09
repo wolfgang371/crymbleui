@@ -22,7 +22,7 @@ describe "ScrollView Scrollbar Interaction" do
   it "preserves scroll position after rebuild (wheel jerk-to-top bug)" do
     # Bug: copy_state_from didn't copy @content_size/@viewport_size.
     # After DSL rebuild, new widget had zero sizes. When the next wheel event
-    # calls clamp_scroll_offset with zero sizes, max=0 and scroll resets to 0.
+    # calls the offset's clamp with zero sizes, max=0 and scroll resets to 0.
     renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
     app = DSLStyleScrollApp.new
     app.build_tree  # Initialize root widget (like SFML renderer does)
@@ -47,7 +47,7 @@ describe "ScrollView Scrollbar Interaction" do
     new_scroll_view = app.root.not_nil!.find_by_id("test_scroll").not_nil!.as(CrymbleUI::ScrollView)
 
     # BUG: New widget has scroll_offset copied but content_size/viewport_size are ZERO
-    # A second wheel event will call clamp_scroll_offset with zero sizes → reset to 0
+    # A second wheel event will call the offset's clamp with zero sizes → reset to 0
     app.handle_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), point)  # Another small scroll
 
     # Without fix: new_scroll_view.scroll_offset.y would be 0.0 (clamped to max=0)
@@ -238,7 +238,7 @@ describe "ScrollView Scrollbar Interaction" do
 
     # First scroll to middle
     max_scroll = scroll_view.content_size.height - scroll_view.viewport_size.height
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, max_scroll / 2.0))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, max_scroll / 2.0)
     renderer.render_frame(app)
 
     mid_offset = scroll_view.scroll_offset.y
@@ -345,7 +345,7 @@ describe "ScrollView Scrollbar Interaction" do
     renderer.render_frame(app)
 
     # First scroll down a bit
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 50.0))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, 50.0)
     renderer.render_frame(app)
 
     initial_offset = scroll_view.scroll_offset.y
@@ -539,7 +539,7 @@ describe "ScrollView Scrollbar Interaction" do
     scrollbar_width = 16.0
 
     # Scroll to huge value to hit max
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(10000.0, 10000.0))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(10000.0, 10000.0)
     renderer.render_frame(app)
 
     # Calculate true max scroll AFTER render (viewport_size may change between renders)
@@ -623,7 +623,7 @@ describe "ScrollView Scrollbar Interaction" do
   end
 
   it "allows scrolling to see full content when both scrollbars visible" do
-    # Bug: clamp_scroll_offset uses @viewport_size but doesn't account for
+    # Bug: the offset's clamp uses @viewport_size but doesn't account for
     # scrollbars reducing the visible content area. Result: can't scroll far
     # enough to see bottom-right content.
     renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
@@ -653,8 +653,8 @@ describe "ScrollView Scrollbar Interaction" do
     scrollbar_width = 16.0  # CrymbleUI::ScrollView::SCROLLBAR_WIDTH
 
     # Try to scroll far beyond any reasonable max
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(10000.0, 10000.0))
-    renderer.render_frame(app)  # Trigger layout which calls clamp_scroll_offset
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(10000.0, 10000.0)
+    renderer.render_frame(app)  # Trigger layout which calls the offset's clamp
 
     # After render, get the actual viewport and content sizes (may change during layout)
     effective_width = scroll_view.viewport_size.width - scrollbar_width
@@ -789,7 +789,7 @@ describe "ScrollView Scrollbar Interaction" do
     renderer.render_frame(app)
 
     # Scroll to max
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 10000.0))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, 10000.0)
     renderer.render_frame(app)
 
     # Get scrollbar primitives

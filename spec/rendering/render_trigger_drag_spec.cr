@@ -34,11 +34,10 @@ describe "Render-trigger completeness: panel drag" do
     # The drag MOVE — the gesture that must repaint.
     app.handle_mouse_move(CrymbleUI::Vec2.new(350.0, 115.0))
 
-    # It is a real drag: the panel actually moved (guards against a no-op test).
-    panel.bounds.x.should_not eq x_before
-
     # The pull trigger must request a render. RED today: the layer moved at the compositor level but
     # bumped no rev, so frame_aggregate_rev is unchanged → render_frame_if_needed is false.
     renderer.render_frame_if_needed(app).should be_true
+    # It is a real drag: the panel actually moved, laid out by that frame (guards against a no-op test).
+    panel.bounds.x.should_not eq x_before
   end
 end

@@ -103,7 +103,7 @@ describe "scroll-space sweep: a matrix inside a scrolled panel" do
     app.build_tree
     renderer.settle_rendering(app)
 
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 60.0))
+    sv.scroll_offset = CrymbleUI::Vec2.new(0.0, 60.0)
     renderer.render_frame(app)
     sv.scroll_offset.y.should be > 0.0 # instrument
 

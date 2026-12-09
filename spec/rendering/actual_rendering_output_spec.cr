@@ -1,110 +1,41 @@
 require "../spec_helper"
 require "../../src/testing/test_render_backend"
+require "../../src/testing/test_renderer"
 
 # Tests that verify ACTUAL pixel output from rendering
 # Uses TestRenderBackend to check if content is really rendered (not white)
 
-# Helper to recursively render widget and children (NEW architecture support)
-# Primitives use widget-local coords, so we need to translate: widget-local → absolute → layer-local
-private def render_widget_and_children_recursive(widget : CrymbleUI::Widget, backend, offset_x : Float64, offset_y : Float64)
-  return if widget.skip_render?
-
-  # Get widget's absolute position (in window coords)
-  widget_abs_x = widget.absolute_bounds.x
-  widget_abs_y = widget.absolute_bounds.y
-
-  primitives = widget.get_primitives(widget.bounds)
-  primitives.each do |primitive|
-    case primitive
-    when CrymbleUI::FillRect
-      # Convert: widget-local → absolute → layer-local
-      abs_x = primitive.bounds.x + widget_abs_x
-      abs_y = primitive.bounds.y + widget_abs_y
-      local_bounds = CrymbleUI::Rect.new(
-        abs_x - offset_x,
-        abs_y - offset_y,
-        primitive.bounds.width,
-        primitive.bounds.height
-      )
-      backend.fill_rect(local_bounds, primitive.color)
-    when CrymbleUI::DrawRect
-      # Convert: widget-local → absolute → layer-local
-      abs_x = primitive.bounds.x + widget_abs_x
-      abs_y = primitive.bounds.y + widget_abs_y
-      local_bounds = CrymbleUI::Rect.new(
-        abs_x - offset_x,
-        abs_y - offset_y,
-        primitive.bounds.width,
-        primitive.bounds.height
-      )
-      backend.draw_rect(local_bounds, primitive.color)
-    when CrymbleUI::DrawLine
-      # Convert: widget-local → absolute → layer-local
-      abs_from_x = primitive.from.x + widget_abs_x
-      abs_from_y = primitive.from.y + widget_abs_y
-      abs_to_x = primitive.to.x + widget_abs_x
-      abs_to_y = primitive.to.y + widget_abs_y
-      backend.draw_line(
-        abs_from_x - offset_x,
-        abs_from_y - offset_y,
-        abs_to_x - offset_x,
-        abs_to_y - offset_y,
-        primitive.color
-      )
-    end
-  end
-
-  # Recursively render children (needed for Content and other container widgets)
-  widget.children.each do |child|
-    render_widget_and_children_recursive(child, backend, offset_x, offset_y)
-  end
-end
-
 describe "Actual Rendering Output" do
   describe "Panel content rendering to layer texture" do
     it "renders button primitives to panel layer (not blank) - NEW recursive architecture" do
+      renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
+      app = TestApp.new
       window = CrymbleUI::Window.new("Test", 800, 600)
       panel = CrymbleUI::WindowPanel.new("Panel", 100.0, 100.0, 200.0, 150.0)
       button = CrymbleUI::Button.new("Click") { }
-
       panel.add_child(button)
       window.add_child(panel)
+      app.root_widget = window
+      renderer.settle_rendering(app)
+      # The panel focuses its first control; with no keyboard focus the button shows its own plain fill.
+      CrymbleUI::Widget.focus_manager.clear_focus
+      renderer.settle_rendering(app)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
-      window.layout(constraints, CrymbleUI::Vec2.zero)
+      # The button's fill must be told apart from what shows where the button paints nothing: the panel
+      # behind it.
+      fill = CrymbleUI::Theme.current.button_background
+      fill.should_not eq CrymbleUI::Theme.current.panel_background
 
-      panel_layer = panel.layer.not_nil!
+      b = button.absolute_bounds
+      b.width.should be > 6.0 # instrument: the button has a box inside the panel to sample
+      b.height.should be > 6.0
+      b.x.should be >= 100.0
+      b.y.should be >= 100.0
 
-      # Create test backend for layer texture
-      backend = CrymbleUI::Testing::TestRenderBackend.new(
-        panel_layer.bounds.width.to_i,
-        panel_layer.bounds.height.to_i,
-        CrymbleUI::Color.new(255, 255, 255, 255)  # White background
-      )
-
-      # Apply layer offset (widgets use absolute coords, layer uses relative)
-      layer_offset_x = panel_layer.bounds.x
-      layer_offset_y = panel_layer.bounds.y
-
-      # Render all widgets in layer (Chrome, Content) AND their children (button) recursively
-      # This matches NEW architecture where button is child of panel/Content, not in layer.widgets
-      panel_layer.widgets.each do |widget|
-        render_widget_and_children_recursive(widget, backend, layer_offset_x, layer_offset_y)
-      end
-
-      # Check that SOME pixels are non-white (content was rendered)
-      white = CrymbleUI::Color.new(255, 255, 255, 255)
-      non_white_pixels = 0
-
-      20.times do |y|
-        20.times do |x|
-          pixel = backend.get_pixel(x, y)
-          non_white_pixels += 1 if pixel && pixel != white
-        end
-      end
-
-      # Should have SOME non-white pixels (button rendered)
-      non_white_pixels.should be > 0
+      # On screen, just inside the button's border (clear of its 1px border and its centred label), the
+      # panel layer composited the button's own fill.
+      renderer.backend.get_pixel(b.x.to_i + 3, b.y.to_i + 3).should eq fill
+      renderer.backend.get_pixel((b.x + b.width).to_i - 4, (b.y + b.height).to_i - 4).should eq fill
     end
 
     it "renders panel chrome to panel layer" do
@@ -118,7 +49,7 @@ describe "Actual Rendering Output" do
       panel_layer = panel.layer.not_nil!
 
       # Create test backend
-      backend = CrymbleUI::Testing::TestRenderBackend.new(
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(
         panel_layer.bounds.width.to_i,
         panel_layer.bounds.height.to_i
       )
@@ -183,7 +114,7 @@ describe "Actual Rendering Output" do
       root_layer = window.root_layer.not_nil!
 
       # Create test backend (use smaller size for testing)
-      backend = CrymbleUI::Testing::TestRenderBackend.new(200, 200)
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(200, 200)
 
       # Render button
       button_primitives = button.get_primitives(button.bounds)

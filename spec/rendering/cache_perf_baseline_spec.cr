@@ -49,10 +49,10 @@ describe "perf baselines (frame_widget_count regression detectors)" do
 
     renderer.reset_counters
     lr.reset_frame_counters
-    btn.mark_needs_render # one leaf changes appearance
+    btn.background_color = CrymbleUI::Color.new(200, 30, 30, 255) # one leaf changes appearance (a mark alone repaints what draws differently: nothing)
     renderer.render_frame(app)
-    puts "\n[baseline] one dirty leaf → frame_widget_count = #{lr.frame_widget_count}"
-    lr.frame_widget_count.should eq 1 # ONLY btn — not `other`, not the VStack
+    puts "\n[baseline] one dirty leaf → frame_widget_count = #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count}"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 1 # ONLY btn — not `other`, not the VStack
   end
 
   it "single QuickEntry cell edit re-renders a bounded set" do
@@ -71,8 +71,9 @@ describe "perf baselines (frame_widget_count regression detectors)" do
     lr.reset_frame_counters
     CrymbleUI::Widget.focus_manager.handle_text_input('X')
     renderer.render_frame(app)
-    puts "[baseline] cell edit → frame_widget_count = #{lr.frame_widget_count}"
-    lr.frame_widget_count.should be <= 2 # the edited cell (+ at most overlay); NOT the viewport (~15)
+    puts "[baseline] cell edit → frame_widget_count = #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count}"
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should be >= 1 # positive control: the edit was painted (a frame that painted nothing passes <= 2)
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should be <= 2 # the edited cell (+ at most overlay); NOT the viewport (~15)
   end
 
   it "scroll one line re-renders a bounded set" do
@@ -88,13 +89,18 @@ describe "perf baselines (frame_widget_count regression detectors)" do
     lr.reset_frame_counters
     matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), matrix.absolute_bounds.center)
     renderer.render_frame(app)
-    puts "[baseline] scroll one line → frame_widget_count = #{lr.frame_widget_count}"
+    puts "[baseline] scroll one line → frame_widget_count = #{CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count}"
+    # A step that creates no cell may run no content pass, and the ceiling below would hold on nothing: the step
+    # scrolled, and a cell it shows still shows its ink (the positive control)
+    matrix.scroll_offset.y.should be > 0.0
+    shown = matrix.visible_cell_indices
+    painted_ink?(matrix.active_cells[{shown[:rows].last, shown[:cols].first}]).should be_true
     # Was 6, "the newly-exposed row", until the ink-placement rule made a scroll frame repaint
     # every cell whose ink region moved; briefly 32, until the repaint was scoped to cells
     # that can actually be seen. What is left is the visible carriers, which genuinely move.
     # Real SFML cost of the rule at 1400x900 with sticky headers: +8.7ms per scroll frame, down
     # from +22.4ms (55 fps, was 31). The fixture is HEADERLESS and so measures the cheap shape.
-    lr.frame_widget_count.should be <= 20 # NOT the whole viewport (80) and NOT the tree
+    CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should be <= 20 # NOT the whole viewport (80) and NOT the tree
   end
 
   it "idle frames re-render nothing at all" do
@@ -112,7 +118,7 @@ describe "perf baselines (frame_widget_count regression detectors)" do
     3.times do
       lr.reset_frame_counters
       renderer.render_frame(app)
-      lr.frame_widget_count.should eq 0
+      CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 0
     end
 
     # ...and still free once scrolling has left every cell carrying a region.
@@ -121,7 +127,7 @@ describe "perf baselines (frame_widget_count regression detectors)" do
     3.times do
       lr.reset_frame_counters
       renderer.render_frame(app)
-      lr.frame_widget_count.should eq 0
+      CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count.should eq 0
     end
   end
 end

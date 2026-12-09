@@ -73,14 +73,14 @@ describe "the headless text instruments model line structure" do
     it "advances y per line and resets x, so a 3-line string inks 3 separate bands" do
       size = 14.0
       _cw, ch, _sw = char_box(size)
-      backend = CrymbleUI::Testing::TestRenderBackend.new(60, 60)
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(60, 60)
 
       # REACHABILITY FIRST: one line must ink its own band, or the "no ink" probes below
       # would pass on a backend that draws nothing at all.
       backend.draw_text("C", CrymbleUI::Vec2.new(0.0, 0.0), CrymbleUI::Color.new(0, 0, 0, 255), size)
       inked_in_band?(backend, 0, ch).should be_true
 
-      backend2 = CrymbleUI::Testing::TestRenderBackend.new(60, 60)
+      backend2 = CrymbleUI::Testing::TestRenderBackend.fixture(60, 60)
       backend2.draw_text("C\nC\nC", CrymbleUI::Vec2.new(0.0, 0.0), CrymbleUI::Color.new(0, 0, 0, 255), size)
 
       # Three bands, one per line. Today all three glyphs land in the first band.
@@ -92,7 +92,7 @@ describe "the headless text instruments model line structure" do
     it "restarts each line at the origin x rather than continuing across" do
       size = 14.0
       cw, ch, sw = char_box(size)
-      backend = CrymbleUI::Testing::TestRenderBackend.new(60, 60)
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(60, 60)
       black = CrymbleUI::Color.new(0, 0, 0, 255)
       backend.draw_text("C\nC", CrymbleUI::Vec2.new(0.0, 0.0), black, size)
 
@@ -112,7 +112,7 @@ describe "the headless text instruments model line structure" do
     it "leaves a single-line string inking exactly where it does today" do
       size = 14.0
       cw, ch, sw = char_box(size)
-      backend = CrymbleUI::Testing::TestRenderBackend.new(60, 60)
+      backend = CrymbleUI::Testing::TestRenderBackend.fixture(60, 60)
       black = CrymbleUI::Color.new(0, 0, 0, 255)
       backend.draw_text("CC", CrymbleUI::Vec2.new(0.0, 0.0), black, size)
 

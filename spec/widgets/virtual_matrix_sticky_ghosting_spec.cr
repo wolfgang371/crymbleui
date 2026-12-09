@@ -9,8 +9,8 @@ require "../../src/testing/test_renderer"
 # the layer buffer contains stale pixels from destroyed cells.
 #
 # Key detection points:
-# 1. Fresh-background detection: a new cell has last_rendered_layer_position == nil, so the
-#    renderer recaptures its background from the layer instead of memorizing ghost pixels
+# 1. New cells after a scroll: the window equals a fresh render at that scroll - no pixel of a
+#    destroyed cell (or of the cell that stood there before) shows under a new one
 # 2. Pixel opacity: All rendered pixels should be fully opaque (alpha=255)
 #    Transparent pixels indicate contamination from uninitialized buffer regions
 # 3. Sticky layer configuration: VirtualMatrix with sticky headers should properly
@@ -35,56 +35,75 @@ class StickyGhostTestAdapter
   end
 end
 
+# Sticky row 0 / col 0 as StickyGhostTestAdapter, each cell its own colour
+class ColorGhostTestAdapter
+  include CrymbleUI::Widgets::VirtualMatrix::MatrixAdapter
+
+  def initialize(@rows : Int32, @cols : Int32)
+  end
+
+  def get_scrollorder : {Array(Int32), Array(Int32)}
+    {(1...@rows).to_a + [0], (1...@cols).to_a + [0]}
+  end
+
+  def cell_paint(row : Int32, col : Int32) : CrymbleUI::Widget
+    SolidColorCell.new(CrymbleUI::Color.new((row * 37 % 256).to_u8, (col * 59 % 256).to_u8, ((row + col) * 13 % 256).to_u8, 255_u8))
+  end
+end
+
+GHOST_CONSTRAINTS = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
+
+# A 50 x 10 colour matrix, laid out and settled
+private def ghost_matrix
+  renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+  app = TestApp.new
+  matrix = CrymbleUI::VirtualMatrix.new(ColorGhostTestAdapter.new(50, 10), id: "ghost_detect")
+  app.root_widget = matrix
+  app.build_tree
+  matrix.layout(GHOST_CONSTRAINTS, CrymbleUI::Vec2.zero)
+  renderer.settle_rendering(app)
+  {renderer, app, matrix}
+end
+
+private def ghost_scroll(renderer, app, matrix, y : Float64) : Nil
+  matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, y)
+  matrix.mark_needs_layout
+  matrix.layout(GHOST_CONSTRAINTS, CrymbleUI::Vec2.zero)
+  renderer.settle_rendering(app)
+end
+
+# A fresh render at scroll `y`: scrolled, then every widget's primitives dropped and every layer cleared and
+# rendered whole (no pixel from before the scroll survives)
+private def ghost_fresh(y : Float64)
+  renderer, app, matrix = ghost_matrix
+  ghost_scroll(renderer, app, matrix, y)
+  app.root.not_nil!.reset_render_caches_recursive
+  CrymbleUI::Layer.active_layers(app.root.not_nil!).each(&.mark_needs_clear_and_render)
+  renderer.settle_rendering(app)
+  {renderer, matrix}
+end
+
 describe "VirtualMatrix sticky header ghosting detection" do
-  it "newly created cells have nil last_rendered_layer_position (auto-detects stale background)" do
-    renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
-    app = TestApp.new
-
-    adapter = StickyGhostTestAdapter.new(50, 10)
-    matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "ghost_detect")
-
-    app.root_widget = matrix
-    app.build_tree
-
-    constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
-    matrix.layout(constraints, CrymbleUI::Vec2.zero)
-    renderer.settle_rendering(app)
-
-    # Get initial visible rows
+  it "newly created cells after a scroll paint over no stale pixels (window = a fresh render at that scroll)" do
+    renderer, app, matrix = ghost_matrix
+    before = renderer.backend.capture_region_pixels(0, 0, 400, 300)
     initial_visible = matrix.visible_cell_indices[:rows].dup
 
     # Scroll down significantly to bring new cells into view
-    matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, 500.0)
-    matrix.mark_needs_layout
-    matrix.layout(constraints, CrymbleUI::Vec2.zero)
+    ghost_scroll(renderer, app, matrix, 500.0)
 
-    # Get new visible rows after scroll
-    new_visible = matrix.visible_cell_indices[:rows]
+    newly_visible_rows = matrix.visible_cell_indices[:rows].reject { |r| initial_visible.includes?(r) }
+    newly_visible_rows.should_not be_empty, "Expected new rows after scrolling 500px" # instrument
+    after = renderer.backend.capture_region_pixels(0, 0, 400, 300)
+    after.should_not eq(before) # instrument: the window shows the new cells
 
-    # Find cells that are newly created (visible now but not before)
-    newly_visible_rows = new_visible.reject { |r| initial_visible.includes?(r) }
-    newly_visible_rows.should_not be_empty, "Expected new rows after scrolling 500px"
-
-    # New cells have nil last_rendered_layer_position (never rendered).
-    # The renderer auto-detects this and fills with background color
-    # instead of capturing stale layer pixels (prevents ghosting).
-    new_cell_count = 0
-    cells_with_nil_pos = 0
-
-    matrix.active_cells.each do |key, widget|
-      row, col = key
-      if newly_visible_rows.includes?(row)
-        new_cell_count += 1
-        if widget.last_rendered_layer_position.nil?
-          cells_with_nil_pos += 1
-        end
-      end
-    end
-
-    if new_cell_count > 0
-      cells_with_nil_pos.should eq(new_cell_count),
-        "Expected all #{new_cell_count} new cells to have nil last_rendered_layer_position, but only #{cells_with_nil_pos} did"
-    end
+    # Each cell paints its own colour, so a pixel left by a destroyed cell (or by the cell that stood there before)
+    # under a new one is a wrong pixel
+    fresh_renderer, fresh_matrix = ghost_fresh(500.0)
+    fresh_matrix.scroll_offset.should eq(matrix.scroll_offset) # instrument: the same scroll
+    fresh = fresh_renderer.backend.capture_region_pixels(0, 0, 400, 300)
+    diff = after.zip(fresh).count { |(a, b)| a != b }
+    diff.should eq(0), "#{diff} px of the scrolled matrix differ from a fresh render at that scroll (stale pixels)"
   end
 
   it "layer background pixels are opaque (no transparency contamination)" do
@@ -191,8 +210,8 @@ describe "VirtualMatrix sticky header ghosting detection" do
 
     # Check ScrollView has sticky layers configured
     scroll_view = matrix.content_scroll_view.not_nil!
-    scroll_view.sticky_rows.should eq(1), "ScrollView should have 1 sticky row"
-    scroll_view.sticky_cols.should eq(1), "ScrollView should have 1 sticky col"
+    matrix.sticky_row_count.should eq(1), "the matrix should have 1 sticky row"
+    matrix.sticky_col_count.should eq(1), "the matrix should have 1 sticky col"
 
     # Sticky layers may or may not be created (depends on implementation)
     # Just verify scroll_view has the sticky configuration

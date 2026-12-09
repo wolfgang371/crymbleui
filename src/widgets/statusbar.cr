@@ -45,7 +45,8 @@ module CrymbleUI
     # 1. **Hover changes** → `App.update_hover()` detects the change
     # 2. **Callback invoked** → `on_hover_change` block runs
     # 3. **Explicit update** → User code sets `status.text = ...`
-    # 4. **Efficient render** → Setting `.text=` marks statusbar for render (not rebuild!)
+    # 4. **No rebuild** → Setting `.text=` re-renders the statusbar; a text with another line count changes its
+    #    height and re-lays the window out - never a rebuild
     # 5. **Next frame** → StatusBar renders with new text
     #
     # ## User Data Pattern
@@ -68,7 +69,7 @@ module CrymbleUI
     #
     # ## Performance
     #
-    # - **No flickering**: Text changes are render-only (no layout recalculation)
+    # - **No flickering**: A text of the same height is render-only (no layout recalculation)
     # - **No rebuilds**: Widget tree stays intact on hover
     # - **Minimal CPU**: Callback only runs when hover actually changes
     # - **Smooth updates**: Instant response with zero rebuild overhead
@@ -87,7 +88,7 @@ module CrymbleUI
 
         # Font scale (relative sizing: 0 = base, +1 = larger, -1 = smaller)
         # Default -1 for compact statusbar text (~12.7pt)
-        reactive_property font_scale : Int32 = -1, layout: true
+        reactive_property font_scale : Int32 = -1
 
         # Calculated font size (for internal use)
         def font_size : Float64
@@ -98,8 +99,8 @@ module CrymbleUI
         theme_property text_color, statusbar_text
         theme_property background_color, statusbar_background
         theme_property border_color, statusbar_border
-        reactive_property height : Float64, layout: true
-        reactive_property padding : Float64, layout: true
+        reactive_property height : Float64
+        reactive_property padding : Float64
 
         def initialize(
             text : String = "Ready",
@@ -126,8 +127,13 @@ module CrymbleUI
             "statusbar"
         end
 
+        # A window's statusbar docks to its bottom edge (in a panel it is content: the panel docks a top bar only)
+        def docked_edge : ResizeEdge
+            ResizeEdge::Bottom
+        end
+
         # Measure statusbar size - auto-sized height based on font, flexible width
-        def measure(constraints : BoxConstraints) : Size
+        def perform_measure(constraints : BoxConstraints) : Size
             # Measure text to get proper height including SFML padding
             text_size = measure_text(text, font_size)
 

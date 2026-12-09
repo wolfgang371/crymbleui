@@ -7,9 +7,9 @@ require "../../src/widgets/expanded"
 require "../../src/layout/vstack"
 require "../../src/testing/test_renderer"
 
-# a SELECTIVE panel resize re-blits the menubar over its full strip; its Menu children are
-# SEPARATE widgets that aren't dirty, so they're not re-blitted -> the menubar's chrome backend
-# (BlendNone-replaced) overwrites their text. Pin it headlessly via the COMPOSITED frame + a TEXT
+# On the texture path (since removed) a SELECTIVE panel resize re-blitted the menubar over its full strip; its Menu
+# children are SEPARATE widgets that weren't dirty, so they weren't re-blitted -> the menubar's chrome backend
+# (BlendNone-replaced) overwrote their text. Pin it headlessly via the COMPOSITED frame + a TEXT
 # (dark) pixel metric (the menu's own light bg masks a naive non-bg count), driven through the App's
 # handle_mouse_* selective-resize path (NOT panel.on_mouse_*, which my first repro wrongly used).
 describe "MenuBar text survives a selective panel resize" do
@@ -54,8 +54,8 @@ describe "MenuBar text survives a selective panel resize" do
     app.handle_mouse_move(CrymbleUI::Vec2.new(right + 30.0, panel.y + 200.0)) # widen, DURING the drag
     renderer.render_frame(app)
 
-    # The menu text must SURVIVE the selective resize. RED without the fix: the menubar's re-blit
-    # covers the strip and the non-dirty menus are never re-painted.
+    # The menu text must SURVIVE the selective resize. RED without the fix (texture path): the menubar's
+    # re-blit covered the strip and the non-dirty menus were never re-painted.
     dark_text.call.should be > 0
   end
 end

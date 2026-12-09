@@ -19,7 +19,7 @@ class SpacySpy < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width, 40.0)
   end
 
@@ -57,7 +57,7 @@ private def scrolled_spy(scroll : Float64)
   window.add_child(sv)
   app.root_widget = window
   renderer.render_frame(app)
-  sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, scroll))
+  sv.scroll_offset = CrymbleUI::Vec2.new(0.0, scroll)
   renderer.render_frame(app)
   {app, window, sv, spy}
 end
@@ -159,7 +159,7 @@ private def scrolled_drop(scroll : Float64, zone_got : Array(CrymbleUI::Vec2))
   app.root_widget = window
   renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
   renderer.render_frame(app)
-  sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, scroll))
+  sv.scroll_offset = CrymbleUI::Vec2.new(0.0, scroll)
   renderer.render_frame(app)
   {app, source, target, zone}
 end

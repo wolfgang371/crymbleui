@@ -84,8 +84,10 @@ export function createCrymble({ canvas, fontFamily, onClipboardWrite = () => {} 
     return ctx;
   }
 
-  // Fill a convex polygon as the GPU fills it, without antialiasing (a canvas path would add it): a pixel is in when
-  // its centre is inside; a centre exactly on an edge by the top-left rule - on a canvas standing for an SFML
+  // Fill a convex polygon without antialiasing (a canvas path would add it): a pixel is in when its centre is inside;
+  // a centre exactly on an edge is decided by this code's own rule for the page canvas (on the native window the GL
+  // implementation decides such a tie, so the library draws none there: docs/RENDERING_LAWS.md, "The window draws no
+  // tie"), the top-left rule - on a canvas standing for an SFML
   // RenderTexture (every one but the page's) left-and-BOTTOM, the RenderTexture being y-flipped (crymble-ui's
   // PixelSnap.fill_edge / fill_edge_y_flipped say the same for rects). Vertices are snapped to the GPU's sub-pixel grid first, so float noise in a rotated corner
   // cannot decide a tie - and every tie test below is exact arithmetic on that grid. Filled as row spans (fillRect),

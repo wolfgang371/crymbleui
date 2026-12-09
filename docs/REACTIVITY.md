@@ -40,31 +40,41 @@ a tracked cell — a bare local or constant is never tracked, in *any* of these 
 
 ## Version counting: how "stale?" is answered cheaply
 
-A node never diffs values. It compares **versions** (monotonic `UInt64` counters):
+A node never diffs values. It compares **versions** (`UInt64`). A source's version is a counter; a node's is a
+**token**, driven by its fold:
 
 ```
-node.version = node.local_rev  +  Σ (dep.version for each captured dep)
+node.fold    = node.local_rev  +  Σ (dep.version for each captured dep)    (the staleness signal)
+node.version = a token from one process-wide epoch, taken when the fold moves and on every recompute
 ```
 
 - A `Source.set` to a new value bumps that source's version and flags its dependents dirty.
 - `local_rev` is the node's *own* intrinsic change (content/layout `touch`) — for things that aren't
   expressed as a captured source.
-- Reading `node.version` re-folds the (cheap) dep sum; a clean node returns a memoized fold with **zero**
-  dep-walk. The expensive `to_primitives` recompute is deferred until something actually reads the value.
+- Reading `node.version` re-folds the (cheap) dep sum and takes a new token if it moved; a clean node returns
+  its token with **zero** dep-walk. The expensive `to_primitives` recompute is deferred until something reads
+  the value, and takes a token too.
+- Why a token, not the sum: a recompute re-captures the dependency set, and another set can sum to the same
+  number - a consumer comparing versions across recomputes (a damage record) would miss the change
+  (a focus border left on screen, measured). Every nonzero token is unique across nodes and generations (0 is "never computed") and none goes back,
+  so a token equal to one seen before means "this value, unchanged" - by the time the value is read.
 
 The frame trigger (`RenderTrigger`) sums every widget's version into one aggregate — along with each layer's
 `scroll_rev`, `position_rev`, `clear_rev`, and `render_rev` (the completeness token for a bare layer-level
 dirty-mark), so a scroll or a panel drag moves the aggregate without any widget re-rendering — and renders a
-frame **iff the aggregate moved**. No change → same number → 0% idle
+frame **iff the aggregate moved** (for a fixed widget set every token's rise moves it; a rebuild's change of the
+set is the rebuild trigger's). No change → same number → 0% idle
 CPU, no diffing, no dirty-walk. This is the same
 idea as Salsa / incremental-computation frameworks: identity by version, not by deep comparison.
 
 ## Node lifecycle: registration ↔ **dispose**
 
-Auto-capture is one-directional: a node's `get` adds it to each source's `@dependents`, and a source
-clears those only on its own next `set`. That is fine for a source that is set often, but the **global**
-sources (`Theme.@@current_source`, `FontSizing.@@zoom_index_source`) are set only on a rare theme/zoom
-toggle. Every widget's `@primitives_node` reads them while painting, so without an explicit release a
+Auto-capture adds a node to each source's `@dependents` on its `get`; a source clears those on its own next
+`set`, and a recompute first leaves every source it read last time (`dep.remove_dependent(self)`), so a source
+the node no longer reads stops reaching it - the node's registrations are what its last compute read. A node
+that is never recomputed again keeps its registrations, though. That is fine for a source that is set often,
+but the **global** sources (`Theme.@@current_source`, `FontSizing.@@zoom_index_source`) are set only on a
+rare theme/zoom toggle. Every widget's `@primitives_node` reads them while painting, so without an explicit release a
 *discarded* widget generation would stay pinned forever via `Source.@dependents → node → on_dirty → widget`
 — an unbounded per-rebuild leak.
 
@@ -72,19 +82,21 @@ So a node has an end-of-life: **`CacheNode#dispose`** unregisters it from every 
 (`dep.remove_dependent(self)`) and drops its `on_dirty` hook. It runs on the trees that are actually thrown
 away:
 
-- **`App#rebuild`** calls `old_root.dispose_subtree` after reconcile — the new tree is built fresh and never
-  inherits a `@primitives_node`, so the old and new node sets are disjoint and disposing the old ones is safe.
-- **`Window#remove_overlay`** / the orphan branch of `cleanup_orphaned_overlays` dispose a dropped popup/menu
+- **`App#rebuild`** calls `old_root.dispose_subtree` after reconcile and before the layer sweep, once — the new tree
+  is built fresh and never inherits a `@primitives_node`, so the old and new node sets are disjoint and disposing the
+  old ones is safe (the sweep then finds the old widgets dead and leaves them alone).
+- **`Window#remove_overlay`** disposes a dropped popup/menu - a closed one, or one whose box or menu left its tree
+  (`PopupHost` / `Menu#leave_live_own` close it)
   (overlays live outside `@children`, migrated live across rebuilds, so they're released on their own drop
   path, not by the `old_root` walk).
 
-Disposing is node-only: it never touches `@background_backend` (carried into the new tree by
-`copy_state_from`) or focus/parent. It's terminal by construction — a disposed node's widget is unreachable
+Disposing is node-only: it never touches focus/parent (a widget holds no surface - pixels live in its layer's
+buffer). It's terminal by construction — a disposed node's widget is unreachable
 from `@root`, so it never paints again; and if one somehow did, `get_primitives` lazily mints a fresh node
 (self-healing, no corruption).
 
 **`Widget#dispose_pull_nodes` is the override seam.** The base releases `@primitives_node` (the only pull
-node today). A widget that owns another pull node (e.g. a future `KeyedCached` buffer that reads zoom) MUST
+node today). A widget that owns another pull node MUST
 override it as `super` + dispose its own — the contract is *every pull node a widget owns is released here*,
 so the leak fix stays complete as new node-backed widgets are added.
 
@@ -94,10 +106,9 @@ so the leak fix stays complete as new node-backed widgets are added.
 live. These are independent:
 
 1. **Dependency freshness** — auto-captured reads + the version fold. "Are my primitives up to date?"
-2. **Spatial coherence** — a geometric key (a buffer position) carried in lockstep, e.g. the VirtualMatrix
-   viewport-cache slot. "Where do my cached pixels sit, and did the viewport move?" The concrete class is
-   `KeyedCached(T, K)` (`cached.cr`): it recomputes on *either* a version change or a key change
-   (`@value_stale || @key != key`), where the key is a geometric position that never enters the version sum.
+2. **Spatial coherence** — a geometric position (where a buffer sits) carried beside the values. "Where do my cached
+   pixels sit, and did the viewport move?" No node in `cached.cr` carries it: a layer keeps its buffer's position
+   itself (`Layer#buffer_origin`), and that position never enters a fold.
 
 Conflating them is what makes scroll/cache code confusing. Scroll is *mostly* axis 2 (re-blit the buffer at a
 new offset — no widget re-renders); a value edit is axis 1. Keep them apart and each is simple.
@@ -115,19 +126,18 @@ To declare a widget field you pick **one macro**:
 | macro | gives you | use it for |
 |---|---|---|
 | **`reactive_property name : T`** | a `Source(T)` field + getter (`.get`, auto-captures) + setter (`.set`, notifies) | any reactive value — **the default** |
-| **`reconcile_property name : T`** | a *plain* ivar (no `Source`) carried across a rebuild | a managed `Layer`/`Widget` ref — infrastructure, never painted; a widget's own press/drag state (press point, drag anchor): a rebuild between press and release hands the release to a fresh instance (CLAUDE.md, Common Pitfalls) |
+| **`reconcile_property name : T`** | a *plain* ivar (no `Source`) carried across a rebuild | a managed `Widget` ref — infrastructure, never painted (a widget's own `Layer` needs no macro: it carries by its type); a widget's own press/drag state (press point, drag anchor): a rebuild between press and release hands the release to a fresh instance (CLAUDE.md, Common Pitfalls) |
 | **`theme_property name, key`** | a getter that resolves the global `Theme` `Source` live | a color that should follow the theme |
 
 So `reactive_property color : Color` *is* "a `Source(Color)` field, plus `color`/`color=` that auto-capture
 and notify." Read the getter (`color`, **never `@color`** — that's the raw `Source` object) in
-`to_primitives`, and a change re-renders. That's the whole contract. Two optional flags refine
-`reactive_property`:
+`to_primitives`, and a change re-renders; read it in `measure`, and a change re-lays out what its size reaches
+(below). That's the whole contract. One optional flag refines `reactive_property`:
 
-- **`layout: true`** — the setter *also* calls `mark_needs_layout`. Use when the field changes the widget's
-  size/position. (Layout is an imperative pass, not a pull node, so it must be poked explicitly —
-  auto-capturing it would mean rebuilding layout as a node tree, a Flutter-scale rewrite we declined.)
 - **`reconcile: true`** — the value survives a DSL rebuild: `@[Reconcile]` + a build-shadow carry it from the
   old widget instance (the app's build value wins if *it* changed).
+
+There is no layout flag: a field's layout channel is DERIVED from where it is read (the next section).
 
 `theme_property name, key` is `reactive_property`'s cousin for theme colors, and the one real difference is
 **the default**. A `reactive_property` freezes a *constant* default (`= Color::White`); `theme_property`
@@ -164,12 +174,14 @@ adopts a `Source(Bool)` the same way (a click writes it two-way); across widgets
 `Source`"**. (The old plain-state checkbox auto-toggle sugar now lives on a separate keyword, `checkbox(toggle: state_var)`,
 so `bind:` is never overloaded to mean two different things.) `combo_box(bind: src)` adopts a `Source(Int32)` — the
 selected **INDEX**, not the value (derive the value via `items[idx]`); it is index-only, so `bind:` with an editable
-combo (whose free-typed text can't round-trip an `Int32`) raises. `selected_index` is itself `reconcile: true`, but
-that's a no-op for a bound combo — the reconcile carry is an identity *assignment* of the (shared) Source, never a
-`.set`, so it can't clobber the caller's cell. **Invariant (all bind: widgets): pass a STABLE `Source` (an app ivar),
+combo (whose free-typed text can't round-trip an `Int32`) raises. `selected_index` is itself `reconcile: true`, but a
+field that holds a caller's cell is never carried (`Widget#auto_copy_reconcile_properties`): a combo REBOUND to
+another row's `Source` keeps the new build's cell (carrying the old one would write the pick into the old row whenever
+the two held the same value), and a combo whose app drops `bind:` starts from its build value, leaving the old cell
+alone. **Invariant (all bind: widgets): pass a STABLE `Source` (an app ivar),
 not a fresh one per build** — the same discipline as a stable `id:`. **Enforced:** a bound widget whose `Source`
 changes identity on two consecutive rebuilds logs a one-time `WARNING` (gated on `Widget.enable_warnings`; test
-counter `Widget.bind_stability_warnings`), catching the fresh-`Source.new(...)`-in-`build()` footgun. A *legitimate*
+counter `Widget::Counters.bind_stability_warnings`), catching the fresh-`Source.new(...)`-in-`build()` footgun. A *legitimate*
 one-time rebind (identity changes once, then settles) does not trip it — the guard needs two consecutive swaps.
 (Still open: binding a multi-select `combo_box` to a `Source(Set(Int32))`, and binding an editable combo's text —
 both future work.)
@@ -185,21 +197,48 @@ desync. Structure-gating state still uses `request_rebuild`.
 an annotation, chooses what a change invalidates:
 
 - **Read it in `to_primitives`** → render-reactive. A change re-renders. (Auto-capture.)
-- **Read it in `measure`/`perform_layout`** → it feeds layout. That pass isn't a pull node, so the edge isn't
-  auto-captured; the `layout: true` setter pokes `mark_needs_layout` instead.
+- **Read it in `measure`** (or `min_intrinsic_*`, `natural_width` - the size queries) → it feeds layout. The getter
+  called while a query runs registers the widget answering as the field Source's LAYOUT READER (`Source#add_layout_reader`;
+  `src/core/layout_input.cr`); a changed write tells it. The told widget asks again every question it was asked (the
+  answers are held on it, each with its asker - who asked, not "the parent": a panel's content floor, a grid sizing
+  its grandchildren, a menu reading its items' labels) and only an asker whose answer moved re-lays out, under the
+  constraints it was last given; up the askers while answers move. A same-size label write lays out nothing above
+  the label. Every `perform_layout` takes its size from `measure` and its children's boxes from the plan that measure
+  kept (a container's `KeptPlans`), so what a plan reads is read in measure - nothing is declared per field
+  (docs/RENDERING_LAWS.md, "A layout input change"). A value with writers no setter sees (a `bind:` Source the app
+  writes, an edit) needs nothing more: the read registered the widget on that Source, whoever writes it - TextInput's
+  loose measure reads `value`, so a keystroke that keeps the line count lays out nothing, one that adds a line moves
+  what is below.
+- **Read it in `perform_layout`** → PLACEMENT (where a widget puts itself or its content: a panel's geometry, a
+  LayerBox's x/y). The read registers the widget too, on the placement channel: a write re-lays out that widget
+  alone at its last constraints - no measure, no asker (a placement read must not cost the measures a size read
+  costs: a panel drag). No setter marks it (one exception: ScrollView's sticky extents, below). A scroll offset is
+  no placement: a view lays its content out at the origin and composites the offset, so a scroll reads in no layout
+  and lays nothing out.
 - **Leave it a plain ivar** → inert and free. Fields read thousands of times per frame in a hot loop (a
   matrix cell's `bounds`, `buffer_pos`) stay plain on purpose — a `.get` probe is wasteful per-cell, fine for
-  an on-change value.
+  an on-change value. So does a field read on the composite path, where a tracked read would subscribe whatever
+  node computes there on every frame: a ScrollView's sticky extents (each band layer's rect). Its setter asks for
+  what a write moves, the library's only setter that tells the placement channel by hand (WindowPanel's
+  `title_bar_leading=` marks a layout, no placement): a band that appears or goes is its view's layout's
+  (`placement_input_changed`, once laid out), a band that only lies elsewhere is a pass of that band
+  (`Layer#mark_needs_render`) - nothing above or below is laid out, and an equal write asks for nothing.
 
 There is deliberately **no "untracked read / silent write" escape hatch** — a write whose follow-up you can
 forget is the exact garbling we removed, wearing a new hat. If a write must not trigger a channel, that's a
-channel *choice* (read it elsewhere), not a silent poke.
+channel *choice* (read it elsewhere), not a silent poke. A gesture writes plainly: what its widget's layout places
+by costs that widget one self re-layout once a frame (a WindowPanel's drag, resize and maximize; a VirtualMatrix's
+resize release, which commits the line sizes its layout places by - the drag's moves are in flight, served by its
+flush), and what no layout reads lays nothing out - a scroll offset (a compositing input) or a
+VirtualMatrix's cursor, each clamped where it is read, so no layout writes a range correction back.
 
 ### The cross-layer boundary
 
 Auto-capture reaches a value only through a node. A `CachePolicy::Never` widget (one that re-renders every
-frame, e.g. an animating cursor overlay) has *no* node, so it cannot auto-capture a value it reads from
-another widget. Those rare cross-layer reads need an explicit signal (or the reader made node-backed). This
+frame, e.g. a drag ghost) has *no* node, so it cannot auto-capture a value it reads from another widget. Those
+rare cross-layer reads need an explicit signal, or the reader made node-backed - as a `VirtualMatrix`'s cursor and
+drag overlays are: `Dynamic`, they capture the grid's Sources (the flash phase among them) and poll once per frame
+what no Source holds (`poll_overlay_inputs`). This
 is a real boundary, not a wart — it's the seam between the per-node pull model and genuinely
 render-every-frame widgets.
 

@@ -91,6 +91,39 @@ See `docs/REACTIVITY.md` for the full model (auto-capture, version counting, the
 
 In DSL-style apps, `build()` creates the **entire widget tree from scratch** on every call. The framework reconciles old and new trees, preserving widget state via `copy_state_from`.
 
+**Which old widget a new one takes its state from** (App#reconcile_children). Among one parent's children, each
+old widget gives its state to at most one new widget:
+
+- **An id is identity.** The k-th new sibling with id `x` takes the state of the k-th old sibling with `x`. Dropping
+  an id between builds starts that widget fresh; giving one does too. An id match whose class changed copies no
+  state, but its children are still matched.
+- **Id-less widgets keep their order among themselves.** The k-th id-less new sibling takes the k-th id-less old
+  one's state if they are of the same class, and starts fresh otherwise. Adding, removing or moving siblings that
+  have ids does not disturb them.
+- **A widget the app keeps across builds** (the same instance returned again) stays itself and takes no other
+  widget's state. Re-added by the build, it leaves its old parent's list (one list: `add_child` moves it).
+- The root follows the same rule.
+
+What this means for an app:
+
+- Give a stable id to any stateful widget (a scroll view, a text field, a combo box, a panel) whose siblings come and
+  go. A conditional label or spacer counts as a sibling that comes and goes.
+- Ids are matched among siblings only, not across the tree. An id is looked up only among the children of a parent
+  that was itself matched, so an id'd widget inside an id-less container that shifts starts fresh. Put the id on the
+  container, or on the conditional sibling.
+- Duplicate sibling ids are matched in order and reported once per parent and id (`Widget::Counters.duplicate_id_warnings`);
+  `find` answers the first.
+
+**What a successor takes besides its `@[Reconcile]` state: its predecessor's own layers.** Every instance variable
+holding a Layer the old widget owns goes to the new one, by its type - no annotation (Widget#auto_copy_reconcile_
+properties; a Layer the old widget only points at, and `@render_layer`, stay where they are). The window's content
+layer, a scroll view's content, bar and bands, a panel's, a matrix's layers: each carries with its buffer and its
+record, so a rebuild with nothing changed repaints nothing. An own layer is made lazily, at first use, never in the
+constructor (`assert_no_constructor_layer`); a layer a widget drops when its configuration changes (a band whose
+stickiness went off) is released as it drops. A widget's INTERNAL child - one the build does not make, as a matrix's
+chrome ScrollView - pairs like a DSL child when the new widget lists it, with its stable id, by the end of its
+`copy_state_from` (the child reconcile runs after it): it takes its predecessor's state and layers the same way.
+
 **`request_rebuild`** tells the framework: "my app state changed — call `build()` again on the next frame."
 
 **When to call `request_rebuild`:**
@@ -114,7 +147,9 @@ instance's primitives with what the layer buffer holds. (A structural `mark_need
 auto_size handover does, is a layout by intent.) The base class does this for the focus flash (`Widget#copy_state_from`
 writes `@focus_highlighted` before the focus transfer).
 
-**Avoid `mark_needs_layout` from app code** — in DSL apps, `mark_needs_layout` propagating to root triggers a full rebuild. Use `mark_needs_render` for visual-only changes, or `request_rebuild` for structural changes.
+**Structure changes go through `request_rebuild`** — only it rebuilds a DSL app (`App#needs_rebuild?`); a
+`mark_needs_layout` that reaches the root lays the tree out again but does not rebuild it. Use `mark_needs_render`
+for visual-only changes.
 
 ### Renderers, and driving the loop
 
@@ -122,25 +157,27 @@ Four classes share the rendering engine, each adding what its setting needs:
 
 | | what it is | who uses it |
 |---|---|---|
-| `LayerRenderer` (module) | the engine: layout-driven layer rendering, the blit plans, `composite_region`, zoom response | every renderer |
+| `LayerRenderer` (module) | the engine: layout-driven layer rendering, the damage repaint, `composite_region`, zoom response | every renderer |
 | `WindowRenderer` (abstract class) | a window app: the loop's decisions, event dispatch (`LibCSFML::Event` in), cursor choice, the frame (`render_frame`), the composite decisions (`composite_layer_to_window`, chrome borders) | `SFMLRenderer`, and the web flavour's renderer |
-| `SFMLRenderer < WindowRenderer` | the native platform: the SFML window, its events and cursors, the font, drawing a layer region or a border onto the window, and the blocking `run` loop | desktop apps (`CrymbleUI.run`) |
+| `SFMLRenderer < WindowRenderer` | the native platform: the SFML window (its backend, `CrSFMLBackend.window`, which every window draw goes through), its events and cursors, the font, and the blocking loop's two waits (`run` = `start` + `WindowRenderer::BlockingLoop#run_loop`) | desktop apps (`CrymbleUI.run`) |
 | `Testing::TestRenderer` | headless: no window, no OS loop; mirrors the loop's render decision (`loop_would_render?`) | the specs |
 
 A platform implements `WindowRenderer`'s hooks (`has_window?`, `window_open?`, `window_size`, `poll_event`,
 `display_window` + `after_display`, `present_after_failure`, `apply_window_title`, `apply_cursor`,
-`on_window_resized`, `draw_layer_region`, `draw_border_rect`, `render_primitives`, the backend factories and
-`clear_window_background`) and runs the SAME decisions as every other platform - nothing of the loop or the
-dispatch is copied per platform. `has_window?` (false headless) is what the shared half's guards ask, not
-`window_open?`: after a quit inside a dispatch, the iteration's frame still renders on the closed window, so its
-end (`App#finish_frame`) runs.
+`on_window_resized`, `window_backend`, the backend factories) and runs the SAME decisions as every other platform -
+nothing of the loop or the dispatch is copied per platform. A platform whose window system blocks includes
+`WindowRenderer::BlockingLoop` and adds its two waits, `wait_event` and `pause` (SFML; the web, whose host owns the
+frame clock, has neither). `has_window?` (false headless) is what the shared half's guards ask, not `window_open?`:
+after a quit inside a dispatch, the iteration's frame still renders on the closed window, so its end
+(`App#finish_frame`) runs.
 
 **Driving the loop.** One iteration is: platform work due before it (`before_iteration`), the queued events
 (`EventBatch` through `dispatch`), the expired timers, then `finish_iteration` - a pending rebuild, else the pull
 (`RenderTrigger`), the input barrier's and the flushed frame's force, and the frame. Two drivers:
 
-- `SFMLRenderer#run` blocks: with timers due it drains events and sleeps in chunks until the next one (a redraw,
-  the barrier or a flushed frame ends the wait early); without timers it waits for an event. Its first
+- `SFMLRenderer#run` blocks (`start`, then `BlockingLoop#run_loop`, until the window closes): with timers due it
+  drains events and sleeps in chunks until the next one (a redraw, the barrier or a flushed frame ends the wait
+  early); without timers it waits for an event. Its first
   iteration renders whatever it finds: with timers due, `needs_redraw = true` ends the first wait at once;
   without timers it waits in `wait_event` first, and the window system's own startup events (Resized,
   FocusGained on map) end that wait.
@@ -152,8 +189,25 @@ end (`App#finish_frame`) runs.
 When timers fired, their verdict is ASSIGNED to the redraw decision (it can replace a redraw an event in the same
 iteration forced; the iteration's pull then decides) - the loop's rule as it has always been, now stated once in
 `WindowRenderer#fire_timers`. Pinned headlessly by `spec/rendering/window_renderer_spec.cr` (a scripted platform
-driven with real `LibCSFML::Event`s, in the CI command) and through the real SFML window by
-`spec/autotest/tick_autotest.cr`, `run_loop_autotest.cr` and `timer_rebuild_autotest.cr`.
+driven with real `LibCSFML::Event`s, in the CI command) - `run_loop` there too, over a scripted wait: it returns
+on a quitting first frame and on a quit with no timer pending (its limit: the script's wait raises where SFML's
+blocks, and its pause raises - the timer branch's sleeps are not driven headlessly); through the real SFML window,
+`start` + `tick` by `spec/autotest/ledger_parity_autotest.cr` and `run`'s idle timer path by the parity sweep
+(`tools/sfml-parity.sh`), which timers alone drive to its end.
+
+**The window lives on a pinned thread.** A GL context is current per OS thread, and Crystal's execution-context
+runtime moves a scheduler blocked in a marked syscall (`Fiber.syscall`: `open()`, `flock`, `getaddrinfo`) onto
+another OS thread - a render loop it moved finds no context current, and SFML's next `glXMakeCurrent` fails ("Failed
+to activate the window's context"). So `SFMLRenderer` makes its window, cursors, font and clipboard in `start`
+(`ensure_window`, never in the constructor), and `run` runs `start` and the loop through `CrymbleUI.on_gui_thread`
+(`src/core/gui_thread.cr`): inline when the caller is already in an `Isolated` execution context (`CrymbleUI.run`
+puts `build_tree` there too), else in a new one it waits for. A `start` + `tick` host drives the frames itself and must
+already be on that thread (`ledger_parity_autotest` wraps itself in `CrymbleUI.on_gui_thread`). While the GUI thread runs, an
+app's `spawn` and a `Signal#trap` handler run in parallel with it on the default context: they never touch widgets
+or GL, and hand results over through the scheduler or a channel. A runtime without execution contexts (an older
+Crystal, the web flavour's `-Dwithout_mt`) is single-threaded and runs inline. Pinned by
+`spec/core/gui_thread_spec.cr` (headless: the block stays on one OS thread through the move the runtime makes, made
+every time by `spec/support/thread_move.cr`; and `run` reaches its loop only through it).
 
 ### 3. Testability First
 
@@ -184,10 +238,6 @@ Performance requires aggressive caching, but caching is the source of bugs. How 
 ┌────────────────────────────────────────────────┐
 │  CACHE LAYER SYSTEM                            │
 ├────────────────────────────────────────────────┤
-│  Static Cache (rarely changes)                 │
-│  - Window chrome, static panels                │
-│  - Invalidate on: layout changes only          │
-├────────────────────────────────────────────────┤
 │  Dynamic Cache (changes on interaction)        │
 │  - Panel content, buttons, text                │
 │  - Invalidate on: state changes                │
@@ -211,13 +261,12 @@ abstract class Widget
 end
 
 enum CachePolicy
-  Static   # Cache aggressively, rarely invalidate
   Dynamic  # Cache but invalidate on state changes
   Never    # Always render fresh
 end
 ```
 
-In practice, `Dynamic` is the default for all widgets. `Static` is currently unused by any widget. `Never` is declared by the widgets that must regenerate every frame: `CursorOverlayWidget` (the cursor highlight band in `VirtualMatrix`) and the drag ghosts, `GhostWidget` (the default, with its label) and `SimpleGhostWidget` (a custom preview's). All other widgets inherit `Dynamic`.
+In practice, `Dynamic` is the default for all widgets. `Never` is declared only by the drag ghosts, `GhostWidget` (the default, with its label) and `SimpleGhostWidget` (a custom preview's). All other widgets inherit `Dynamic` - a `VirtualMatrix`'s cursor and drag overlays among them: each is derived, its node capturing every input as a Source (the cursor flash phase included).
 
 ### Cache Invalidation Rules
 
@@ -578,7 +627,7 @@ The `Widget` base class (`src/core/widget.cr`) provides:
 | macro | what it gives you | use it for |
 |---|---|---|
 | **`reactive_property name : T`** | a `Source(T)` field + a getter that **auto-captures** when read in `to_primitives`, and a setter that notifies dependents | any reactive value — **the default** |
-| **`reconcile_property name : T`** | a *plain* ivar (no `Source`) carried across a DSL rebuild via `@[Reconcile]` | a managed `Layer`/`Widget` ref — infrastructure, never painted |
+| **`reconcile_property name : T`** | a *plain* ivar (no `Source`) carried across a DSL rebuild via `@[Reconcile]` | a managed `Widget` ref — infrastructure, never painted (a widget's own `Layer` carries by its type, no macro; `@[Reconcile]` on one is a compile error) |
 | **`theme_property name, key`** | a getter that resolves the global `Theme` color live (an explicit override wins) | a color that should follow the theme |
 
 ```crystal
@@ -587,13 +636,15 @@ class Button < Widget
 
   reactive_property text_color : Color           # read in to_primitives → change re-renders
   reactive_property background_color : Color
-  reactive_property padding : Float64, layout: true  # also re-layouts on change
+  reactive_property padding : Float64                # read in measure → a change re-lays out what it reaches
 end
 ```
 
-**Two flags refine `reactive_property`:**
+**Where it is read decides the channel; one flag refines `reactive_property`:**
 
-- **`layout: true`** — the setter *also* calls `mark_needs_layout`. Use when the field changes the widget's size/position. Layout is an imperative pass (not a pull node), so a layout-affecting change must poke it explicitly; auto-capture alone won't.
+- read in `to_primitives` → a change re-renders; read in `measure` (the size queries) → it is a layout input: the
+  widget re-asks the answers it gave, and only what they moved re-lays out (docs/RENDERING_LAWS.md, "A layout input
+  change"); read only in `perform_layout` → placement, served by its setter (REACTIVITY.md).
 - **`reconcile: true`** — the value survives a DSL rebuild (`@[Reconcile]` plus a plain build-shadow that the reconciler compares by `==`). Use for state that must persist across rebuilds (e.g. `scroll_offset`, a selected color).
 
 **Rule of thumb: Source-back what renders.** Read the field's *getter* (`text_color`, never the `@text_color` ivar — that's the raw `Source` object) inside `to_primitives`, and a change re-renders automatically. A field never read while painting doesn't earn a `Source`: a managed object uses `reconcile_property`, and a handful of structural state fields (`visible`/`enabled`/`focus_highlighted`) keep an explicit `mark_needs_render` because they're gates, not paint content. (A rebuild carries `focus_highlighted` onto the fresh instance WITHOUT that mark - see "copy_state_from carries state" above.)
@@ -712,9 +763,9 @@ end
 
 ## Cache Implementation Strategy
 
-### Two-Level Caching: Primitives + Textures
+### Two-Level Caching: Primitives + Layer Buffers
 
-**Important**: Cache primitives (lightweight), then optionally cache rendered textures (expensive).
+**Important**: Cache primitives per widget (lightweight); pixels are cached per LAYER, never per widget.
 
 #### Primitive Cache (Level 1) - ESSENTIAL
 
@@ -724,16 +775,17 @@ end
 - Cheap to store (~200 bytes per widget)
 - Avoids re-running `to_primitives()` logic
 
-**Always used**: Yes, for Dynamic and Static policies
+**Always used**: Yes, for the Dynamic policy
 
-#### Texture Cache (Level 2) - OPTIMIZATION
+#### Layer Buffer (Level 2) - THE PIXELS
 
-**Purpose**: Performance optimization for expensive rendering
-- Stores rendered pixels in GPU memory (2MB per 800x600 texture)
-- Only beneficial for complex static content (1000s of primitives)
-- NOT helpful if content changes frequently (animations, live updates)
+**Purpose**: a layer's buffer holds its widgets' pixels across frames
+- Stores rendered pixels in GPU memory (2MB per 800x600 buffer)
+- A pass repaints only its damage - where the layer's record and its widgets now differ - from the
+  widgets' cached primitives (Level 1); unchanged widgets keep their pixels
+- A drag or a scroll inside the buffer moves or resamples the buffer, repainting nothing
 
-**Selectively used**: Only for Static policy widgets (window chrome, large static panels)
+**Always used**: every layer repaints damage - the one render path (LAYER_RENDERING_ARCHITECTURE.md, "Damage Repaint")
 
 ### Base Widget Class Manages ALL Caching
 
@@ -742,19 +794,16 @@ end
 
 - **`Never`** — always regenerate (menus, popups, animations). No node.
 - **`Dynamic`** (the default) — primitives live in a **memoized pull node** (`Cached(Array(DrawPrimitive))`, `src/core/cached.cr`) whose recompute is `to_primitives`. The node auto-captures the reactive values it reads while painting and is validated by **version**, not by a dirty flag: a clean node returns its memoized result with no `to_primitives` call; a change to a captured `Source` (or a `touch` from `mark_needs_layout`/content) moves the version, and the next read re-derives. Correct by construction — a value the widget reads can't be forgotten.
-- **`Static`** — cache the primitives once, forever (window chrome).
 
 ```crystal
 # Widget base class (widget.cr) — sketch; see src/core/widget.cr for the real thing
 abstract class Widget
   @primitives_node : Cached(Array(DrawPrimitive))?   # Dynamic policy
-  @cached_primitives : Array(DrawPrimitive)?         # Static policy
 
   def get_primitives(bounds : Rect) : Array(DrawPrimitive)
     case cache_policy
-    when CachePolicy::Never   then to_primitives(bounds)
-    when CachePolicy::Dynamic then (@primitives_node ||= make_node).get  # version-keyed, auto-capturing
-    when CachePolicy::Static  then @cached_primitives ||= to_primitives(bounds)
+    in CachePolicy::Never   then to_primitives(bounds)
+    in CachePolicy::Dynamic then (@primitives_node ||= make_node).get  # version-keyed, auto-capturing
     end
   end
 
@@ -795,7 +844,7 @@ class MenuItem < Widget
     end
   end
 
-  # That's it! No @cached_primitives, no cache logic
+  # That's it! No cache field, no cache logic
   # Base class handles all caching automatically
 end
 ```
@@ -808,9 +857,9 @@ end
 
 ### Layer-Based Render Caching
 
-Texture-level caching is handled by the layer architecture, not a per-widget `RenderCache` object. Each `Layer` owns a `RenderBackend` (an off-screen texture); the `LayerRenderer` composites all layers onto the window each frame. Per-widget render backends (`widget_backend`) are allocated by the renderer and hold the last-painted pixels for that widget — they are blitted from the blit-plan without re-running `to_primitives` when the widget's primitive cache is still fresh. The `buffer_origin` mechanism within viewport-cache layers handles large virtual grids by keeping only a window of rows/columns in GPU memory and shifting the origin on scroll.
+Texture-level caching is handled by the layer architecture, not a per-widget `RenderCache` object. Each `Layer` owns a `RenderBackend` (an off-screen texture); the `LayerRenderer` composites all layers onto the window each frame. No widget holds a render backend: every layer repaints damage from a record of what its buffer holds. The `buffer_origin` mechanism within viewport-cache layers handles large virtual grids by keeping only a window of rows/columns in GPU memory and shifting the origin on scroll.
 
-See `docs/LAYER_RENDERING_ARCHITECTURE.md` for the full layer tree, blit-plan, and buffer-origin model.
+See `docs/LAYER_RENDERING_ARCHITECTURE.md` for the full layer tree, damage-repaint, and buffer-origin model.
 
 ### Cache Benefits with Primitives
 
@@ -824,9 +873,9 @@ The primitive-based pipeline is fully in place. The durable shape it settled int
 
 - **DrawPrimitive infrastructure**: a `DrawPrimitive` base with concrete structs (`FillRect`, `DrawText`, …) and the `PrimitiveBuilder` DSL mixin. Every widget implements `to_primitives(bounds)`; the old `render(context)`/`PaintContext` path is gone.
 - **Backend-only renderer**: `SFMLRenderer` executes primitives and knows nothing about widgets.
-- **Cache policies**: a `CachePolicy` enum (`Never`/`Dynamic`/`Static`) on `Widget`, with `Dynamic` the default. `Never` is declared by the widgets that must regenerate every frame: `CursorOverlayWidget` (cursor highlight bands in `VirtualMatrix`) and the drag ghosts, `GhostWidget` and `SimpleGhostWidget`. `Static` is currently unused by any widget. All other widgets inherit `Dynamic`. There is no ad-hoc per-widget cache-skipping (`is_a?(Popup)` checks) — policy plus the version-keyed node decide everything.
+- **Cache policies**: a `CachePolicy` enum (`Never`/`Dynamic`) on `Widget`, with `Dynamic` the default. `Never` is declared only by the drag ghosts, `GhostWidget` and `SimpleGhostWidget` (a `VirtualMatrix`'s cursor overlay is `Dynamic`, derived from Sources). All other widgets inherit `Dynamic`. There is no ad-hoc per-widget cache-skipping (`is_a?(Popup)` checks) — policy plus the version-keyed node decide everything.
 
-**Optional optimizations not all enabled by default**: texture caching for expensive widgets, dirty-rectangle tracking, batched primitive rendering, GPU acceleration via alternate backends.
+**Optional optimizations not enabled**: batched primitive rendering, GPU acceleration via alternate backends. (Dirty-rectangle repaint is the render path itself: every layer repaints its damage.)
 
 ## Testing Strategy
 
@@ -1038,7 +1087,7 @@ non_white_count.should be > 0
 - ✅ Verifying layer rendering produces non-blank output
 - ✅ Testing coordinate translation (absolute → layer-local)
 - ✅ Catching rendering bugs where primitives exist but pixels don't
-- ✅ Validating selective rendering updates only dirty areas
+- ✅ Validating that a damage pass repaints only what changed
 - ❌ Not needed for primitive-level tests (use `to_primitives()` assertions)
 - ❌ Not needed for behavior tests (use state-level tests)
 
@@ -1068,7 +1117,7 @@ Only final SFML rendering needs visual verification. Pixel tests cover rendering
    - Renderer: Execution (backend-specific)
 
 3. **No More Cache Bugs**
-   - Explicit cache policies (Never/Dynamic/Static)
+   - Explicit cache policies (Never/Dynamic)
    - Clear invalidation rules
    - No ad-hoc "skip this widget" checks
 
@@ -1078,7 +1127,7 @@ Only final SFML rendering needs visual verification. Pixel tests cover rendering
    - Test rendering without graphics hardware
 
 5. **Performance Without Complexity**
-   - Two-level caching: primitives + textures
+   - Two-level caching: primitives per widget + one buffer per layer
    - Lightweight primitive structs
    - Aggressive caching where safe
 
@@ -1159,11 +1208,11 @@ SFML text has built-in padding/offsets that must be handled consistently between
    end
    ```
 
-   `clipped` owns the pair: its `ensure` makes an unbalanced emission unrepresentable, so an early return or a conditional branch inside the block cannot leak a clip into the rest of the list. `push_clip`/`pop_clip` are **private** to `PrimitiveBuilder` precisely so that guarantee holds rather than being a convention. `within:` is the widget's own local bounds — when the rect covers them the clip is a no-op *given* the renderer's widget-bounds clip (pushed on all three execution paths), so it is not emitted at all and a widget that clips nothing costs no primitives.
+   `clipped` owns the pair: its `ensure` makes an unbalanced emission unrepresentable, so an early return or a conditional branch inside the block cannot leak a clip into the rest of the list. `push_clip`/`pop_clip` are **private** to `PrimitiveBuilder` precisely so that guarantee holds rather than being a convention. `within:` is the widget's own local bounds — when the rect covers them the clip is a no-op *given* the damage pass's own clip (each widget is drawn within its span), so it is not emitted at all and a widget that clips nothing costs no primitives.
 
    Shared helpers build on it for the cut-content marker. On X, `clipped_text_bands(text_row, offset, text_width)` returns the left/right marker rects (or nil per edge) — pass the *same* rect to `clipped` and to `clipped_text_bands`, since that identity is what stops "is this cut?" and "where do we cut it?" disagreeing. A multi-line widget passes the whole value box, so the bar spans the cell: per-line segments were tried and read as artifacts beside a block, and `measure_text(value).width` is the widest line, so one bar lights whenever ANY line overflows. On Y, `clipped_block_bands(box, ink_top, ink_bottom, content_above, content_below)` returns the top/bottom bands; its predicate is the caller's: a line counts as cut until its ink is COMPLETELY inside the box (a bar that goes out when a line merely STARTS to appear claims the value is whole while half of it is missing), and the caller must gate it on `line_count > 1` — a single line's glyphs legitimately overhang a tight cell, so an ungated ink test marks every cell in every table. It is the exact transposition of the horizontal bar — same nominal thickness, same third-of-the-box cap, same backdrop, drawn behind the glyphs — so the two axes are one cue rather than two that merely sit near each other. `mark_clipped_text(bands, on: backdrop)` takes any `Enumerable(Rect?)` — a two-Tuple satisfies it — and fills them in a colour derived from the backdrop the widget actually paints, derived lazily and ONCE per call, since the derivation costs four `pow` and most cells fit: hand it all of a block's bands in one call rather than calling it per line.
 
-   The renderer executes `PushClip`/`PopClip` in the primitive stream as a clip stack, and **nested clips INTERSECT** — an inner clip can only ever shrink the region an outer one allows, never widen it. (It used to be inner-replaces-outer, which let an inner rect paint outside its parent.) The clip itself is not a `glScissor` the renderer issues: it is the render target's view scissor, so it survives SFML re-activating that target — see `docs/LAYER_RENDERING_ARCHITECTURE.md`, "Clipping (who owns the scissor)". Note `SFMLRenderer#execute_primitive` currently no-ops these two primitives. The `rendering_leaf?` method exists on `Widget` but is not part of the clipping pipeline.
+   The renderer executes `PushClip`/`PopClip` in the primitive stream as a clip stack, and **nested clips INTERSECT** — an inner clip can only ever shrink the region an outer one allows, never widen it. (It used to be inner-replaces-outer, which let an inner rect paint outside its parent.) The clip itself is not a `glScissor` the renderer issues: it is the render target's view scissor, so it survives SFML re-activating that target — see `docs/LAYER_RENDERING_ARCHITECTURE.md`, "Clipping (who owns the scissor)". A window-direct primitive list (`App#overlay_primitives`) carries no clip: one with `PushClip`/`PopClip` is refused before any of it draws (`WindowDirectClipError`). Every backend executes primitives through the one dispatcher, `RenderBackend#execute_primitive`.
 
 **How it works**:
 - `measure_text` returns visual size: width from `local_bounds.width` — which for a multi-line string is the WIDEST line — and height from `font.get_line_spacing` (consistent across glyphs) **times the line count**, since SFML renders `\n` natively; results are memoized. A string with no break measures exactly as it always did.
@@ -1220,17 +1269,16 @@ producing visually washed-out/blurry text. This is most visible after zoom (e.g.
 centering arithmetic produces non-integer positions like (143.7, 28.3).
 
 The snap must also be **translation-invariant** (`snap(v + n) == snap(v) + n` for integer n):
-the same text primitive is rasterized either widget-LOCAL (into the widget's own texture,
-blitted at an integer offset) or layer-LOCAL (offset added before rasterizing), and both must
+the same text primitive is rasterized at a layer offset that changes by whole pixels (a buffer
+origin, a recenter's move, the cv oracle's viewport-relative render), and every placement must
 land on the same device pixel. `Float#round`'s ties-to-even breaks this for exact .5 fractions
 (the result depends on the integer part's parity) — a vertically-centered text y like 3.5 then
-renders 1px lower via the texture path than via the direct path, and anything that flips a
-cell's render path (a click, a cursor move, an invalidate) makes its text visibly jump 1px.
+renders 1px lower at one offset than at another, and the text visibly jumps 1px.
 `PixelSnap.snap` is half-up (`floor(v + 0.5)`), which commutes with all integer offsets;
 guarded by `spec/rendering/pixel_snap_spec.cr`.
 
 This applies to ALL `SF::Text` position assignments across the codebase:
-- `CrSFMLBackend.draw_text` — per-widget texture rendering
+- `CrSFMLBackend.draw_text` — text drawn into a layer buffer
 - `SFMLRenderer` DrawText execution — direct-to-window primitives
 
 Similarly, sprite positions for layer compositing snap via PixelSnap (sub-pixel sprite
@@ -1244,14 +1292,26 @@ the ties-to-even path divergence (1px cursor-cell text jitter) fixed with PixelS
 
 `measure(constraints)` answers "how big do I *want* to be." A separate, parallel query —
 `Widget#min_intrinsic_height(width)` — answers "what's the *smallest* height at which I still render
-acceptably." It runs on its **own** recursive chain (not through `BoxConstraints`), because an
-unbounded request mid-compose would be silently clamped: `VStack#measure` turns `INFINITY` into
-`Float64::MAX`, which is `.finite?`, so a greedy widget keyed on `.finite?` never sees "unbounded."
+acceptably." It runs on its **own** recursive chain (not through `BoxConstraints`). It was split off
+because an unbounded request mid-compose used to be silently clamped: `VStack#measure` turned `INFINITY`
+into `Float64::MAX`, which is `.finite?`, so a greedy widget keyed on `.finite?` never saw "unbounded."
+That clamp is gone - unbounded is `Float64::INFINITY` only, child constraints are derived with
+`{x, 0.0}.max`, and a lint (`spec/layout/fixed_layout_spec.cr` (i)) fails on any `Float64::MAX` in src
+outside its reviewed min/max-search sentinels. MAX is also a value the layout grid cannot hold: a widget
+handed it as a bound is skipped and reported (RENDERING_LAWS.md, "The layout grid").
 
 - **Default** = `measure(...).height` — correct for leaves (they can't shrink below their content).
 - **Containers override** to compose children's min the way they stack them: `VStack` sums,
   `Expanded`/`DropZoneBox` pass through, `TreeNode` = header + (expanded) indented children,
-  `Content` = menubar + padding + body. A container that *forgets* to override falls through to the
+  `Content` = menubar + padding + body, `Tabs` = strip + the page's floor in its page box + the border.
+  A stack's cross-axis floor (`FlexLayout#flex_min_cross`: an HStack's height, a VStack's width) asks each
+  child at the main extent layout gives it - a fixed child unbounded, an Expanded child at its share of the
+  rest (a bounded query: the extent less the fixed naturals and the spacing; an unbounded one: the
+  unbounded-axis flex rule over the naturals, RENDERING_LAWS.md "Layout laws") - so a wrapping child in an
+  Expanded floors its row at the height it lays out there; the naturals are measured at an unbounded cross
+  axis (a query has no cross bound). A query's argument the grid cannot hold (INFINITY, MAX, NaN, 1e300) is
+  no bound (`Fixed.query_bound`), never a fault. DecoratedContainer keeps the defaults below: a subclass may
+  lay its children out otherwise (VHTreeLayout). A container that *forgets* to override falls through to the
   greedy `measure` default — a `-Dverify_bounds` warning fires when that happens on a widget that has
   children (the generic missed-container guard).
 - **Shrinkable widgets report a small floor**: a `ScrollView` returns `0` (it scrolls); a fill
@@ -1282,9 +1342,9 @@ floor guarantees **nothing clips**. The lib never imposes a scrollbar. **Window-
 "never clips" holds only while the window can *contain* the content — the window wins over the floor.
 
 **A panel lies inside its window** unless the user chose otherwise, per quantity
-(`window_panel_window_fit_spec.cr`). This applies to a panel directly in the `Window`, the ones
-`constrain_to_window_bounds` reaches. The size is not settled while the panel is maximized or being
-resized.
+(`window_panel_window_fit_spec.cr`). This applies to a panel directly in the `Window`, which lays it out
+in its panel area; the panel settles and places itself there in its one layout. The size is not
+settled while the panel is maximized or being resized.
 - **Width.** Unless the user resized it (`user_sized`), the width is DERIVED at every layout:
   `max(ask, floor)`, capped at the window's width, never below `MIN_PANEL_SIZE`. It narrows when the
   window does and widens back when the window does; the content clips meanwhile. A width the user
@@ -1337,8 +1397,9 @@ permanent re-layout. A container that lays out NON-children (`Menu` → its popu
 `PopupHost`, `Window` → `@overlays`) is outside the closure and must opt out itself. Those cases are
 safe today for a reason other than layer ownership (`Menu` owns no layer): `Window#perform_layout` lays
 out every overlay on every pass, and `App#prepare_layout` only enters that pass when the root needs
-layout, so the root never takes a skip branch — a `Menu` skip could strand a popup's POSITION, never
-its internal arrangement.
+layout, so the root never takes a skip branch. Nor can a host's skip strand its popup's position: the
+popup places itself from its anchor (`Popup#placed_position`) and follows it every frame
+(`Window#follow_anchors`).
 
 **Consequence for the "grow is O(1)" claim above**: it holds for content that contains no wrapping
 layout. A panel whose content *does* — e.g. embrace's shape panel while its Filter section is expanded —
@@ -1530,18 +1591,16 @@ end
 **Current state**:
 - Single pixels: `get_pixel(x, y)` / `set_pixel(x, y, color)` - TestRenderBackend only
 - Whole backends: `blit(source, dest_x, dest_y)` - abstract interface
-- Rectangular regions: `blit_region(source, src_x, src_y, w, h, dest_x, dest_y)` - abstract interface
+- In-place moves: `copy_within(rect, dx, dy)` - abstract interface (a scrolling content layer's recenter); the
+  partial-region `blit_region` is removed (its texture_rect sample of the FBO texture needed a Y-flip)
 
-**Gap**: `get_pixels`/`set_pixels` for rectangular regions exist in TestRenderBackend but not in abstract interface.
+- Rectangular reads: `get_pixels(x, y, width, height) : Array(Color)` and `capture_region_pixels` (packed) -
+  concrete methods of the shared RenderBackend module (every backend: liveness and bounds checks, the readback
+  noted on the GPU ledger), each over the backend's own `read_pixels`
 
-```crystal
-# TestRenderBackend has these (not in abstract interface):
-def get_pixels(x, y, width, height) : Array(Color)
-def set_pixels(x, y, width, height, pixels : Array(Color))
-```
+**Gap**: `set_pixels(x, y, width, height, pixels : Array(Color))` exists in TestRenderBackend only.
 
-**Usage**: Currently used only for background memorization in tests. For SFML, `blit_region` handles this via GPU→GPU copy (much faster than pixel-by-pixel).
+**Usage**: Currently used only in tests. Production copies regions GPU→GPU with full-texture `blit`s at an offset
+(a realloc carries the old surface's pixels into the new one) and moves pixels in place with `copy_within` (a recenter, a resize move).
 
-**Decision needed**: Should these be promoted to abstract interface, or keep using `blit_region` for the common case?
-
-**Status**: Current approach (blit_region) works well - low priority
+**Status**: low priority

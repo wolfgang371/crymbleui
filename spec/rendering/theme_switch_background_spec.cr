@@ -3,14 +3,15 @@ require "../../src/testing/test_renderer"
 
 include CrymbleUI
 
-# Widget that renders NOTHING — relies entirely on background_backend for its pixels.
-# This is the most sensitive widget for the stale-background bug: after a theme switch,
-# if background_backend isn't invalidated, this widget shows old parent background.
+# Widget that renders NOTHING — what shows in its place is entirely what lies under it.
+# This is the most sensitive widget for the stale-background bug: after a theme switch, a memorized background (the
+# texture model, since removed) or a stale layer fill (the damage model) shows the old parent background. The checks
+# read pixels.
 class TransparentBox < CrymbleUI::Widget
   include CrymbleUI::PrimitiveBuilder
 
-  reactive_property fixed_width : Float64, layout: true
-  reactive_property fixed_height : Float64, layout: true
+  reactive_property fixed_width : Float64
+  reactive_property fixed_height : Float64
 
   def initialize(fixed_width : Float64, fixed_height : Float64, id : String? = nil)
     @fixed_width = CrymbleUI::Source(Float64).new(fixed_width)
@@ -18,7 +19,7 @@ class TransparentBox < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(fixed_width, fixed_height)
   end
 
@@ -35,7 +36,7 @@ class TransparentBox < CrymbleUI::Widget
 end
 
 # DSL-style app with a themed panel containing a transparent child.
-# The transparent child's background_backend captures the panel background color.
+# Under the transparent child the panel's layer shows its background color.
 # After theme switch, the bug causes the child to show old (light) panel background.
 class ThemeSwitchPanelApp < CrymbleUI::App
   property panel_bg_color : Color = Theme.current.panel_background
@@ -59,10 +60,10 @@ describe "Theme switch background" do
     app.build_tree
     renderer.settle_rendering(app)
 
-    # Find the transparent box and verify it has a background_backend
+    # The transparent box paints nothing: what shows under it is the layer's background, which must follow the
+    # theme. (It used to also assert a memorized per-widget background, the texture model's way to get this wrong; a
+    # damage-repainted panel has none, and the pixels below are the check.)
     tbox = app.find("tbox").not_nil!
-    tbox.background_backend.should_not be_nil,
-      "TransparentBox has no background_backend — test won't exercise the bug"
 
     # Sample pixel at the transparent box's location on the layer
     panel = app.find("panel").not_nil!.as(WindowPanel)
@@ -77,6 +78,7 @@ describe "Theme switch background" do
 
     light_pixel = layer_backend.get_pixel(sample_x, sample_y)
     light_pixel.should_not be_nil, "No pixel at sample point before theme switch"
+    light_pixel.should eq(layer.background_color), "instrument: the sample point shows the layer's background"
 
     # Light theme panel_background is bright (R >= 200)
     light_pixel.not_nil!.r.should be >= 200_u8
@@ -103,7 +105,7 @@ describe "Theme switch background" do
 
     # Dark theme background must be significantly darker
     dark_pixel.not_nil!.r.should be < 100_u8,
-      "Background pixel still bright (R=#{dark_pixel.not_nil!.r}) after dark theme switch — stale background_backend?"
+      "Background pixel still bright (R=#{dark_pixel.not_nil!.r}) after dark theme switch — a stale background?"
   end
 
   it "updates backgrounds when switching back from dark to light" do
@@ -146,6 +148,6 @@ describe "Theme switch background" do
 
     light_pixel = new_layer_backend.get_pixel(new_sample_x, new_sample_y)
     light_pixel.not_nil!.r.should be >= 200_u8,
-      "Background pixel still dark (R=#{light_pixel.not_nil!.r}) after light theme switch — stale background_backend?"
+      "Background pixel still dark (R=#{light_pixel.not_nil!.r}) after light theme switch — a stale background?"
   end
 end

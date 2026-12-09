@@ -51,17 +51,10 @@ module CrymbleUI
                 @@last_cpu_time = CPUMonitor.read_cpu_time
                 @@last_wall_time = Time.instant
                 @@initialized = true
-
-                # Update every second — skip until the scheduler is installed (retries on next
-                # rebuild); guard on the predicate so a real schedule() error isn't swallowed.
-                if Widget.scheduler?
-                    @@timer_id = schedule_timer(1.second, repeating: true) do
-                        CPUMonitor.update_cpu_usage
-                    end
-                end
             end
 
-            # If we have no timer yet but the scheduler is now available, start it.
+            # Update every second, from the first instance built once the scheduler is installed (a build before it
+            # retries on the next); guard on the predicate so a real schedule() error isn't swallowed.
             if @@timer_id.nil? && Widget.scheduler?
                 @@timer_id = schedule_timer(1.second, repeating: true) do
                     CPUMonitor.update_cpu_usage
@@ -128,7 +121,7 @@ module CrymbleUI
             # (and the Source equality-gate skips a re-render when the percent is steady).
         end
 
-        def measure(constraints : BoxConstraints) : Size
+        def perform_measure(constraints : BoxConstraints) : Size
             # Use FIXED width for maximum possible value to prevent size changes
             # This ensures background memorization works correctly (no layout needed on CPU update)
             max_text = "CPU: 100.0%"
@@ -142,10 +135,7 @@ module CrymbleUI
             constraints.constrain(size)
         end
 
-        def perform_layout(constraints : BoxConstraints, position : Vec2)
-            size = measure(constraints)
-            @bounds = Rect.new(position, size)
-        end
+        include LeafLayout
 
         private def format_text : String
             "CPU: #{"%.1f" % @@cpu_source.get}%"

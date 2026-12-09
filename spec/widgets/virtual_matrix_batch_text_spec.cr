@@ -23,7 +23,7 @@ require "../../src/testing/keys"
 #
 # So: the character is accepted; the cursor-down commits, and the adapter announces the change with
 # invalidate_all! as the MatrixAdapter contract requires; that tears every cell out and nils
-# @proxy_focused_widget; and the NEXT character of the same batch reaches on_text_input with no proxy
+# @proxy_edit; and the NEXT character of the same batch reaches on_text_input with no proxy
 # and no rebuild yet, hits `return false`, and ceases to exist. Nothing above is embrace-specific —
 # any adapter that honours the invalidation contract reproduces it, which is why this spec needs no
 # application, no persistence layer and no pivot.

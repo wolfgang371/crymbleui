@@ -12,56 +12,28 @@ require "../../src/testing/test_render_backend"
 #         ├─ Button (NOT in layer.widgets, has primitives) ← NOT RENDERED
 #         └─ Text (NOT in layer.widgets, has primitives)   ← NOT RENDERED
 
-# Helper to recursively collect primitives
-def collect_primitives_recursive(widget : CrymbleUI::Widget) : Int32
-  count = widget.get_primitives(widget.bounds).size
-  widget.children.each do |child|
-    count += collect_primitives_recursive(child)
-  end
-  count
+# Fixture colours: each differs from the panel background, the ghost an unpainted leaf leaves.
+private FILL_A   = CrymbleUI::Color.new(20_u8, 160_u8, 90_u8, 255_u8)
+private FILL_B   = CrymbleUI::Color.new(160_u8, 40_u8, 140_u8, 255_u8)
+private BORDER_C = CrymbleUI::Color.new(230_u8, 120_u8, 10_u8, 255_u8)
+private INK_D    = CrymbleUI::Color.new(10_u8, 40_u8, 200_u8, 255_u8)
+
+# Renders through the production path (App + TestRenderer -> LayerRenderer), with no keyboard focus
+# so each button shows its own fill, not its focus tint.
+private def render_app(window : CrymbleUI::Window) : CrymbleUI::Testing::TestRenderer
+  renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
+  app = TestApp.new
+  app.root_widget = window
+  renderer.settle_rendering(app)
+  CrymbleUI::Widget.focus_manager.clear_focus
+  renderer.settle_rendering(app)
+  renderer
 end
 
-# Helper to recursively render widget and children
-# Primitives use widget-local coords, so we need to translate: widget-local → absolute → layer-local
-private def render_widget_and_children_recursive(widget : CrymbleUI::Widget, backend, offset_x : Float64, offset_y : Float64)
-  return if widget.skip_render?
-
-  # Get widget's absolute position (in window coords)
-  widget_abs_x = widget.absolute_bounds.x
-  widget_abs_y = widget.absolute_bounds.y
-
-  primitives = widget.get_primitives(widget.bounds)
-  primitives.each do |primitive|
-    case primitive
-    when CrymbleUI::FillRect
-      # Convert: widget-local → absolute → layer-local
-      abs_x = primitive.bounds.x + widget_abs_x
-      abs_y = primitive.bounds.y + widget_abs_y
-      local_bounds = CrymbleUI::Rect.new(
-        abs_x - offset_x,
-        abs_y - offset_y,
-        primitive.bounds.width,
-        primitive.bounds.height
-      )
-      backend.fill_rect(local_bounds, primitive.color)
-    when CrymbleUI::DrawRect
-      # Convert: widget-local → absolute → layer-local
-      abs_x = primitive.bounds.x + widget_abs_x
-      abs_y = primitive.bounds.y + widget_abs_y
-      local_bounds = CrymbleUI::Rect.new(
-        abs_x - offset_x,
-        abs_y - offset_y,
-        primitive.bounds.width,
-        primitive.bounds.height
-      )
-      backend.draw_rect(local_bounds, primitive.color)
-    end
-  end
-
-  # Recursively render children
-  widget.children.each do |child|
-    render_widget_and_children_recursive(child, backend, offset_x, offset_y)
-  end
+private def colored_button(label : String, fill : CrymbleUI::Color) : CrymbleUI::Button
+  button = CrymbleUI::Button.new(label) { }
+  button.background_color = fill
+  button
 end
 
 describe "Recursive Widget Rendering" do
@@ -113,27 +85,21 @@ describe "Recursive Widget Rendering" do
       window = CrymbleUI::Window.new("Test", 800, 600)
       panel = CrymbleUI::WindowPanel.new("P1", 100.0, 100.0, 300.0, 200.0)
       hstack = CrymbleUI::HStack.new
-      btn1 = CrymbleUI::Button.new("B1") { }
-      btn2 = CrymbleUI::Button.new("B2") { }
+      btn1 = colored_button("B1", FILL_A)
+      btn2 = colored_button("B2", FILL_B)
 
       hstack.add_child(btn1)
       hstack.add_child(btn2)
       panel.add_child(hstack)
       window.add_child(panel)
+      renderer = render_app(window)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
-      window.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # HStack has no primitives
-      hstack_primitives = hstack.get_primitives(hstack.bounds)
-      hstack_primitives.size.should eq(0)
-
-      # But buttons do
-      btn1_primitives = btn1.get_primitives(btn1.bounds)
-      btn1_primitives.size.should be > 0
-
-      btn2_primitives = btn2.get_primitives(btn2.bounds)
-      btn2_primitives.size.should be > 0
+      bg = CrymbleUI::Theme.current.panel_background
+      FILL_A.should_not eq(bg)
+      FILL_B.should_not eq(bg)
+      # Each button's own fill is on screen inside its own rect: the HStack's children were painted.
+      pixels_of_color_in(renderer, btn1, FILL_A).should be > 20
+      pixels_of_color_in(renderer, btn2, FILL_B).should be > 20
     end
 
     it "renders deeply nested widget trees" do
@@ -141,8 +107,9 @@ describe "Recursive Widget Rendering" do
       panel = CrymbleUI::WindowPanel.new("P1", 100.0, 100.0, 400.0, 300.0)
       outer_vstack = CrymbleUI::VStack.new
       inner_hstack = CrymbleUI::HStack.new
-      button = CrymbleUI::Button.new("Deep") { }
+      button = colored_button("Deep", FILL_A)
       text = CrymbleUI::Text.new("Nested")
+      text.color = INK_D
 
       # Deep nesting: Panel > VStack > HStack > Button/Text
       inner_hstack.add_child(button)
@@ -150,106 +117,57 @@ describe "Recursive Widget Rendering" do
       outer_vstack.add_child(inner_hstack)
       panel.add_child(outer_vstack)
       window.add_child(panel)
+      renderer = render_app(window)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
-      window.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Containers have no primitives
-      outer_vstack.get_primitives(outer_vstack.bounds).size.should eq(0)
-      inner_hstack.get_primitives(inner_hstack.bounds).size.should eq(0)
-
-      # Leaf widgets have primitives
-      button.get_primitives(button.bounds).size.should be > 0
-      text.get_primitives(text.bounds).size.should be > 0
-
-      # NEW architecture: Only Chrome and Content are in layer.widgets
-      panel_layer = panel.layer.not_nil!
-      panel_layer.widgets.size.should eq(2)
-      panel_layer.widgets[0].should be_a(CrymbleUI::WindowPanel::Chrome)
-      panel_layer.widgets[1].should be_a(CrymbleUI::WindowPanel::Content)
-
-      # Outer container is in Content.children (panel.add_child redirects to Content.add_child)
-      content = panel_layer.widgets[1].as(CrymbleUI::WindowPanel::Content)
-      content.children.should contain(outer_vstack)
-
-      # Deeply nested children must be found by recursive traversal
+      bg = CrymbleUI::Theme.current.panel_background
+      FILL_A.should_not eq(bg)
+      INK_D.should_not eq(bg)
+      # Both leaves, three levels below the panel content, are painted where they were laid out.
+      pixels_of_color_in(renderer, button, FILL_A).should be > 20
+      pixels_of_color_in(renderer, text, INK_D).should be > 0
     end
   end
 
-  describe "Before/after comparison: non-recursive vs recursive rendering" do
+  describe "Nested leaves through the production renderer" do
     # Obsolete: "OLD non-recursive rendering misses button" - demonstrates historical bug now fixed
 
-    it "NEW recursive rendering finds button (DEMONSTRATES FIX)" do
+    it "paints a button nested in a panel's VStack through the production renderer" do
       window = CrymbleUI::Window.new("Test", 800, 600)
       panel = CrymbleUI::WindowPanel.new("P1", 100.0, 100.0, 300.0, 200.0)
       vstack = CrymbleUI::VStack.new
-      button = CrymbleUI::Button.new("VISIBLE") { }
+      button = colored_button("VISIBLE", FILL_A)
 
       vstack.add_child(button)
       panel.add_child(vstack)
       window.add_child(panel)
+      renderer = render_app(window)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
-      window.layout(constraints, CrymbleUI::Vec2.zero)
-
-      panel_layer = panel.layer.not_nil!
-      backend = CrymbleUI::Testing::TestRenderBackend.new(
-        panel_layer.bounds.width.to_i,
-        panel_layer.bounds.height.to_i,
-        CrymbleUI::Color.new(255, 255, 255, 255)
-      )
-
-      layer_offset_x = panel_layer.bounds.x
-      layer_offset_y = panel_layer.bounds.y
-
-      # NEW recursive rendering (FIX): traverses widget tree
-      panel_layer.widgets.each do |widget|
-        render_widget_and_children_recursive(widget, backend, layer_offset_x, layer_offset_y)
-      end
-
-      # Check if button is visible
-      button_local_x = (button.bounds.x - layer_offset_x).to_i + 10
-      button_local_y = (button.bounds.y - layer_offset_y).to_i + 10
-      pixel = backend.get_pixel(button_local_x, button_local_y)
-      panel_bg = CrymbleUI::Color.new(240, 240, 240, 255)
-
-      # This demonstrates the fix: pixel is NOT panel background (button IS rendered)
-      pixel.should_not eq(panel_bg)  # Proves fix works
+      # The button is NOT in the panel layer's widget list (only Chrome and Content are): the
+      # renderer finds it by walking VStack's children.
+      FILL_A.should_not eq(CrymbleUI::Theme.current.panel_background)
+      b = button.absolute_bounds
+      renderer.backend.get_pixel((b.x + 4).to_i, (b.y + 4).to_i).should eq(FILL_A)
     end
 
-    it "recursive rendering would find all primitives" do
+    it "paints every primitive of a nested button (fill, border and label)" do
       window = CrymbleUI::Window.new("Test", 800, 600)
       panel = CrymbleUI::WindowPanel.new("P1", 100.0, 100.0, 300.0, 200.0)
       vstack = CrymbleUI::VStack.new
-      button = CrymbleUI::Button.new("VISIBLE") { }
+      button = colored_button("VISIBLE", FILL_B)
+      button.border_color = BORDER_C
+      button.text_color = INK_D
 
       vstack.add_child(button)
       panel.add_child(vstack)
       window.add_child(panel)
+      renderer = render_app(window)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0))
-      window.layout(constraints, CrymbleUI::Vec2.zero)
-
-      panel_layer = panel.layer.not_nil!
-
-      # Count primitives non-recursively (bug)
-      non_recursive_count = 0
-      panel_layer.widgets.each do |widget|
-        non_recursive_count += widget.get_primitives(widget.bounds).size
-      end
-
-      # Count primitives recursively (correct)
-      recursive_count = 0
-      panel_layer.widgets.each do |widget|
-        recursive_count += collect_primitives_recursive(widget)
-      end
-
-      # Recursive count should be higher (includes button primitives)
-      recursive_count.should be > non_recursive_count
-
-      # Button primitives should be in recursive count
-      button_primitives = button.get_primitives(button.bounds).size
-      button_primitives.should be > 0
+      bg = CrymbleUI::Theme.current.panel_background
+      {FILL_B, BORDER_C, INK_D}.each { |c| c.should_not eq(bg) }
+      # Every primitive of the nested button reaches the screen: its fill, its border and its label.
+      pixels_of_color_in(renderer, button, FILL_B).should be > 20
+      pixels_of_color_in(renderer, button, BORDER_C).should be > 20
+      pixels_of_color_in(renderer, button, INK_D).should be > 0
     end
   end
 

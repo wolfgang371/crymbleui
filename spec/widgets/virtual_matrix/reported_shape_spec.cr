@@ -220,17 +220,32 @@ describe "Wolfgang's shape" do
     # A compound always carries a region, so this one runs the rule. It also pins the quantity the
     # arc got wrong for two days: the span (230px here), not the span's first row (161px). A
     # compound labels a GROUP of lines and sits in the middle of the group.
-    _r, _a, m = reported_matrix
+    #
+    # The oracle is the GRID, not the rule: the span rows 1..4 occupy on screen is read from the c2
+    # cells of rows 1 and 4 (single-line cells beside the compound), never from line_span or the
+    # compound's ink region, which are the code under test.
+    renderer, app, m = reported_matrix
+    renderer.settle_rendering(app)
     size = CrymbleUI::FontSizing.calculate_size(0)
     line = (f = CrymbleUI::Widget.font) ? f.reference_height(size) : size.to_f64
 
-    compound = inks(m).find { |i| i.text == "a" }.not_nil!
-    span = compound.region_size
-    centre = compound.box_top + compound.region_pos + (span - line) / 2.0
+    first = m.active_cells[{1, 2}]
+    last = m.active_cells[{4, 2}]
+    span_top = first.absolute_bounds.y
+    span_bottom = last.absolute_bounds.y + last.bounds.height
+    centre = span_top + (span_bottom - span_top - line) / 2.0
+    # the defect's position: centred in the span's FIRST row only (the tall row 1)
+    first_row_centre = span_top + (first.bounds.height - line) / 2.0
+    (centre - first_row_centre).abs.should be > 10.0 # the oracle tells the span from its first row
 
-    puts "\n  [shape] compound ink #{compound.top.round(1)}, its span's centre #{centre.round(1)} " \
-         "(span #{span.round(1)}px, its first row #{inks(m).select { |i| i.key[0] == 1 }.map(&.box_h).min.round(1)}px)"
-    (compound.top - centre).abs.should be <= 1.0,
-      "the compound was not centred in its span: #{compound.top.round(1)} against #{centre.round(1)}"
+    key = m.active_cells.keys.find! { |k| k[1] == 1 && 1 <= k[0] <= 4 }
+    w = m.active_cells[key]
+    text = w.get_primitives(w.bounds).select(CrymbleUI::DrawText).find! { |t| t.text == "a" }
+    ink_top = w.absolute_bounds.y + text.position.y
+
+    puts "\n  [shape] compound ink #{ink_top.round(1)}, its span's centre #{centre.round(1)} " \
+         "(span #{span_top.round(1)}..#{span_bottom.round(1)}, first-row centre #{first_row_centre.round(1)})"
+    (ink_top - centre).abs.should be <= 1.0,
+      "the compound was not centred in its span: #{ink_top.round(1)} against #{centre.round(1)}"
   end
 end

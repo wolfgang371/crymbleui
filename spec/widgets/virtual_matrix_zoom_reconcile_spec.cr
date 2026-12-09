@@ -3,7 +3,9 @@ require "../../src/widgets/virtual_matrix"
 require "../../src/testing/test_renderer"
 require "../../src/rendering/layer_renderer"
 
-# Headless twin for the retired zoom_virtual_matrix_autotest (scroll-offset residue).
+# Headless twin of a retired SFML autotest's zoom-cycle residue (scroll offset). On SFML, the parity
+# sweep's zoom_cycles phase (spec/autotest/sfml_parity_autotest.cr) compares the matrix after two zoom
+# cycles with its baseline.
 #
 # copy_state_from preserves @last_zoom_factor across a rebuild (virtual_matrix.cr:2328)
 # so the reconciled matrix does NOT see a false 1.0 -> Z transition on its first

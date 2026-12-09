@@ -29,16 +29,19 @@ module CrymbleUI
   # nothing itself: the chrome/content law (LAYER_RENDERING_ARCHITECTURE.md). A container repaints
   # its whole area, so a split that drew its bars wiped every pane whenever a bar lit up - the panes,
   # rightly not dirty, never painted again.
+  #
+  # A pane moved away (add_child of it elsewhere, or remove_child) leaves its bar behind: unsupported for now - the
+  # layout is wrong, a drag on the stale bar does nothing.
   class SplitView < Widget
     BAR = 6.0
 
     getter direction : SplitDirection
     getter min_size : Float64
-    reactive_property ratios : Array(Float64) = [] of Float64, layout: true, reconcile: true
+    reactive_property ratios : Array(Float64) = [] of Float64, reconcile: true
     # While a bar is dragged: which, where the press was (along the axis), the pane sizes then.
-    reconcile_property drag_bar : Int32? = nil
-    reconcile_property drag_from : Float64 = 0.0
-    reconcile_property drag_sizes : Array(Float64) = [] of Float64
+    reconcile_property drag_bar : Int32? = nil, setter: :private
+    reconcile_property drag_from : Float64 = 0.0, setter: :private
+    reconcile_property drag_sizes : Array(Float64) = [] of Float64, setter: :private
 
     def initialize(@direction : SplitDirection = SplitDirection::Horizontal, ratios : Array(Float64)? = nil,
                    @min_size : Float64 = 40.0, id : String? = nil)
@@ -84,17 +87,27 @@ module CrymbleUI
       shares.map { |s| available * s / sum }
     end
 
-    def measure(constraints : BoxConstraints) : Size
-      w = constraints.max_width.finite? ? constraints.max_width : 400.0
-      h = constraints.max_height.finite? ? constraints.max_height : 300.0
-      constraints.constrain(Size.new(w, h))
+    # Its size and the panes' lengths from the ratios: ONE computation, kept (KeptPlans) - the ratios are read in
+    # measure, and perform_layout lays the panes out by the plan measure kept
+    private record SplitPlan, size : Size, lengths : Array(Float64)
+
+    kept_plans plans : SplitPlan
+
+
+    def perform_measure(constraints : BoxConstraints) : Size
+      @plans.fetch(plan_key(constraints)) do
+        w = constraints.max_width.finite? ? constraints.max_width : 400.0
+        h = constraints.max_height.finite? ? constraints.max_height : 300.0
+        size = constraints.constrain(Size.new(w, h))
+        SplitPlan.new(size, pane_lengths(along(size)))
+      end.size
     end
 
     def perform_layout(constraints : BoxConstraints, position : Vec2)
       size = measure(constraints)
       @bounds = Rect.new(position, size)
       offset = 0.0
-      lengths = pane_lengths(along(size))
+      lengths = @plans.for_layout(plan_key(constraints)).lengths
       i = 0
       @children.each do |child|
         length = child.is_a?(SplitBar) ? BAR : (lengths[i]? || 0.0).tap { i += 1 }
@@ -114,17 +127,28 @@ module CrymbleUI
       [] of DrawPrimitive # chrome is the bars' own (see above)
     end
 
-    # A press on bar `bar` (its SplitBar hands it on), at `point` in window-equivalent widget space.
-    def start_drag(bar : Int32, point : Vec2)
-      self.drag_bar = bar
-      self.drag_from = along(point)
-      self.drag_sizes = panes.map { |c| along(c.bounds.size) }
+    # A press on bar `bar` (its SplitBar hands it on), at `point` in window-equivalent widget space. Moving a bar is
+    # this split's act, through the gate: a disabled split starts no drag, so its bars move nothing.
+    def start_drag(bar : Int32, point : Vec2) : Nil
+      act do
+        self.drag_bar = bar
+        self.drag_from = along(point)
+        self.drag_sizes = panes.map { |c| along(c.bounds.size) }
+      end
     end
 
-    def drag_to(point : Vec2)
+    # The bar follows the mouse - this split's act, as its start: a split disabled mid-drag moves it no further
+    def drag_to(point : Vec2) : Nil
+      act { follow_drag(point) }
+    end
+
+    private def follow_drag(point : Vec2) : Nil
       bar = drag_bar || return
       sizes = drag_sizes.dup
       return unless sizes.size == panes.size
+      # A pane moved away to another parent leaves a stale bar whose index no longer addresses a pair of panes (until
+      # a container is told when a child leaves it): wrong layout at worst, no drag - never a raise
+      return if bar + 1 >= sizes.size
       pair = sizes[bar] + sizes[bar + 1]
       first = (sizes[bar] + along(point) - drag_from).clamp({min_size, pair / 2}.min, {pair - min_size, pair / 2}.max)
       sizes[bar] = first
@@ -154,13 +178,11 @@ module CrymbleUI
       super(id: nil)
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       constraints.constrain(Size.new(constraints.max_width, constraints.max_height))
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      @bounds = Rect.new(position, measure(constraints))
-    end
+    include LeafLayout
 
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
       theme = Theme.current
@@ -206,10 +228,9 @@ module CrymbleUI
   module DSL
     module BuilderMethods
       # A SplitView over the children the block builds (each one a pane).
-      def split(direction : Symbol = :horizontal, ratios : Array(Float64)? = nil, min_size : Float64 = 40.0,
-                id : String? = nil, &block)
-        dir = direction == :vertical ? SplitDirection::Vertical : SplitDirection::Horizontal
-        view = SplitView.new(dir, ratios, min_size, id)
+      def split(direction : SplitDirection = SplitDirection::Horizontal, ratios : Array(Float64)? = nil,
+                min_size : Float64 = 40.0, id : String? = nil, &block) : SplitView
+        view = SplitView.new(direction, ratios, min_size, id)
         current_container.add_child(view)
         with_container(view, &block)
         view

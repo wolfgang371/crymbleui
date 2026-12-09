@@ -47,7 +47,7 @@ end
 
 describe "VirtualMatrix scrollbar sync" do
   # Reset instrumentation counter before each test
-  Spec.before_each do
+  before_each do
     CrymbleUI::VirtualMatrix.reset_update_visible_cells_counter
   end
   # === BUG (a): Scroll offset sync from ScrollView ===
@@ -479,11 +479,17 @@ describe "VirtualMatrix scrollbar sync" do
       center = CrymbleUI::Vec2.new(200.0, 150.0)
       matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
       renderer.render_frame(app)
+      # A step that creates no cell may run no content pass at all, so the ceiling below could hold on nothing: the
+      # step scrolled, and the cells it shows still show their ink (the positive control)
+      matrix.scroll_offset.y.should be > 0.0
+      shown = matrix.visible_cell_indices
+      cell = matrix.active_cells[{shown[:rows][shown[:rows].size // 2], shown[:cols].first}]
+      painted_ink?(cell).should be_true
 
       # Should render at most a few new widgets entering viewport
       # NOT all ~130 visible cells (100 rows × ~13 visible = ~1300 cells if all rendered)
       # Being generous: allow up to 20 widgets (10 cols × 2 new rows)
-      widget_count = CrymbleUI::LayerRenderer.frame_widget_count
+      widget_count = CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
       widget_count.should be <= 20, "Scroll rendered #{widget_count} widgets - should be <= 20 (only new cells, not all visible)"
     end
 
@@ -514,6 +520,7 @@ describe "VirtualMatrix scrollbar sync" do
       scroll_view.on_mouse_down(CrymbleUI::Vec2.new(thumb_x, thumb_y))
       renderer.render_frame(app)
       renderer.reset_counters
+      origin = matrix.content_layer.not_nil!.buffer_origin
 
       # Simulate 10 drag steps (100px scrollbar = ~700px content scroll)
       10.times do |i|
@@ -528,10 +535,16 @@ describe "VirtualMatrix scrollbar sync" do
 
       # NOTE: Layer backend clears are expected for large scrolls due to viewport_cache recentering.
       # With cache_extent=100 and ~700px scroll, expect 3-6 recenters (buffer=500px, scroll beyond needs recenter).
-      # Additionally, cursor overlay layer gets a full clear per scroll step (mark_needs_layout).
+      # The cursor overlay and the scrollbar repaint WHOLE on every step (one widget
+      # spanning each layer: whole-layer damage - clear_region, no whole clear; on the texture path, since removed, a
+      # whole clear), so the ceiling held for either.
       # This is amortized O(1) - recenters happen infrequently, not on every frame.
       # The important metric is layout_count=0, proving no per-widget work during scroll.
       renderer.layer_backend_clear_count.should be <= 25, "Too many layer clears: #{renderer.layer_backend_clear_count} (expected <= 25 for ~700px scroll)"
+      # Instruments for that ceiling (it would hold on a drag that did nothing): the content scrolled far and its
+      # buffer recentred - a recenter moves the buffer (a damage layer: no clear; the texture path, since removed, cleared)
+      matrix.scroll_offset.y.should be > 300.0
+      matrix.content_layer.not_nil!.buffer_origin.should_not eq(origin)
     end
 
     it "scroll performance is O(1), not O(grid_size)" do
@@ -551,10 +564,14 @@ describe "VirtualMatrix scrollbar sync" do
       renderer.settle_rendering(small_app)
       renderer.reset_counters
 
+      # Primitives drawn into the layers (TestRenderer#primitive_count), whatever path drew them
+      drawn = ->(r : CrymbleUI::Testing::TestRenderer) { r.primitive_count }
       center = CrymbleUI::Vec2.new(200.0, 150.0)
+      CrymbleUI::GpuWork.reset
       small_matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
       renderer.render_frame(small_app)
-      small_primitives = renderer.primitive_count
+      small_primitives = drawn.call(renderer)
+      small_primitives.should be > 0 # positive control: the step drew (a ratio of 0 to 0 says nothing)
 
       # --- Large grid (1000 rows) ---
       large_renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
@@ -567,9 +584,10 @@ describe "VirtualMatrix scrollbar sync" do
       large_renderer.settle_rendering(large_app)
       large_renderer.reset_counters
 
+      CrymbleUI::GpuWork.reset
       large_matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
       large_renderer.render_frame(large_app)
-      large_primitives = large_renderer.primitive_count
+      large_primitives = drawn.call(large_renderer)
 
       # CRITICAL: 1000-row grid should NOT have 10× primitives
       # Both should be roughly equal (both O(visible) ≈ 130 cells)
@@ -644,18 +662,30 @@ describe "VirtualMatrix scrollbar sync" do
       renderer.settle_rendering(app)
 
       scroll_view = matrix.content_scroll_view.not_nil!
+      bar = scroll_view.scrollbar_layer.not_nil!
+      bar_pixels = -> do
+        b = bar.backend.as(CrymbleUI::Testing::TestRenderBackend)
+        b.get_pixels(0, 0, bar.bounds.width.to_i, bar.bounds.height.to_i) # snap-exempt: whole-pixel layer bounds
+      end
+      shown = bar_pixels.call
+      offset = matrix.scroll_offset
 
       # Wheel scroll on the matrix
       center = CrymbleUI::Vec2.new(200.0, 150.0)
       matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -3.0), center)
 
       # The scrollbar layer should be marked dirty so the thumb repaints
-      # set_scroll_offset_for_sync must call mark_scrollbar_needs_render
+      # (the matrix's scroll write - its chrome view's offset - marks the bar's layer)
       # A MISSING scrollbar layer is a worse bug than the thumb not repainting — assert it exists (the
       # old graceful-skip passed when the layer was absent entirely), then that the scroll marked it dirty.
       scrollbar_layer = scroll_view.scrollbar_layer
       scrollbar_layer.should_not be_nil
       scrollbar_layer.not_nil!.needs_render?.should be_true, "Scrollbar layer not marked dirty after wheel scroll"
+      # ...and what the user sees when its damage repaints the bar: the next frame
+      # moves the thumb in the scrollbar layer's pixels
+      matrix.scroll_offset.y.should be > offset.y # instrument: the wheel scrolled
+      renderer.render_frame(app)
+      shown.zip(bar_pixels.call).count { |(a, b)| a != b }.should be > 0
     end
   end
 

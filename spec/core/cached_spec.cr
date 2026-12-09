@@ -1,7 +1,7 @@
 require "spec"
 require "../../src/core/cached"
 
-# The Cached(T) / VersionSource / Source / KeyedCached core with AUTO-CAPTURE.
+# The Cached(T) / VersionSource / Source core with AUTO-CAPTURE.
 #
 # Make-or-break: does fully-auto-capture work cleanly in Crystal? A dependency is created by READING
 # its source during recompute (read-interception), so:
@@ -73,6 +73,46 @@ describe "Cached / Source (auto-capture core)" do
     y.set(6) # y is now a dependency
     n.get.should eq 6
     runs.should eq 3
+  end
+
+  # A dep the last compute no longer read must not reach the node: it would mark it dirty (a spurious recompute, and an
+  # on_dirty that wakes a frame for a change the node does not read) and hold on to it.
+  it "drops a Source the last recompute no longer read: it neither counts the node nor reaches it" do
+    flag = CrymbleUI::Source(Bool).new(true)
+    y = CrymbleUI::Source(Int32).new(0)
+    runs = 0
+    n = CrymbleUI::Cached(Int32).new { runs += 1; flag.get ? y.get : -1 }
+    n.get.should eq 0
+    y.dependent_count.should eq 1 # instrument: y was read and counts the node
+    flag.set(false)
+    n.get.should eq -1 # this compute read flag only
+    runs.should eq 2
+    y.dependent_count.should eq 0 # no write to y yet: set would empty its set either way
+
+    fires = 0
+    n.on_dirty = -> { fires += 1; nil }
+    y.set(5)
+    n.valid?.should be_true
+    fires.should eq 0 # no wake
+    n.get
+    runs.should eq 2 # no recompute
+  end
+
+  it "drops a node the last recompute no longer read: its change does not reach the reader" do
+    flag = CrymbleUI::Source(Bool).new(true)
+    inner = CrymbleUI::Cached(Int32).new { 7 }
+    outer = CrymbleUI::Cached(Int32).new { flag.get ? inner.get : -1 }
+    outer.get.should eq 7
+    inner.dependent_count.should eq 1 # instrument: outer read inner
+    flag.set(false)
+    outer.get.should eq -1
+    inner.dependent_count.should eq 0
+
+    fires = 0
+    outer.on_dirty = -> { fires += 1; nil }
+    inner.touch
+    outer.valid?.should be_true
+    fires.should eq 0
   end
 
   it "folds NESTED Cached nodes (a node reading a node)" do
@@ -220,31 +260,82 @@ describe "Cached / Source (auto-capture core)" do
     driver.get
     log.should eq ["compute-start", "compute-end", "enqueue"] # fired AFTER the compute, not between
   end
-
-  it "supports a Rev leaf source (bare monotonic counter)" do
-    r = CrymbleUI::Rev.new
-    v0 = r.version
-    r.bump
-    r.version.should_not eq v0
-  end
 end
 
-describe "KeyedCached (version axis + geometric key)" do
-  it "invalidates on key-change OR version-change; memoizes on same key + clean" do
-    x = CrymbleUI::Source(Int32).new(1)
-    runs = 0
-    kc = CrymbleUI::KeyedCached(Int32, Tuple(Int32, Int32)).new { |key| runs += 1; x.get + key[0] }
+# A node's version is a CHANGE TOKEN its consumers compare across recomputes (a damage record, a slot, the frame
+# aggregate): it must move whenever the value may have changed and never return to an earlier token. A version that
+# is the SUM of the current deps' versions fails that: a recompute that reads another dep set can land on the same
+# sum (measured: a focus border left on screen, focus_scope_spec under -Dcache_validation).
+# flag picks the dep: a (moved twice) or b (moved once) - fold before: flag 0 + a 2 = 2, after: flag 1 + b 1 = 2
+private def coinciding : {CrymbleUI::Source(Bool), CrymbleUI::Cached(Int32)}
+  flag = CrymbleUI::Source(Bool).new(false)
+  a = CrymbleUI::Source(Int32).new(0)
+  b = CrymbleUI::Source(Int32).new(0)
+  a.set(1)
+  a.set(2)
+  b.set(1)
+  {flag, CrymbleUI::Cached(Int32).new { flag.get ? b.get * 100 : a.get }}
+end
 
-    kc.get({0, 0}).should eq 1
-    runs.should eq 1
-    kc.get({0, 0}).should eq 1 # same key + clean → memo
-    runs.should eq 1
-    kc.get({5, 0}).should eq 6 # key changed → recompute
-    runs.should eq 2
-    kc.get({5, 0}).should eq 6 # memo
-    runs.should eq 2
-    x.set(10) # version moved → recompute (same key)
-    kc.get({5, 0}).should eq 15
-    runs.should eq 3
+describe "a node's version token" do
+  it "moves when a recompute reads another dep set whose versions sum the same" do # RED: the sum repeats
+    flag, n = coinciding
+    n.get.should eq 2
+    before = n.version
+    flag.set(true)
+    n.get.should eq 100 # instrument: the value changed
+    n.version.should_not eq before
+  end
+
+  it "never returns to an earlier token, read stale in between or not" do # RED: read stale it moves, then falls back
+    flag, n = coinciding
+    n.get
+    first = n.version
+    flag.set(true)
+    stale = n.version # before the recompute
+    n.get
+    after = n.version
+    stale.should be >= first
+    after.should be >= stale
+    after.should_not eq first
+  end
+
+  it "moves a node reading it, too (the token propagates through a fold)" do # RED: the inner stays, so the outer does
+    flag, inner = coinciding
+    outer = CrymbleUI::Cached(Int32).new { inner.get + 1 }
+    outer.get.should eq 3
+    before = outer.version
+    flag.set(true)
+    outer.get.should eq 101 # instrument
+    outer.version.should_not eq before
+  end
+
+  it "is unique across nodes: a node minted later never shows a token an earlier one showed" do # RED: both start at their sums
+    x = CrymbleUI::Source(Int32).new(0)
+    first = CrymbleUI::Cached(Int32).new { x.get }
+    first.get
+    seen = first.version
+    second = CrymbleUI::Cached(Int32).new { x.get } # a widget's re-minted node after release_own
+    second.get
+    second.version.should be > seen
+  end
+
+  it "shows no token 0 once computed (0 is \"never computed\")" do
+    n = CrymbleUI::Cached(Int32).new { 1 }
+    n.get
+    n.version.should_not eq 0
+  end
+
+  it "takes no token on a clean read, and one per change (guard)" do
+    x = CrymbleUI::Source(Int32).new(0)
+    n = CrymbleUI::Cached(Int32).new { x.get }
+    n.get
+    v = n.version
+    n.version.should eq v
+    n.get
+    n.version.should eq v
+    x.set(1)
+    n.get
+    n.version.should_not eq v
   end
 end

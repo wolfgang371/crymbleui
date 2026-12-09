@@ -1,5 +1,6 @@
 require "../core/widget"
 require "../core/types"
+require "../core/fixed"
 require "../core/layer"
 require "../core/layer_owner"
 require "../dsl/primitive_builder"
@@ -21,20 +22,45 @@ module CrymbleUI
     include PrimitiveBuilder
     include LayerOwner
 
-    property direction : ScrollDirection
+    # What it scrolls and how it sizes are what its measure reads: reactive, so a write re-lays it out
+    reactive_property direction : ScrollDirection
 
     # Scroll state - all use reconcile macros for automatic copy_state_from
-    reactive_property scroll_offset : Vec2 = Vec2.zero, layout: true, reconcile: true
+    reactive_property scroll_offset : Vec2 = Vec2.zero, reconcile: true
+
+    # THE offset the view shows - a COMPOSITING input, read by no layout of the view (its content is laid out at the
+    # origin; the content layer composites the offset): the standing reveal request served (#reveal), the written
+    # offset otherwise - clamped, where it is read, to the range its laid-out content has now. So a range change (the
+    # content shrank, the viewport grew) needs no write back, and a request is served against whatever the target's
+    # layout is now. The written offset stands until the next write. A view with no laid-out content has no range of
+    # its own: not laid out yet, or a grid's chrome view, whose grid holds the range (VirtualMatrix#clamped_scroll).
+    def scroll_offset : Vec2
+      written = previous_def
+      return written unless (content = content_widget) && content.laid_out?
+      written = in_range(written)
+      (target = @reveal_target) && in_content?(target) ? reveal_offset(bounds_relative_to_content(target), written) : written
+    end
+
+    # The macro's public setter, redefined: a set offset is a scroll write like the user's (take_scroll) - it drops a
+    # standing reveal request and shows at once, laying nothing out. Unclamped: the range a program writes against may
+    # come with the next layout (a restored scroll, a VirtualMatrix's chrome view); the read clamps.
+    def scroll_offset=(value : Vec2)
+      take_scroll(value)
+    end
+
     reconcile_property viewport_size : Size = Size.zero
     reconcile_property content_size : Size = Size.zero
+    # What the bars were last drawn for (show_bars): the view's size, the content's extent, the direction
+    @bars_drawn_for : {Size, Size, ScrollDirection}? = nil
 
     # Scrollbar interaction state (reconcile for drag state preservation)
-    reconcile_property interaction_mode : ScrollbarInteractionMode = ScrollbarInteractionMode::Idle
-    reconcile_property drag_start_offset : Vec2 = Vec2.zero  # Scroll offset when drag started
-    reconcile_property drag_start_point : Vec2 = Vec2.zero   # Mouse position when drag started (absolute coords)
+    reconcile_property interaction_mode : ScrollbarInteractionMode = ScrollbarInteractionMode::Idle, setter: :private
+    reconcile_property drag_start_offset : Vec2 = Vec2.zero, setter: :private  # Scroll offset when drag started
+    reconcile_property drag_start_point : Vec2 = Vec2.zero, setter: :private   # Mouse position when drag started (absolute coords)
     reactive_property dragging_axis : Symbol? = nil, reconcile: true  # Which axis is being dragged (:vertical or :horizontal)
 
-    @internal_layer : Layer?
+    # @internal_layer (the content layer) comes from LayerOwner. It and the layers below carry to a rebuild's successor
+    # by their type (the own-layer rule, Widget#auto_copy_reconcile_properties).
     @scrollbar_layer : Layer?  # Separate layer for scrollbars (non-viewport_cache overlay)
 
     # Sticky header layers (non-viewport_cache, render at fixed positions)
@@ -42,12 +68,36 @@ module CrymbleUI
     @sticky_col_layer : Layer?     # Vertical header (fixed X, scrolls Y only)
     @sticky_corner_layer : Layer?  # Corner (fixed X and Y)
 
-    # Sticky region configuration
-    # Set by parent widget (VirtualMatrix) to enable sticky behavior
-    property sticky_rows : Int32 = 0        # First N rows sticky at top
-    property sticky_cols : Int32 = 0        # First N cols sticky at left
-    property sticky_row_height : Float64 = 0.0  # Total pixel height of sticky rows
-    property sticky_col_width : Float64 = 0.0   # Total pixel width of sticky cols
+    # The sticky bands' extents (the total pixel height of the sticky rows, the width of the sticky cols). Plain fields:
+    # sticky_regions reads them on the composite path - each band layer's rect, several reads a frame, some inside a
+    # computing node - where a tracked read would subscribe that node on every frame. A changed write asks for what
+    # it moves (sticky_extent_written): which bands exist is this view's layout's, where each lies its composite's.
+    getter sticky_row_height : Float64 = 0.0
+    getter sticky_col_width : Float64 = 0.0
+
+    def sticky_row_height=(value : Float64) : Nil
+      was, @sticky_row_height = @sticky_row_height, value
+      sticky_extent_written(was, value)
+    end
+
+    def sticky_col_width=(value : Float64) : Nil
+      was, @sticky_col_width = @sticky_col_width, value
+      sticky_extent_written(was, value)
+    end
+
+    # A band appears or goes (an extent from or to 0): this view's layout makes or drops it (setup_sticky_layers) - its
+    # placement is told, one self re-layout at its last constraints (before its first layout nothing: that layout
+    # reads them). Else the bands only lie elsewhere: each is marked for a pass at its new rect (sticky_regions).
+    # An equal write asks for nothing.
+    private def sticky_extent_written(was : Float64, value : Float64) : Nil
+      return if value == was || !laid_out?
+      if (was > 0) != (value > 0)
+        placement_input_changed
+      else
+        each_band(&.mark_needs_render)
+      end
+    end
+
     # Sticky-layer background — live theme (nil = follow Theme.current.grid_content_background; explicit wins)
     @sticky_background_color : Color? = nil
 
@@ -59,42 +109,28 @@ module CrymbleUI
       @sticky_background_color = value
     end
 
-    @content_widget : Widget?
     @visible_widgets : Set(Widget) = Set(Widget).new  # Track which widgets are in viewport
     @last_visibility_offset : Vec2 = Vec2.new(-1.0, -1.0)  # Last offset where visibility was updated (for dedup)
 
-    # Callback for scroll offset changes (used by VirtualMatrix to sync scroll state)
-    # Called after scroll_offset changes via scrollbar interaction, NOT during layout
-    @on_scroll_changed : Proc(Vec2, Nil)?
+    # The standing reveal request (#reveal): the widget every layout keeps in view until a scroll write drops it. Not
+    # reconciled - a rebuilt ScrollView starts without one.
+    @reveal_target : Widget? = nil
+    # The layout (its serial) whose offset, visibility and request the view last showed (pre_render_flush)
+    @shown_layout : UInt64 = 0_u64
 
     # Optional size-to-content caps. When set, the ScrollView shrinks to its
     # content's intrinsic size along the scrolling axis (or both, for
     # Both-direction) up to these caps. When nil, the ScrollView fills the
     # parent's constraint (falling back to 200 px if the constraint is
     # infinite) — the legacy behaviour.
-    property max_height : Float64? = nil
-    property max_width : Float64? = nil
+    reactive_property max_height : Float64?
+    reactive_property max_width : Float64?
 
-    def initialize(@direction = ScrollDirection::Vertical, @max_height : Float64? = nil, @max_width : Float64? = nil, id : String? = nil)
+    def initialize(direction = ScrollDirection::Vertical, max_height : Float64? = nil, max_width : Float64? = nil, id : String? = nil)
+      @direction = Source(ScrollDirection).new(direction)
+      @max_height = Source(Float64?).new(max_height)
+      @max_width = Source(Float64?).new(max_width)
       super(id: id)
-    end
-
-    # Register a callback to be notified when scroll_offset changes via scrollbar interaction
-    def on_scroll_changed(&block : Vec2 -> Nil)
-      @on_scroll_changed = block
-    end
-
-    # Set scroll offset without triggering layout (for sync from parent like VirtualMatrix)
-    # Use when scroll offset is being set externally and layout is handled elsewhere
-    def set_scroll_offset_for_sync(offset : Vec2)
-      @scroll_offset.set(offset)  # in-place: NO layout retrigger (method explicitly avoids mark_needs_layout)
-      # Update layer scroll_offset for viewport_cache compositing
-      if layer = @internal_layer
-        layer.scroll_offset = offset
-      end
-      # DON'T call mark_needs_layout - just mark for render
-      mark_needs_render
-      mark_scrollbar_needs_render
     end
 
     # Local z of this view's own layers - the order they composite in (Layer.composite_order). What this
@@ -133,8 +169,8 @@ module CrymbleUI
     def sticky_regions : NamedTuple(corner: Rect, row: Rect, col: Rect, content: Rect)
       ew = Math.max(0.0, effective_viewport_width)
       eh = Math.max(0.0, effective_viewport_height)
-      sw = Math.min(@sticky_col_width, ew)
-      sh = Math.min(@sticky_row_height, eh)
+      sw = Math.min(sticky_col_width, ew)
+      sh = Math.min(sticky_row_height, eh)
       {corner: Rect.new(0.0, 0.0, sw, sh),
        row: Rect.new(sw, 0.0, ew - sw, sh),
        col: Rect.new(0.0, sh, sw, eh - sh),
@@ -189,6 +225,11 @@ module CrymbleUI
     # protocol) so none is ever missed by the render pass.
     def each_owned_layer(& : Layer ->)
       @scrollbar_layer.try { |l| yield l }
+      each_band { |l| yield l }
+    end
+
+    # The sticky bands this view has - the row band, the column band, the corner (sticky_regions places each)
+    def each_band(& : Layer ->)
       @sticky_row_layer.try { |l| yield l }
       @sticky_col_layer.try { |l| yield l }
       @sticky_corner_layer.try { |l| yield l }
@@ -198,10 +239,7 @@ module CrymbleUI
     # Called by WindowPanel.bring_to_front() to fix blank content on click
     def mark_layers_need_render
       @internal_layer.try(&.mark_needs_layout)
-      @sticky_row_layer.try(&.mark_needs_layout)
-      @sticky_col_layer.try(&.mark_needs_layout)
-      @sticky_corner_layer.try(&.mark_needs_layout)
-      @scrollbar_layer.try(&.mark_needs_layout)
+      each_owned_layer(&.mark_needs_layout)
     end
 
     def on_ancestor_raised
@@ -213,15 +251,35 @@ module CrymbleUI
       @visible_widgets.size
     end
 
-    def set_content(widget : Widget)
-      @content_widget = widget
-      widget.parent = self
-      # Only add to children if not already there (DSL may have already added it)
-      @children << widget unless @children.includes?(widget)
-      mark_needs_layout
+    # The arrows move along the axes it scrolls (Widget#arrow_axes): a vertical view keeps left and right out
+    def arrow_axes : ScrollDirection?
+      direction
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    # The content IS this scroll view's one child (derived: nothing to keep in step). add_child of a widget makes it
+    # the content when the scroll view has none; set_content replaces whatever it had.
+    def content_widget : Widget?
+      @children.first?
+    end
+
+    # `widget` becomes the content: taken in first (adopt's refusals - a cycle, a dead widget - before anything
+    # changes; its own child stays where it is), then every other child leaves (retired: a replaced content is gone).
+    def set_content(widget : Widget)
+      live = live_moves? && in_live_tree?
+      was_live = live_moves? && !live && widget.in_live_tree?
+      adopt(widget, at: 0) unless widget.parent.same?(self) && @children.includes?(widget)
+      @children.reject(&.same?(widget)).each { |other| remove_child(other) }
+      after_adopt(widget, live, was_live)
+    end
+
+    # This widget's own inputs that cannot enter the layout grid (Float64::MAX as a bound, NaN): perform_layout
+    # faults (the unpaintable channel) and measure answers zero. The max_width/max_height caps are inputs too.
+    private def sv_fault(constraints : BoxConstraints) : String?
+      constraints.input_fault({"max_width cap", max_width || 0.0}, {"max_height cap", max_height || 0.0})
+    end
+
+    def perform_measure(constraints : BoxConstraints) : Size
+      return Size.zero if sv_fault(constraints) # perform_layout faults; measure agrees
       # Legacy default: fill available space; fall back to 200 px when unbounded.
       width = constraints.max_width.finite? ? constraints.max_width : 200.0
       height = constraints.max_height.finite? ? constraints.max_height : 200.0
@@ -231,25 +289,28 @@ module CrymbleUI
       # the viewport to min(content_extent, cap). The non-scrolling axis
       # (and the scrolling axis when no content is attached) keeps the
       # legacy fill-the-constraint behaviour.
-      if (mh = @max_height) && @direction != ScrollDirection::Horizontal
+      if (mh = max_height) && direction != ScrollDirection::Horizontal
         content_h = 0.0
-        if content = @content_widget
-          content_w_cap = Math.min(width, @max_width || Float64::INFINITY)
+        if content = content_widget
+          content_w_cap = Math.min(width, max_width || Float64::INFINITY)
+          # the capped width less the scrollbar, on the grid (the arithmetic of perform_layout's content width)
+          cwc = (Fixed.extent(content_w_cap) - SCROLLBAR_WIDTH_FX).to_f64
           measured = content.measure(BoxConstraints.new(
-            min_width: content_w_cap - SCROLLBAR_WIDTH, max_width: content_w_cap - SCROLLBAR_WIDTH,
+            min_width: cwc, max_width: cwc,
             min_height: 0.0, max_height: Float64::INFINITY
           ))
           content_h = measured.height
         end
         height = Math.min(Math.min(height, mh), content_h)
       end
-      if (mw = @max_width) && @direction != ScrollDirection::Vertical
+      if (mw = max_width) && direction != ScrollDirection::Vertical
         content_w = 0.0
-        if content = @content_widget
-          content_h_cap = Math.min(height, @max_height || Float64::INFINITY)
+        if content = content_widget
+          content_h_cap = Math.min(height, max_height || Float64::INFINITY)
+          chc = (Fixed.extent(content_h_cap) - SCROLLBAR_WIDTH_FX).to_f64 # likewise, the capped height
           measured = content.measure(BoxConstraints.new(
             min_width: 0.0, max_width: Float64::INFINITY,
-            min_height: content_h_cap - SCROLLBAR_WIDTH, max_height: content_h_cap - SCROLLBAR_WIDTH
+            min_height: chc, max_height: chc
           ))
           content_w = measured.width
         end
@@ -262,7 +323,7 @@ module CrymbleUI
     # A ScrollView scrolls its content, so it imposes NO intrinsic height floor — it can shrink to
     # any viewport and scroll the rest. (Without this it falls through to the greedy measure default
     # and forces its container taller than it needs to be.)
-    def min_intrinsic_height(width : Float64) : Float64
+    def perform_min_intrinsic_height(width : Float64) : Float64
       0.0
     end
 
@@ -276,39 +337,45 @@ module CrymbleUI
     # has nowhere to go — it is squeezed instead, down to unreadable stubs. With this set, the
     # content's own minimum floors the container again, exactly as it would without a ScrollView
     # in the chain. Deliberately opt-in: the default stays the documented valve.
-    property keep_content_width : Bool = false
+    reactive_property keep_content_width : Bool = false
 
-    def min_intrinsic_width(height : Float64) : Float64
-      return 0.0 unless @keep_content_width
+    def perform_min_intrinsic_width(height : Float64) : Float64
+      return 0.0 unless keep_content_width
       # The content's own floor, WITHOUT the scrollbar's width added on. Adding it made the floor
       # unsatisfiable: the container grows to honour the min, its own chrome eats the difference,
       # and the content area lands exactly SCROLLBAR_WIDTH short of the floor it just caused —
       # a violation that never resolves (verify_bounds: "Content width 1084.0 < min 1100.0").
-      @content_widget.try(&.min_intrinsic_width(height)) || 0.0
+      content_widget.try(&.min_intrinsic_width(height)) || 0.0
     end
 
     def perform_layout(constraints : BoxConstraints, position : Vec2)
+      if reason = sv_fault(constraints) # the unpaintable channel, not a raise
+        fault_layout!(position, reason)
+        return
+      end
       # Viewport size matches what we reported in measure()
       measured = measure(constraints)
-      @viewport_size = measured
+      # On the layout grid at assignment (Widget#layout would snap @bounds anyway), so the overflow decision
+      # and compute_bounds_for_layer read the values the bounds hold
+      @viewport_size = Size.new(Fixed.snap_f(measured.width), Fixed.snap_f(measured.height))
       @bounds = Rect.new(position, @viewport_size)
 
       # Measure content first to determine if scrollbars are needed
-      if content = @content_widget
+      if content = content_widget
         # Direction-aware constraints: constrain the non-scrolling axis (TIGHT)
         # For vertical scroll: width TIGHT (items fill width), height infinite
         # For horizontal scroll: height TIGHT (items fill height), width infinite
-        content_constraints = case @direction
+        content_constraints = case direction
         when ScrollDirection::Vertical
           # Reserve space for scrollbar, make width TIGHT so VStack fills it
-          content_width = @viewport_size.width - SCROLLBAR_WIDTH
+          content_width = (Fixed.extent(@viewport_size.width) - SCROLLBAR_WIDTH_FX).to_f64
           BoxConstraints.new(
             min_width: content_width, max_width: content_width,  # TIGHT
             min_height: 0.0, max_height: Float64::INFINITY
           )
         when ScrollDirection::Horizontal
           # Reserve space for scrollbar, make height TIGHT so content fills it
-          content_height = @viewport_size.height - SCROLLBAR_WIDTH
+          content_height = (Fixed.extent(@viewport_size.height) - SCROLLBAR_WIDTH_FX).to_f64
           BoxConstraints.new(
             min_width: 0.0, max_width: Float64::INFINITY,
             min_height: content_height, max_height: content_height  # TIGHT
@@ -321,86 +388,33 @@ module CrymbleUI
 
       end
 
-      # Always invalidate scrollbar when perform_layout runs.
-      # Scrollbar visibility depends on content_size vs viewport_size ratio,
-      # and either can change via direct property setters (e.g. VirtualMatrix
-      # sets viewport_size before calling layout). Unconditional invalidation
-      # is cheap (a few rectangles) and avoids stale scrollbar state.
       # NOTE: Must be OUTSIDE the content_widget block — VirtualMatrix's internal
       # ScrollView has no content_widget (it manages cells directly via layers).
-      @state = WidgetState::NeedsRender if @state == WidgetState::Clean
-      invalidate_primitive_cache
-      if sbl = @scrollbar_layer
-        sbl.mark_needs_layout
-      end
+      show_bars
 
-      # Calculate effective viewport (content area excluding scrollbars)
-      # Scrollbars render on top via to_primitives, so layer must not overlap them
-      effective_width = @viewport_size.width
-      effective_height = @viewport_size.height
-
-      if needs_vertical_scrollbar?
-        effective_width -= SCROLLBAR_WIDTH
-      end
-      if needs_horizontal_scrollbar?
-        effective_height -= SCROLLBAR_WIDTH
-      end
-
-      # Create/update layer with effective bounds (excludes scrollbar area)
-      abs = absolute_bounds # content space, as compute_bounds_for_layer states it
-      effective_bounds = Rect.new(
-        abs.x,
-        abs.y,
-        effective_width,
-        effective_height
-      )
-
-      @internal_layer ||= Layer.new(
-        "scrollview_#{id}",
-        effective_bounds,
-        z_index: CONTENT_Z,
-        background_color: Color.new(0, 0, 0, 0),  # Transparent
-        owner_widget: self
-      )
-      layer = @internal_layer.not_nil!
+      # This view's layers, made on its first layout. Each one's rect is pulled (compute_bounds_for_layer: the content
+      # layer spans the viewport less the scrollbars, which composite on their own layer above everything), so the
+      # rect a layer is made with is never read.
+      layer = @internal_layer ||= Layer.new("scrollview_#{id}", Rect.zero, z_index: CONTENT_Z, owner_widget: self)
       layer.viewport_cache = true  # Enable viewport_cache buffer for efficient scrolling
       layer.cache_extent = 100.0  # Pre-render 100px margin around viewport for smooth scrolling
-      layer.scroll_offset = scroll_offset  # Sync layer scroll offset
 
-      # Create/update sticky layers if configured
       # Sticky layers render headers at fixed positions relative to scroll
-      setup_sticky_layers(effective_width, effective_height)
+      setup_sticky_layers
 
-      # Create separate scrollbar layer (non-viewport_cache overlay)
-      # This layer sits above content and doesn't scroll with it
-      scrollbar_bounds = Rect.new(
-        absolute_bounds.x,
-        absolute_bounds.y,
-        @viewport_size.width,
-        @viewport_size.height
-      )
-      @scrollbar_layer ||= Layer.new(
-        "scrollbar_#{id}",
-        scrollbar_bounds,
-        z_index: SCROLLBAR_Z,
-        background_color: Color.new(0, 0, 0, 0),  # Transparent
-        owner_widget: self
-      )
-      @scrollbar_layer.not_nil!.viewport_cache = false  # Scrollbars are fixed, not viewport_cache
-      @scrollbar_layer.not_nil!.cache_extent = 0.0  # No extra buffer space for scrollbar layer
+      # Separate scrollbar layer (non-viewport_cache overlay): it sits above content and doesn't scroll with it
+      bars = @scrollbar_layer ||= Layer.new("scrollbar_#{id}", Rect.zero, z_index: SCROLLBAR_Z, owner_widget: self)
+      bars.viewport_cache = false  # Scrollbars are fixed, not viewport_cache
+      bars.cache_extent = 0.0  # No extra buffer space for scrollbar layer
 
       # Register self to scrollbar layer for scrollbar chrome rendering
       # MOVED OUTSIDE if block - scrollbars should work even without content_widget
       # (Widget-with-Chrome Pattern - LAYER_RENDERING_ARCHITECTURE.md lines 1416-1424)
-      @scrollbar_layer.not_nil!.widgets.clear
-      @scrollbar_layer.not_nil!.widgets << self
+      bars.widgets.clear
+      bars.widgets << self
 
       # Layout content child (if present)
-      if content = @content_widget
-        # Clamp scroll offset to valid range after viewport/content size changes
-        # This handles viewport resize (e.g., window enlarged while at bottom)
-        clamp_scroll_offset
-
+      if content = content_widget
         # VIEWPORT_CACHE: Layout content at (0,0) in content-local coordinates
         # Scroll offset is handled by the layer, NOT by widget positions
         # This enables O(1) scrolling without re-layout
@@ -410,16 +424,28 @@ module CrymbleUI
           content_position
         )
 
-        # Sync layer scroll_offset with widget scroll_offset
-        layer.scroll_offset = scroll_offset
-
         # Register content to layer for rendering
-        @internal_layer.not_nil!.widgets.clear
-        @internal_layer.not_nil!.widgets << content
-
-        # Update visibility tracking
-        update_visibility_tracking(content)
+        layer.widgets.clear
+        layer.widgets << content
       end
+    end
+
+    # What a layout moved - the range, the revealed target, the content's geometry - shows once a frame, before this
+    # view's first layer is rendered (or before a scroll write, which shows at once from there: take_scroll): the
+    # content layer composites the offset read now, and the visibility is found again at it. A view laid out again
+    # since it last showed, only.
+    def pre_render_flush : Bool
+      show_layout
+      false
+    end
+
+    private def show_layout : Nil
+      return if @shown_layout == @layout_serial
+      @shown_layout = @layout_serial
+      serve_reveal
+      offset = scroll_offset
+      @internal_layer.try &.scroll_offset = offset
+      content_widget.try { |content| update_visibility_tracking(content, offset) }
     end
 
     # Create/update sticky layers for header rendering
@@ -434,92 +460,42 @@ module CrymbleUI
     #   | (left)     |      content              |  <- scrolls both X and Y
     #   | scrolls Y  |                           |
     #   +------------+---------------------------+
-    private def setup_sticky_layers(effective_width : Float64, effective_height : Float64)
-      abs = absolute_bounds
-
-      # Create sticky layers when there's pixel space for them.
-      # Check dimensions (not counts) so rulers are visible even with 0 sticky data rows/cols.
-      has_sticky_rows = @sticky_row_height > 0
-      has_sticky_cols = @sticky_col_width > 0
-
-      # === Sticky Row Layer (horizontal header) ===
-      # Positioned at top, spans width minus corner area
-      # Scrolls X only (with content), fixed Y position
-      if has_sticky_rows
-        row_layer_x = abs.x + @sticky_col_width
-        row_layer_y = abs.y
-        row_layer_width = effective_width - @sticky_col_width
-        row_layer_height = @sticky_row_height
-
-        @sticky_row_layer ||= Layer.new(
-          "sticky_row_#{id}",
-          Rect.new(row_layer_x, row_layer_y, row_layer_width, row_layer_height),
-          z_index: STICKY_ROW_Z,
-          background_color: sticky_background_color,
-          owner_widget: self
-        )
-        layer = @sticky_row_layer.not_nil!
-        layer.viewport_cache = false  # NOT cached - redraws on X-scroll
-        # Sync X scroll offset only (Y is fixed at 0)
-        layer.scroll_offset = Vec2.new(scroll_offset.x, 0.0)
-      else
-        @sticky_row_layer = nil
-      end
-
-      # === Sticky Col Layer (vertical header) ===
-      # Positioned at left, spans height minus corner area
-      # Fixed X position, scrolls Y only (with content)
-      if has_sticky_cols
-        col_layer_x = abs.x
-        col_layer_y = abs.y + @sticky_row_height
-        col_layer_width = @sticky_col_width
-        col_layer_height = effective_height - @sticky_row_height
-
-        @sticky_col_layer ||= Layer.new(
-          "sticky_col_#{id}",
-          Rect.new(col_layer_x, col_layer_y, col_layer_width, col_layer_height),
-          z_index: STICKY_COL_Z,
-          background_color: sticky_background_color,
-          owner_widget: self
-        )
-        layer = @sticky_col_layer.not_nil!
-        layer.viewport_cache = false  # NOT cached - redraws on Y-scroll
-        # Sync Y scroll offset only (X is fixed at 0)
-        layer.scroll_offset = Vec2.new(0.0, scroll_offset.y)
-      else
-        @sticky_col_layer = nil
-      end
-
-      # === Sticky Corner Layer ===
-      # Fixed position at top-left, doesn't scroll at all
-      if has_sticky_rows && has_sticky_cols
-        corner_layer_x = abs.x
-        corner_layer_y = abs.y
-        corner_layer_width = @sticky_col_width
-        corner_layer_height = @sticky_row_height
-
-        @sticky_corner_layer ||= Layer.new(
-          "sticky_corner_#{id}",
-          Rect.new(corner_layer_x, corner_layer_y, corner_layer_width, corner_layer_height),
-          z_index: STICKY_CORNER_Z,
-          background_color: sticky_background_color,
-          owner_widget: self
-        )
-        layer = @sticky_corner_layer.not_nil!
-        layer.viewport_cache = false  # NOT cached - fixed position
-        layer.scroll_offset = Vec2.zero  # No scrolling for corner
-      else
-        @sticky_corner_layer = nil
-      end
+    #
+    # A band exists while its extent does: dimensions, not counts, so rulers show even with 0 sticky data rows/cols.
+    # The row band scrolls X only, the column band Y only, and the corner is fixed (the bands' widgets hold the scroll
+    # in their bounds; sticky_regions is where each lies).
+    private def setup_sticky_layers : Nil
+      rows = sticky_row_height > 0
+      cols = sticky_col_width > 0
+      @sticky_row_layer = band(@sticky_row_layer, rows, "sticky_row", STICKY_ROW_Z)
+      @sticky_col_layer = band(@sticky_col_layer, cols, "sticky_col", STICKY_COL_Z)
+      @sticky_corner_layer = band(@sticky_corner_layer, rows && cols, "sticky_corner", STICKY_CORNER_Z)
     end
 
-    # No-op: sticky layer bounds are now pull-based via compute_bounds_for_layer.
-    # Kept for API compatibility with VirtualMatrix event_handlers.
-    def update_sticky_layer_bounds
+    # One band: made on first use (its rect pulled, as the content layer's), or dropped when it is no longer `wanted`.
+    # NOT viewport_cache, and no scroll_offset: its widgets hold the scroll in their bounds (a grid's sticky pass places
+    # them), and a scroll SLIDES the band's pixels (LayerRenderer#render_damage).
+    private def band(layer : Layer?, wanted : Bool, name : String, z : Int32) : Layer?
+      return drop_band(layer) unless wanted
+      layer ||= Layer.new("#{name}_#{id}", Rect.zero, z_index: z, background_color: sticky_background_color,
+        owner_widget: self)
+      layer.viewport_cache = false
+      layer
+    end
+
+    # A band this view no longer has (its stickiness went off) is let go of: its surface released, its widgets
+    # dropped (not released - the grid owns its rulers and cells, alive), out of the registry. Left registered it
+    # would stay an active layer of this live view, one more per toggle, carried across every rebuild.
+    private def drop_band(band : Layer?) : Nil
+      return unless band
+      band.backend = nil
+      band.widgets.clear
+      band.unregister
     end
 
     # Constants for scrollbar rendering
     SCROLLBAR_WIDTH = 16.0
+    SCROLLBAR_WIDTH_FX = Fixed.from(SCROLLBAR_WIDTH) # on the layout grid
     ARROW_SIZE = 16.0
     THUMB_MIN_SIZE = 30.0
 
@@ -530,11 +506,19 @@ module CrymbleUI
     # becomes needed recheck vertical against height-SB (2 rechecks converge). The old non-joint checks
     # disagreed with the matrix's joint reservation at the boundary band -> the bottom partial row
     # landed in a 16px limbo strip the two layers disagreed about.
+    # The decision is on the layout grid: content and viewport each enter it once, so two floats that differ
+    # only by noise (the same sum, added up twice) are equal and an exact fit is not an overflow. A value past
+    # the grid's range SATURATES (`Fixed.saturated`): content beyond MAX_PAINT_COORD still overflows.
     private def resolve_scrollbars : Tuple(Bool, Bool) # {vertical, horizontal}
-      v = @content_size.height > @viewport_size.height
-      h = @content_size.width > @viewport_size.width
-      h = @content_size.width > @viewport_size.width - SCROLLBAR_WIDTH if v && !h
-      v = @content_size.height > @viewport_size.height - SCROLLBAR_WIDTH if h && !v
+      ch = Fixed.saturated(@content_size.height)
+      cw = Fixed.saturated(@content_size.width)
+      vh = Fixed.saturated(@viewport_size.height)
+      vw = Fixed.saturated(@viewport_size.width)
+      sb = SCROLLBAR_WIDTH_FX
+      v = ch > vh
+      h = cw > vw
+      h = cw > vw - sb if v && !h
+      v = ch > vh - sb if h && !v
       {v, h}
     end
 
@@ -546,155 +530,72 @@ module CrymbleUI
       resolve_scrollbars[1]
     end
 
-    # Effective viewport dimensions (excluding scrollbar space when scrollbars are visible)
+    # Effective viewport dimensions (excluding scrollbar space when scrollbars are visible): along an axis, less the
+    # other bar's strip while that one shows
+    private def effective_viewport_fx(vertical : Bool, other_bar : Bool) : Fixed
+      extent = Fixed.extent(vertical ? @viewport_size.height : @viewport_size.width)
+      other_bar ? extent - SCROLLBAR_WIDTH_FX : extent
+    end
+
+    private def effective_viewport_width_fx : Fixed
+      effective_viewport_fx(false, needs_vertical_scrollbar?)
+    end
+
+    private def effective_viewport_height_fx : Fixed
+      effective_viewport_fx(true, needs_horizontal_scrollbar?)
+    end
+
     private def effective_viewport_width : Float64
-      needs_vertical_scrollbar? ? @viewport_size.width - SCROLLBAR_WIDTH : @viewport_size.width
+      effective_viewport_width_fx.to_f64
     end
 
     private def effective_viewport_height : Float64
-      needs_horizontal_scrollbar? ? @viewport_size.height - SCROLLBAR_WIDTH : @viewport_size.height
+      effective_viewport_height_fx.to_f64
     end
 
-    # Maximum scroll offsets (content size minus effective viewport)
+    # Maximum scroll offsets (content size minus effective viewport), exact and never negative
     private def max_scroll_x : Float64
-      ((@content_size.width - effective_viewport_width).clamp(0.0, Float64::MAX))
+      max_scroll(@content_size.width, effective_viewport_width_fx)
     end
 
     private def max_scroll_y : Float64
-      ((@content_size.height - effective_viewport_height).clamp(0.0, Float64::MAX))
+      max_scroll(@content_size.height, effective_viewport_height_fx)
+    end
+
+    # On the grid; content past its range (a VirtualMatrix beyond MAX_PAINT_COORD) keeps the float difference,
+    # so the end stays reachable; NaN content scrolls nothing
+    private def max_scroll(content : Float64, viewport : Fixed) : Float64
+      return 0.0 if content.nan?
+      return {content - viewport.to_f64, 0.0}.max unless Fixed.convertible?(content)
+      (Fixed.from(content) - viewport).max(Fixed::ZERO).to_f64
     end
 
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
-      prims = [] of DrawPrimitive
-
-      # When both scrollbars are visible, we need to leave a corner gap
-      # to avoid arrow overlap at bottom-right
-      both_visible = needs_vertical_scrollbar? && needs_horizontal_scrollbar?
-
-      # Render vertical scrollbar if needed
-      if needs_vertical_scrollbar?
-        # If horizontal scrollbar also visible, shorten vertical track to leave corner
-        track_height = both_visible ? bounds.height - SCROLLBAR_WIDTH : bounds.height
-
-        track_rect = Rect.new(
-          bounds.width - SCROLLBAR_WIDTH,
-          0.0,
-          SCROLLBAR_WIDTH,
-          track_height
-        )
-
-        # Calculate thumb size and position
-        thumb_height = calculate_vertical_thumb_height
-        thumb_y = calculate_vertical_thumb_y.clamp(0.0, track_rect.height - thumb_height)
-
-        thumb_rect = Rect.new(track_rect.x, thumb_y, SCROLLBAR_WIDTH, thumb_height)
-
-        # Arrow geometry for vertical scrollbar
-        arrow_color = Theme.current.scrollbar_arrow
-        arrow_margin = 4.0
-        arrow_cx = track_rect.x + SCROLLBAR_WIDTH / 2.0
-
-        # Up arrow (pointing up)
-        up_top = arrow_margin
-        up_bottom = ARROW_SIZE - arrow_margin
-        up_left = track_rect.x + arrow_margin
-        up_right = track_rect.x + SCROLLBAR_WIDTH - arrow_margin
-
-        # Down arrow (pointing down) - position relative to track_rect.height (not bounds.height)
-        down_top = track_rect.height - ARROW_SIZE + arrow_margin
-        down_bottom = track_rect.height - arrow_margin
-        down_left = track_rect.x + arrow_margin
-        down_right = track_rect.x + SCROLLBAR_WIDTH - arrow_margin
-
-        prims += primitives do
-          fill_rect(track_rect, Theme.current.scrollbar_track)
-          fill_rect(thumb_rect, Theme.current.scrollbar_thumb)
-          # Up arrow triangle (point at top)
-          fill_triangle(
-            Vec2.new(arrow_cx, up_top),           # Top center
-            Vec2.new(up_left, up_bottom),         # Bottom left
-            Vec2.new(up_right, up_bottom),        # Bottom right
-            arrow_color
-          )
-          # Down arrow triangle (point at bottom)
-          fill_triangle(
-            Vec2.new(arrow_cx, down_bottom),      # Bottom center
-            Vec2.new(down_left, down_top),        # Top left
-            Vec2.new(down_right, down_top),       # Top right
-            arrow_color
-          )
-        end
-      end
-
-      # Render horizontal scrollbar if needed
-      if needs_horizontal_scrollbar?
-        # If vertical scrollbar also visible, shorten horizontal track to leave corner
-        track_width = both_visible ? bounds.width - SCROLLBAR_WIDTH : bounds.width
-
-        track_rect = Rect.new(
-          0.0,
-          bounds.height - SCROLLBAR_WIDTH,
-          track_width,
-          SCROLLBAR_WIDTH
-        )
-
-        # Calculate thumb size and position
-        thumb_width = calculate_horizontal_thumb_width
-        thumb_x = calculate_horizontal_thumb_x.clamp(0.0, track_rect.width - thumb_width)
-
-        thumb_rect = Rect.new(thumb_x, track_rect.y, thumb_width, SCROLLBAR_WIDTH)
-
-        # Arrow geometry for horizontal scrollbar
-        arrow_color = Theme.current.scrollbar_arrow
-        arrow_margin = 4.0
-        arrow_cy = track_rect.y + SCROLLBAR_WIDTH / 2.0
-
-        # Left arrow (pointing left)
-        left_left = arrow_margin
-        left_right = ARROW_SIZE - arrow_margin
-        left_top = track_rect.y + arrow_margin
-        left_bottom = track_rect.y + SCROLLBAR_WIDTH - arrow_margin
-
-        # Right arrow (pointing right) - position relative to track_rect.width (not bounds.width)
-        right_left = track_rect.width - ARROW_SIZE + arrow_margin
-        right_right = track_rect.width - arrow_margin
-        right_top = track_rect.y + arrow_margin
-        right_bottom = track_rect.y + SCROLLBAR_WIDTH - arrow_margin
-
-        prims += primitives do
-          fill_rect(track_rect, Theme.current.scrollbar_track)
-          fill_rect(thumb_rect, Theme.current.scrollbar_thumb)
-          # Left arrow triangle (point at left)
-          fill_triangle(
-            Vec2.new(left_left, arrow_cy),        # Left center
-            Vec2.new(left_right, left_top),       # Top right
-            Vec2.new(left_right, left_bottom),    # Bottom right
-            arrow_color
-          )
-          # Right arrow triangle (point at right)
-          fill_triangle(
-            Vec2.new(right_right, arrow_cy),      # Right center
-            Vec2.new(right_left, right_top),      # Top left
-            Vec2.new(right_left, right_bottom),   # Bottom left
-            arrow_color
-          )
-        end
-      end
-
-      prims
+      primitives { each_bar { |bar| draw_bar(bar) } }
     end
 
-    # Test helper: set scroll offset directly (for testing edge cases)
-    def set_scroll_offset_for_test(offset : Vec2)
-      @scroll_offset.set(offset)  # in-place: explicit mark_needs_layout follows on next line
-      mark_needs_layout  # Trigger re-layout so content position updates
-      update_visibility_on_scroll  # Update visibility and re-detect hover
+    # A bar: its track, its thumb (held inside the track) and at each end of the track an arrow pointing out of it
+    private def draw_bar(bar : Bar) : Nil
+      theme = Theme.current
+      thumb = bar.thumb_start { scroll_offset }.clamp(0.0, bar.length - bar.thumb_length)
+      fill_rect(bar.rect(0.0, bar.length), theme.scrollbar_track)
+      fill_rect(bar.rect(thumb, bar.thumb_length), theme.scrollbar_thumb)
+      margin = 4.0 # of an arrow in its ARROW_SIZE square
+      cross = bar.edge - SCROLLBAR_WIDTH
+      low, mid, high = cross + margin, cross + SCROLLBAR_WIDTH / 2.0, cross + SCROLLBAR_WIDTH - margin
+      fill_triangle(bar.point(margin, mid), bar.point(ARROW_SIZE - margin, low), bar.point(ARROW_SIZE - margin, high),
+        theme.scrollbar_arrow)
+      base = bar.length - ARROW_SIZE + margin
+      fill_triangle(bar.point(bar.length - margin, mid), bar.point(base, low), bar.point(base, high), theme.scrollbar_arrow)
     end
 
     # No manual copy_state_from needed - all state uses reconcile macros:
-    # - scroll_offset: reactive_property (layout: true, reconcile: true) — Source-backed + layout invalidation
+    # - scroll_offset: reactive_property (reconcile: true) — Source-backed; read by no layout (a compositing input)
     # - viewport_size, content_size: reconcile_property (auto-reconcile, no invalidation)
     # - interaction_mode, drag_start_*, dragging_axis: auto-reconcile, no invalidation
+    # - @reveal_target: NOT carried - a request belongs to the instance its requester holds (the dropdown keeps its
+    #   popup, and so its ScrollView, across a rebuild)
+    # - @internal_layer, @scrollbar_layer, @sticky_*_layer: carried by their type (the own-layer rule)
 
     # Mouse wheel scrolling
     SCROLL_WHEEL_SPEED = 20.0  # Pixels per wheel notch
@@ -713,33 +614,16 @@ module CrymbleUI
       before = scroll_offset
 
       # Each direction only responds to its matching axis; the other passes on
-      case @direction
-      when ScrollDirection::Vertical
-        # in-place set: scroll path must NOT trigger layout (viewport_cache, see below)
-        @scroll_offset.set(Vec2.new(scroll_offset.x, scroll_offset.y - read.y * SCROLL_WHEEL_SPEED))
-      when ScrollDirection::Horizontal
-        @scroll_offset.set(Vec2.new(scroll_offset.x - read.x * SCROLL_WHEEL_SPEED, scroll_offset.y))
-      when ScrollDirection::Both
-        @scroll_offset.set(Vec2.new(
-          scroll_offset.x - read.x * SCROLL_WHEEL_SPEED,
-          scroll_offset.y - read.y * SCROLL_WHEEL_SPEED
-        ))
-      end
-
-      # Clamp to valid range
-      clamp_scroll_offset
+      step = case direction
+             when ScrollDirection::Vertical   then Vec2.new(0.0, read.y)
+             when ScrollDirection::Horizontal then Vec2.new(read.x, 0.0)
+             else                                  read
+             end
+      return delta if step == Vec2.zero # only an axis this view does not scroll: no scroll of this view, all goes on
+      # The user's scroll, also when it moves nothing (at an end): a standing reveal is dropped either way
+      take_scroll(in_range(Vec2.new(before.x - step.x * SCROLL_WHEEL_SPEED, before.y - step.y * SCROLL_WHEEL_SPEED)))
       after = scroll_offset
       return delta if after == before # stuck both ways: nothing to repaint, all of it goes on
-
-      # VIEWPORT_CACHE: Update layer scroll_offset instead of triggering layout
-      # Widget positions don't change, only the viewport offset changes
-      if layer = @internal_layer
-        layer.scroll_offset = scroll_offset
-      end
-
-      # Update visibility and render only scrollbar (no layout needed!)
-      update_visibility_on_scroll
-      mark_scrollbar_needs_render
 
       left = Vec2.new(after.x == before.x ? read.x : 0.0, after.y == before.y ? read.y : 0.0)
       shift ? Vec2.new(left.y, left.x) : left
@@ -748,33 +632,68 @@ module CrymbleUI
     # Set by a VirtualMatrix on its chrome view (sticky bands, scrollbars): the grid owns the scroll.
     property? hands_wheel_on : Bool = false
 
-    # Adopt new content extents WITHOUT a layout — the entry point a consumer needs when it changes
-    # the size of what it scrolls between layouts (VirtualMatrix content sizing).
-    #
-    # `content_size=` alone is invisible: it is a reconcile_property whose setter is a bare
-    # assignment, so `needs_horizontal_scrollbar?` flips while the scrollbar layer keeps serving its
-    # cached primitives. Marking the widget for render is not enough either — MEASURED: with the
-    # content grown, `content_size=` + `invalidate_primitive_cache` + `mark_needs_render` on both
-    # widgets, over two frames, still left 8320 pixels (a full 16px strip) differing from the same
-    # state after a layout. The scrollbar's chrome GEOMETRY is established in `perform_layout`, so
-    # the layer itself has to be laid out; `Layer#mark_needs_layout` bumps the render rev, which
-    # `layer.cr` documents as kept exactly so a bare call here can never silently no-render.
-    #
-    # The clamp is part of the contract: shrinking the content can strand the offset past its end.
-    def refresh_extents(size : Size) : Nil
-      return if @content_size == size
-      self.content_size = size
-      clamp_scroll_offset
-      mark_scrollbar_needs_render
+    # The bars are drawn from the view's box, the content's extent against it and the direction (which bars show,
+    # their tracks and thumbs' size), all the layout's to apply - so a layout that changes what they are drawn from
+    # repaints them, and one that changes nothing does not (a scroll moves the thumbs: show_scroll repaints them).
+    # Either extent can change through a plain setter before the layout (a grid sets the extents its chrome view lays
+    # out by), so this compares with what they were drawn for. (Not carried on a rebuild: the bars' layer passes for
+    # its new widget anyway - measured, its damage paints nothing.)
+    # The chrome GEOMETRY is perform_layout's, so the bar layer is laid out again, not only repainted.
+    private def show_bars : Nil
+      bars = {@bounds.size, @content_size, direction}
+      return if bars == @bars_drawn_for
+      @bars_drawn_for = bars
+      @state = WidgetState::NeedsRender if @state == WidgetState::Clean
+      invalidate_primitive_cache
       @scrollbar_layer.try(&.mark_needs_layout)
     end
 
-    private def clamp_scroll_offset
-      # in-place set: clamp runs in scroll/layout paths that manage layout themselves; no retrigger
-      @scroll_offset.set(Vec2.new(
-        scroll_offset.x.clamp(0.0, max_scroll_x),
-        scroll_offset.y.clamp(0.0, max_scroll_y)
-      ))
+    # THE writer of the scroll (instrument_tripwires (l)) - the user's gestures, the setter, scroll_to_visible, a
+    # dropped request: each replaces a standing reveal request, and what shows moves at once (show_scroll), no layout -
+    # no layout reads the offset. A gesture writes in range (in_range: it steps from what shows).
+    private def take_scroll(offset : Vec2) : Nil
+      show_layout
+      shown = scroll_offset
+      @reveal_target = nil
+      @scroll_offset.set(offset)
+      register_scroll_owner
+      show_scroll(shown) unless scroll_offset == shown
+    end
+
+    # `offset` within the range the view has now (the content's extent past the viewport)
+    private def in_range(offset : Vec2) : Vec2
+      Vec2.new(offset.x.clamp(0.0, max_scroll_x), offset.y.clamp(0.0, max_scroll_y))
+    end
+
+    # A grid's chrome view (hands_wheel_on?): the grid owns the scroll and serves it (its cells, its composite) once a
+    # frame - also when none of its layers paints this frame (covered, hidden), before the next input: App#finish_frame
+    private def register_scroll_owner : Nil
+      return unless hands_wheel_on? && (owner = @parent)
+      Widget.app?.try &.register_input_flush(owner)
+    end
+
+    # A scroll shows without a layout: the content layer composites another part of its buffer, the visibility follows,
+    # and the scrollbar repaints. `shown` is the offset read before the write: an offset that moved moves what lies under
+    # the pointer when the view has a content - its hit test and paint shift read the offset (a grid's chrome view has
+    # none: its grid's painted scroll is what its cells are found by) - and the frame derives the hover again
+    # (Widget.scroll_version, App#follow_pointer_hover).
+    private def show_scroll(shown : Vec2)
+      Widget.scroll_version &+= 1 if content_widget && scroll_offset != shown
+      if layer = @internal_layer
+        layer.scroll_offset = scroll_offset
+      end
+      update_visibility_on_scroll
+      mark_scrollbar_needs_render
+    end
+
+    # A ScrollView paints only its scrollbar chrome, on its scrollbar layer: its RENDER enqueue goes there - never to
+    # its content layer (#layer, which Widget's walk would name) nor, as a grid CELL, to the band or content layer it
+    # stands on (its render_layer): a scrollbar repaint is no content change, and neither layer paints it (a widget
+    # that owns a layer is painted on its own - LayerRenderer#stands_on_foreign_layer?). A layout still marks the content layer, as any layer owner's does.
+    # Before the first layout there is no scrollbar layer, and nothing to mark: the first render of each layer is whole.
+    private def propagate_to_layer
+      return super if @state == WidgetState::NeedsLayout
+      @scrollbar_layer.try(&.mark_needs_render)
     end
 
     # Mark self for re-render on scrollbar layer (for scrollbar primitives)
@@ -785,86 +704,117 @@ module CrymbleUI
       # only by the get_primitives needs_render? combinator). Makes this the last widget-level @state
       # writer to become node-touching, so that combinator is now redundant.
       if scrollbar_layer = @scrollbar_layer
-        scrollbar_layer.mark_needs_render(self)
+        scrollbar_layer.mark_needs_render
       end
     end
 
     # === SCROLL TO VISIBLE ===
 
-    # Calculate widget bounds relative to content widget
-    # For nested layouts (VStack → HStack → Button), we need to walk up
-    # the parent chain accumulating offsets until we reach the content widget
+    # Where `widget` is DRAWN in this view's content: its bounds walked up to the content widget, each level's position
+    # added and its paint shift taken off (an inner scroll view between them shows it scrolled - Widget#paint_shift_for,
+    # as viewport_bounds reads it), so an outer view reveals it where the inner one put it. The content itself is at
+    # the content's origin. `widget` is in the content (in_content?).
     private def bounds_relative_to_content(widget : Widget) : Rect
-      bounds = widget.bounds
-      current = widget.parent
-
-      while current && current != @content_widget
-        # Accumulate parent's position offset
-        parent_bounds = current.bounds
-        bounds = Rect.new(
-          bounds.x + parent_bounds.x,
-          bounds.y + parent_bounds.y,
-          bounds.width,
-          bounds.height
-        )
-        current = current.parent
+      x = y = 0.0
+      node = widget
+      until node.same?(content_widget)
+        parent = node.parent.not_nil!
+        shift = parent.paint_shift_for(node)
+        x += node.bounds.x - shift.x
+        y += node.bounds.y - shift.y
+        node = parent
       end
-
-      bounds
+      Rect.new(x, y, widget.bounds.width, widget.bounds.height)
     end
 
-    # Scroll to make a child widget visible in the viewport
-    # Used for keyboard focus navigation to ensure focused widget is visible
-    def scroll_to_visible(widget : Widget)
-      # Get widget bounds relative to content (handles nested layouts)
-      widget_bounds = bounds_relative_to_content(widget)
+    # Scroll to make `area` of a widget in the content (its own coordinates: all of it, its caret) visible in the
+    # viewport, once (reveal_offset's rule) - Widget#scroll_into_view: Tab's focus, a keystroke's keyboard point. A
+    # newer reveal from an event: a standing request is replaced (dropped), whether or not this one moved. A widget
+    # not in the content (the view's own chrome) moves nothing.
+    def scroll_to_visible(widget : Widget, area : Rect = Rect.new(Vec2.zero, widget.bounds.size)) : Nil
+      scroll_to_visible(widget) { area }
+    end
 
-      # Calculate visible region (accounting for scrollbars)
-      eff_height = effective_viewport_height
-      eff_width = effective_viewport_width
-      visible_top = scroll_offset.y
-      visible_bottom = scroll_offset.y + eff_height
-      visible_left = scroll_offset.x
-      visible_right = scroll_offset.x + eff_width
+    # scroll_to_visible with the area the block gives (lying in `widget`), asked only while this view does not show all
+    # of `widget` - one that does shows any part of it. A view that shows the area keeps its offset (cancel_reveal:
+    # the standing request dropped all the same; nothing to do while none stands), as does a nil area (nowhere).
+    def scroll_to_visible(widget : Widget, & : -> Rect?) : Nil
+      return unless in_content?(widget)
+      offset = scroll_offset
+      at = bounds_relative_to_content(widget)
+      return cancel_reveal if in_viewport?(at, offset)
+      return cancel_reveal unless area = yield
+      target = Rect.new(at.x + area.x, at.y + area.y, area.width, area.height)
+      in_viewport?(target, offset) ? cancel_reveal : take_scroll(reveal_offset(target, offset))
+    end
 
-      new_scroll_x = scroll_offset.x
-      new_scroll_y = scroll_offset.y
+    # === REVEAL REQUEST ===
 
-      # Check vertical visibility (for Vertical and Both directions)
-      if @direction == ScrollDirection::Vertical || @direction == ScrollDirection::Both
-        if widget_bounds.y < visible_top
-          # Widget is above viewport - scroll up to show it
-          new_scroll_y = widget_bounds.y
-        elsif widget_bounds.y + widget_bounds.height > visible_bottom
-          # Widget is below viewport - scroll down to show it
-          new_scroll_y = widget_bounds.y + widget_bounds.height - eff_height
-        end
+    # Keep `widget` (inside the content) in view: a REQUEST that stands until a scroll write drops it (the user's
+    # wheel, thumb, arrow or track click; the setter; scroll_to_visible) or a newer request replaces it. While it
+    # stands, the offset read is the request's (#scroll_offset) against the target's layout of now - serving a
+    # satisfied request changes nothing, so a laid-out tree stays a fixed point. A laid-out view shows it at once;
+    # otherwise its next frame does (pre_render_flush). A target that leaves the content is shown no longer.
+    def reveal(widget : Widget) : Nil
+      shown = scroll_offset
+      @reveal_target = widget
+      return if needs_layout?
+      serve_reveal
+      show_scroll(shown)
+    end
+
+    # Drop the standing reveal request, scrolling nothing (a requester with nothing to show; the thumb press): what
+    # shows is written
+    def cancel_reveal : Nil
+      take_scroll(scroll_offset) if @reveal_target
+    end
+
+    # The standing request's offset written, so the view stays where it shows when the request lets go of a target
+    # that left the content (its rows rebuilt, the content replaced). The request stands: it is no scroll write.
+    private def serve_reveal : Nil
+      return unless target = @reveal_target
+      if in_content?(target)
+        @scroll_offset.set(scroll_offset)
+      else
+        @reveal_target = nil
       end
+    end
 
-      # Check horizontal visibility (for Horizontal and Both directions)
-      if @direction == ScrollDirection::Horizontal || @direction == ScrollDirection::Both
-        if widget_bounds.x < visible_left
-          # Widget is left of viewport - scroll left to show it
-          new_scroll_x = widget_bounds.x
-        elsif widget_bounds.x + widget_bounds.width > visible_right
-          # Widget is right of viewport - scroll right to show it
-          new_scroll_x = widget_bounds.x + widget_bounds.width - eff_width
-        end
+    # Whether `widget` is the content or inside it
+    private def in_content?(widget : Widget) : Bool
+      content_widget.try { |content| widget.widget_in_tree?(content) } || false
+    end
+
+    # Where the scroll must be for `target` (content space) to show: inside the viewport, no change; bigger than the
+    # viewport, its start aligned (always - also when it covers the viewport, unlike CSS scrollIntoView 'nearest');
+    # starting before the viewport, its start; ending past it, its end; then clamped - from the offset `from`.
+    # Idempotent: from the offset it returns, it returns that offset again.
+    private def reveal_offset(target : Rect, from : Vec2) : Vec2
+      x, y = from.x, from.y
+      y = reveal_axis(y, target.y, target.height, effective_viewport_height) unless direction.horizontal?
+      x = reveal_axis(x, target.x, target.width, effective_viewport_width) unless direction.vertical?
+      in_range(Vec2.new(x, y))
+    end
+
+    private def reveal_axis(offset : Float64, start : Float64, extent : Float64, viewport : Float64) : Float64
+      if in_viewport_axis?(offset, start, extent, viewport)
+        offset
+      elsif extent > viewport || start < offset
+        start
+      else
+        start + extent - viewport
       end
+    end
 
-      # Only update if scroll actually changed
-      if new_scroll_x != scroll_offset.x || new_scroll_y != scroll_offset.y
-        @scroll_offset.set(Vec2.new(new_scroll_x, new_scroll_y))  # in-place: scroll path, no layout retrigger
-        clamp_scroll_offset
+    # Whether all of `target` (in the content) is in the viewport at `offset`, on every axis this view scrolls - what
+    # reveal_offset leaves where it is
+    private def in_viewport?(target : Rect, offset : Vec2) : Bool
+      (direction.horizontal? || in_viewport_axis?(offset.y, target.y, target.height, effective_viewport_height)) &&
+        (direction.vertical? || in_viewport_axis?(offset.x, target.x, target.width, effective_viewport_width))
+    end
 
-        # Update layer scroll offset for viewport_cache rendering
-        if layer = @internal_layer
-          layer.scroll_offset = scroll_offset
-        end
-
-        update_visibility_on_scroll
-        mark_scrollbar_needs_render
-      end
+    private def in_viewport_axis?(offset : Float64, start : Float64, extent : Float64, viewport : Float64) : Bool
+      !(extent > viewport || start < offset || start + extent > offset + viewport)
     end
 
     # === SCROLLBAR INTERACTION ===
@@ -874,160 +824,92 @@ module CrymbleUI
     # Also adjusts for scroll offset in viewport_cache mode
     # Only the CONTENT rides the scroll; the scrollbars are painted where they are laid out.
     def paint_shift_for(child : Widget) : Vec2
-      child.same?(@content_widget) ? scroll_offset : Vec2.zero
+      child.same?(content_widget) ? scroll_offset : Vec2.zero
     end
 
     # The content shows within the viewport; the view's own chrome is not clipped by it
     def clip_for(child : Widget) : Rect?
-      child.same?(@content_widget) ? @internal_layer.try(&.bounds) : nil
+      child.same?(content_widget) ? @internal_layer.try(&.bounds) : nil
+    end
+
+    # The view of a grid that owns its scroll (hands_wheel_on?: a VirtualMatrix's chrome) holds the grid's cells and
+    # rulers on its sticky bands: the grid pairs them (VirtualMatrix#damage_key) and says what scroll they are painted
+    # at (VirtualMatrix#painted_scroll_for). Any other view's bands pair by index, at no scroll; and the view itself,
+    # the one widget of its scrollbar layer, is no grid cell - it pairs by index on every view.
+    def damage_key(child : Widget, index : Int32) : UInt64
+      (grid = scroll_owner) && !child.same?(self) ? grid.damage_key(child, index) : super
+    end
+
+    # A VirtualMatrix's chrome view holds no widget on its content layer (the matrix's cells stand on the matrix's
+    # own): its passes only recenter an empty buffer - asserted under -Dverify_bounds, once per pass.
+    def painted_scroll_for(layer : Layer) : {Int32, Int32}
+      {% if flag?(:verify_bounds) %}
+        assert(!(hands_wheel_on? && layer.same?(@internal_layer)) || layer.widgets.empty?,
+          "a VirtualMatrix's chrome ScrollView #{path_id} holds #{layer.widgets.size} widget(s) on its content layer #{layer.id}")
+      {% end %}
+      (grid = scroll_owner) ? grid.painted_scroll_for(layer) : super
+    end
+
+    # The grid that owns this view's scroll: a hands_wheel_on? view is a grid's chrome, and its PARENT is that grid
+    # (VirtualMatrix#setup_scroll_view makes it its child) - the one assumption the delegation above rests on
+    private def scroll_owner : Widget?
+      parent if hands_wheel_on?
     end
 
     def hit_test(point : Vec2) : Widget?
       abs = absolute_bounds
       return nil unless abs.contains_point(point)
 
-      # Convert to local coordinates
-      local_point = Vec2.new(point.x - abs.x, point.y - abs.y)
-
       # Check scrollbar areas FIRST - return self to handle these
-      if needs_vertical_scrollbar? && point_in_vertical_scrollbar?(local_point)
-        return self
-      end
-      if needs_horizontal_scrollbar? && point_in_horizontal_scrollbar?(local_point)
-        return self
-      end
+      local_point = Vec2.new(point.x - abs.x, point.y - abs.y)
+      each_bar { |bar| return self if bar.hit(local_point) }
 
-      # For content area: adjust point by scroll_offset to convert from
-      # screen coords to content coords in viewport_cache mode
-      # Content widgets have abs_bounds based on layout (not rendered position)
-      # so we need to shift the test point to match content coordinate system
+      # The content answers for its own subtree, at the point in content space (the scroll undone): a hit test asks
+      # its own children only, so a content's own hit_test (a grid takes every press, a Fitted's letterbox) holds
+      # here as anywhere. A child never shows outside its parent (Widget#clip_in), so nothing outside the content
+      # is drawn to be hit.
       content_point = Vec2.new(point.x + scroll_offset.x, point.y + scroll_offset.y)
-
-
-      # Check content children with adjusted point
-      if content = @content_widget
-        content.children_in_hit_order do |child|
-          if hit = hit_test_with_offset(child, content_point)
-            return hit
-          end
-        end
-        # Also check the content widget itself
-        if hit = hit_test_with_offset(content, content_point)
-          return hit
-        end
-      end
-      # Return self if click is in content area but didn't hit any child
-      self
+      content_widget.try &.hit_test(content_point).try { |hit| return hit }
+      self # in the viewport, on no content
     end
 
-    # Helper for hit testing with scroll offset adjustment.
-    # Delegates to widget.hit_test to respect custom overrides (e.g. VirtualMatrix
-    # returns self to prevent cell widgets from receiving direct clicks).
-    private def hit_test_with_offset(widget : Widget, adjusted_point : Vec2) : Widget?
-      widget.hit_test(adjusted_point)
+    # Public method to check if an absolute point is in the scrollbar area.
+    # Used by parent widgets (e.g., VirtualMatrix) to delegate scrollbar hits.
+    def point_in_scrollbar_area?(point : Vec2) : Bool
+      abs = absolute_bounds
+      return false unless abs.contains_point(point)
+
+      local_point = Vec2.new(point.x - abs.x, point.y - abs.y)
+      each_bar { |bar| return true if bar.hit(local_point) }
+      false
     end
 
     # Mouse down handler for scrollbar interactions
     def on_mouse_down(point : Vec2, button : MouseButton = MouseButton::Left)
       super(point, button)  # Call parent for panel z-ordering
+      return unless button.left? # the scrollbars are the Left button's
 
       # Convert absolute click coordinates to widget-local coordinates
       # Must use absolute_bounds (not @bounds) because @bounds.x/y are relative to parent
       abs = absolute_bounds
       local_point = Vec2.new(point.x - abs.x, point.y - abs.y)
-
-      # Check vertical scrollbar
-      if needs_vertical_scrollbar? && point_in_vertical_scrollbar?(local_point)
-        handle_vertical_scrollbar_click(local_point, point)
-        return
-      end
-
-      # Check horizontal scrollbar
-      if needs_horizontal_scrollbar? && point_in_horizontal_scrollbar?(local_point)
-        handle_horizontal_scrollbar_click(local_point, point)
+      each_bar do |bar|
+        next unless at = bar.hit(local_point)
+        press(bar, at, point)
         return
       end
     end
 
-    # Mouse move handler for scrollbar dragging
+    # Mouse move handler for scrollbar dragging: the thumb follows the pointer along the dragged axis - the view's own,
+    # or a Both view's pressed one; the pointer's motion across it moves nothing (no jitter on the other axis)
     def on_mouse_move(point : Vec2)
       return unless @interaction_mode == ScrollbarInteractionMode::DraggingThumb
-
+      bar = scrollbar(direction.both? ? dragging_axis == :vertical : direction.vertical?)
+      travel = bar.available - bar.thumb_length # what the thumb moves over, the whole range
+      return unless bar.available > bar.thumb_length && bar.range > 0
       # Point and @drag_start_point are both in absolute coordinates
-      # Calculate delta from drag start
-      delta = Vec2.new(point.x - @drag_start_point.x, point.y - @drag_start_point.y)
-
-      case @direction
-      when ScrollDirection::Vertical
-        # Convert thumb drag delta to scroll offset delta
-        track_height = effective_vertical_track_height
-        available_track = track_height - 2 * ARROW_SIZE  # Exclude arrows
-        thumb_height = calculate_vertical_thumb_height
-
-        if available_track > thumb_height && max_scroll_y > 0
-          thumb_travel = available_track - thumb_height
-          scroll_ratio = max_scroll_y / thumb_travel
-          scroll_delta = delta.y * scroll_ratio
-
-          @scroll_offset.set(Vec2.new(scroll_offset.x, @drag_start_offset.y + scroll_delta))  # in-place: scrollbar drag, no layout
-        end
-
-      when ScrollDirection::Horizontal
-        # Convert thumb drag delta to scroll offset delta
-        track_width = effective_horizontal_track_width
-        available_track = track_width - 2 * ARROW_SIZE  # Exclude arrows
-        thumb_width = calculate_horizontal_thumb_width
-
-        if available_track > thumb_width && max_scroll_x > 0
-          thumb_travel = available_track - thumb_width
-          scroll_ratio = max_scroll_x / thumb_travel
-          scroll_delta = delta.x * scroll_ratio
-
-          @scroll_offset.set(Vec2.new(@drag_start_offset.x + scroll_delta, scroll_offset.y))  # in-place: scrollbar drag, no layout
-        end
-
-      when ScrollDirection::Both
-        # Handle both directions, but ONLY apply delta for the axis being dragged
-        # This prevents horizontal jitter from affecting vertical scrollbar drag and vice versa
-        case dragging_axis
-        when :vertical
-          # Only apply vertical delta
-          v_track_height = effective_vertical_track_height
-          v_available_track = v_track_height - 2 * ARROW_SIZE
-          v_thumb_height = calculate_vertical_thumb_height
-
-          if v_available_track > v_thumb_height && max_scroll_y > 0
-            v_thumb_travel = v_available_track - v_thumb_height
-            v_scroll_ratio = max_scroll_y / v_thumb_travel
-            v_scroll_delta = delta.y * v_scroll_ratio
-            @scroll_offset.set(Vec2.new(scroll_offset.x, @drag_start_offset.y + v_scroll_delta))  # in-place: scrollbar drag, no layout
-          end
-
-        when :horizontal
-          # Only apply horizontal delta
-          h_track_width = effective_horizontal_track_width
-          h_available_track = h_track_width - 2 * ARROW_SIZE
-          h_thumb_width = calculate_horizontal_thumb_width
-
-          if h_available_track > h_thumb_width && max_scroll_x > 0
-            h_thumb_travel = h_available_track - h_thumb_width
-            h_scroll_ratio = max_scroll_x / h_thumb_travel
-            h_scroll_delta = delta.x * h_scroll_ratio
-            @scroll_offset.set(Vec2.new(@drag_start_offset.x + h_scroll_delta, scroll_offset.y))  # in-place: scrollbar drag, no layout
-          end
-        end
-      end
-
-      # Clamp and trigger render
-      clamp_scroll_offset
-
-      # VIEWPORT_CACHE: Update layer scroll_offset instead of triggering layout
-      if layer = @internal_layer
-        layer.scroll_offset = scroll_offset
-      end
-
-      update_visibility_on_scroll
-      mark_scrollbar_needs_render
+      moved = bar.along(point) - bar.along(@drag_start_point)
+      take_scroll(in_range(bar.at(scroll_offset, bar.along(@drag_start_offset) + moved * (bar.range / travel))))
     end
 
     # Mouse up handler to stop dragging
@@ -1051,252 +933,119 @@ module CrymbleUI
       @interaction_mode == ScrollbarInteractionMode::DraggingThumb
     end
 
-    # Hit testing helpers (all use widget-local coordinates)
+    # One scrollbar, a value built where it is used (scrollbar, each_bar) and kept nowhere - the same for either axis.
+    # Its strip lies along the view's far edge across it (`edge`: the view's width for the vertical bar, its height for
+    # the horizontal one), [edge - SCROLLBAR_WIDTH, edge); its track runs along it from 0 to `length` - the view's side,
+    # less the other bar's strip while that one shows (both yield: the corner is neither bar's). An arrow fills each end
+    # of the track, [0, ARROW_SIZE) and [length - ARROW_SIZE, length); between them the thumb, its share of the track
+    # the viewport's of the content, moves over the rest as the offset over the scroll's `range`.
+    private record Bar, vertical : Bool, edge : Float64, length : Float64, content : Float64, viewport : Float64,
+      range : Float64 do
+      # The track between the arrows
+      def available : Float64
+        length - 2 * ARROW_SIZE
+      end
 
-    # Effective track dimensions - when both scrollbars visible, exclude corner dead zone
-    private def effective_vertical_track_height : Float64
-      needs_horizontal_scrollbar? ? @bounds.height - SCROLLBAR_WIDTH : @bounds.height
+      def thumb_length : Float64
+        (viewport / content * available).clamp(THUMB_MIN_SIZE, available)
+      end
+
+      # Where the thumb starts at the offset the block gives - asked only while there is a range to scroll; not held
+      # inside the track (the draw holds it)
+      def thumb_start(& : -> Vec2) : Float64
+        return ARROW_SIZE unless range > 0 # at the near arrow
+        ARROW_SIZE + (along(yield) / range) * (available - thumb_length)
+      end
+
+      def along(v : Vec2) : Float64
+        vertical ? v.y : v.x
+      end
+
+      # `v` with `value` along this bar
+      def at(v : Vec2, value : Float64) : Vec2
+        vertical ? Vec2.new(v.x, value) : Vec2.new(value, v.y)
+      end
+
+      # The point `along` the bar and `cross` across the view, in the view's own space
+      def point(along : Float64, cross : Float64) : Vec2
+        vertical ? Vec2.new(cross, along) : Vec2.new(along, cross)
+      end
+
+      # The strip's part `extent` long from `start` along the bar
+      def rect(start : Float64, extent : Float64) : Rect
+        cross = edge - SCROLLBAR_WIDTH
+        vertical ? Rect.new(cross, start, SCROLLBAR_WIDTH, extent) : Rect.new(start, cross, extent, SCROLLBAR_WIDTH)
+      end
+
+      # Where `local` (the view's own space) lies along the bar, or nil off its strip and track
+      def hit(local : Vec2) : Float64?
+        along, cross = vertical ? {local.y, local.x} : {local.x, local.y}
+        along if cross >= edge - SCROLLBAR_WIDTH && cross < edge && along >= 0.0 && along < length
+      end
     end
 
-    private def effective_horizontal_track_width : Float64
-      needs_vertical_scrollbar? ? @bounds.width - SCROLLBAR_WIDTH : @bounds.width
+    # The bar on an axis, from the bars that show (`shown`: resolve_scrollbars' {vertical, horizontal})
+    private def scrollbar(vertical : Bool, shown = resolve_scrollbars) : Bar
+      other = vertical ? shown[1] : shown[0]
+      side, edge = vertical ? {@bounds.height, @bounds.width} : {@bounds.width, @bounds.height}
+      viewport = effective_viewport_fx(vertical, other)
+      content = vertical ? @content_size.height : @content_size.width
+      Bar.new(vertical, edge, other ? side - SCROLLBAR_WIDTH : side, content, viewport.to_f64, max_scroll(content, viewport))
     end
 
-    private def point_in_vertical_scrollbar?(local_point : Vec2) : Bool
-      scrollbar_x = @bounds.width - SCROLLBAR_WIDTH
-      local_point.x >= scrollbar_x && local_point.x < @bounds.width &&
-        local_point.y >= 0.0 && local_point.y < effective_vertical_track_height
+    # The bars that show, the vertical first
+    private def each_bar(& : Bar ->)
+      shown = resolve_scrollbars
+      yield scrollbar(true, shown) if shown[0]
+      yield scrollbar(false, shown) if shown[1]
     end
 
-    private def point_in_horizontal_scrollbar?(local_point : Vec2) : Bool
-      scrollbar_y = @bounds.height - SCROLLBAR_WIDTH
-      local_point.y >= scrollbar_y && local_point.y < @bounds.height &&
-        local_point.x >= 0.0 && local_point.x < effective_horizontal_track_width
-    end
-
-    # Public method to check if an absolute point is in the scrollbar area.
-    # Used by parent widgets (e.g., VirtualMatrix) to delegate scrollbar hits.
-    def point_in_scrollbar_area?(point : Vec2) : Bool
-      abs = absolute_bounds
-      return false unless abs.contains_point(point)
-
-      local_point = Vec2.new(point.x - abs.x, point.y - abs.y)
-      (needs_vertical_scrollbar? && point_in_vertical_scrollbar?(local_point)) ||
-        (needs_horizontal_scrollbar? && point_in_horizontal_scrollbar?(local_point))
-    end
-
-    private def point_in_vertical_thumb?(local_point : Vec2) : Bool
-      scrollbar_x = @bounds.width - SCROLLBAR_WIDTH
-      return false unless local_point.x >= scrollbar_x
-
-      thumb_y = calculate_vertical_thumb_y
-      thumb_height = calculate_vertical_thumb_height
-      local_point.y >= thumb_y && local_point.y < thumb_y + thumb_height
-    end
-
-    private def point_in_horizontal_thumb?(local_point : Vec2) : Bool
-      scrollbar_y = @bounds.height - SCROLLBAR_WIDTH
-      return false unless local_point.y >= scrollbar_y
-
-      thumb_x = calculate_horizontal_thumb_x
-      thumb_width = calculate_horizontal_thumb_width
-      local_point.x >= thumb_x && local_point.x < thumb_x + thumb_width
-    end
-
-    # Arrow hit testing
-    private def point_in_vertical_up_arrow?(local_point : Vec2) : Bool
-      scrollbar_x = @bounds.width - SCROLLBAR_WIDTH
-      local_point.x >= scrollbar_x && local_point.y >= 0.0 && local_point.y < ARROW_SIZE
-    end
-
-    private def point_in_vertical_down_arrow?(local_point : Vec2) : Bool
-      scrollbar_x = @bounds.width - SCROLLBAR_WIDTH
-      track_height = effective_vertical_track_height
-      arrow_y = track_height - ARROW_SIZE
-      local_point.x >= scrollbar_x && local_point.y >= arrow_y && local_point.y < track_height
-    end
-
-    private def point_in_horizontal_left_arrow?(local_point : Vec2) : Bool
-      scrollbar_y = @bounds.height - SCROLLBAR_WIDTH
-      local_point.y >= scrollbar_y && local_point.x >= 0.0 && local_point.x < ARROW_SIZE
-    end
-
-    private def point_in_horizontal_right_arrow?(local_point : Vec2) : Bool
-      scrollbar_y = @bounds.height - SCROLLBAR_WIDTH
-      track_width = effective_horizontal_track_width
-      arrow_x = track_width - ARROW_SIZE
-      local_point.y >= scrollbar_y && local_point.x >= arrow_x && local_point.x < track_width
-    end
-
-    # Thumb size calculations (same as in to_primitives)
-
-    private def calculate_vertical_thumb_height : Float64
-      track_height = effective_vertical_track_height
-      available_track = track_height - 2 * ARROW_SIZE  # Exclude both arrows
-      thumb_ratio = effective_viewport_height / @content_size.height
-      (thumb_ratio * available_track).clamp(THUMB_MIN_SIZE, available_track)
-    end
-
-    private def calculate_horizontal_thumb_width : Float64
-      track_width = effective_horizontal_track_width
-      available_track = track_width - 2 * ARROW_SIZE  # Exclude both arrows
-      thumb_ratio = effective_viewport_width / @content_size.width
-      (thumb_ratio * available_track).clamp(THUMB_MIN_SIZE, available_track)
-    end
-
-    # Thumb position calculations
-
-    private def calculate_vertical_thumb_y : Float64
-      track_height = effective_vertical_track_height
-      available_track = track_height - 2 * ARROW_SIZE
-      return ARROW_SIZE unless max_scroll_y > 0  # Start after up arrow
-
-      thumb_height = calculate_vertical_thumb_height
-      # Thumb moves within [ARROW_SIZE, track_height - ARROW_SIZE - thumb_height]
-      ARROW_SIZE + (scroll_offset.y / max_scroll_y) * (available_track - thumb_height)
-    end
-
-    private def calculate_horizontal_thumb_x : Float64
-      track_width = effective_horizontal_track_width
-      available_track = track_width - 2 * ARROW_SIZE
-      return ARROW_SIZE unless max_scroll_x > 0  # Start after left arrow
-
-      thumb_width = calculate_horizontal_thumb_width
-      # Thumb moves within [ARROW_SIZE, track_width - ARROW_SIZE - thumb_width]
-      ARROW_SIZE + (scroll_offset.x / max_scroll_x) * (available_track - thumb_width)
-    end
-
-    # Scrollbar click handlers (use widget-local coordinates for hit testing)
-
-    private def handle_vertical_scrollbar_click(local_point : Vec2, abs_point : Vec2)
-      # Check thumb FIRST (it can overlap with arrows visually)
-      if point_in_vertical_thumb?(local_point)
+    # A press `at` along a bar: on the thumb (asked first) it starts a drag, on an arrow it steps a line, on the track
+    # it pages toward the press
+    private def press(bar : Bar, at : Float64, abs_point : Vec2) : Nil
+      start = bar.thumb_start { scroll_offset }
+      stop = start + bar.thumb_length
+      if at >= start && at < stop
+        cancel_reveal # the user took the scroll, before the first move writes it
         @interaction_mode = ScrollbarInteractionMode::DraggingThumb
-        self.dragging_axis = :vertical  # Track which axis for Both mode
+        self.dragging_axis = bar.vertical ? :vertical : :horizontal # the axis a Both view drags
         @drag_start_offset = scroll_offset
-        @drag_start_point = abs_point  # Store absolute point for drag tracking
-        return
-      end
-
-      # Check up arrow
-      if point_in_vertical_up_arrow?(local_point)
-        scroll_by_line(-1, vertical: true)
-        return
-      end
-
-      # Check down arrow
-      if point_in_vertical_down_arrow?(local_point)
-        scroll_by_line(1, vertical: true)
-        return
-      end
-
-      # Click in track (above or below thumb) - page scroll
-      thumb_y = calculate_vertical_thumb_y
-      thumb_height = calculate_vertical_thumb_height
-
-      if local_point.y < thumb_y
-        # Click above thumb - scroll up by page
-        scroll_by_page(-1, vertical: true)
-      elsif local_point.y >= thumb_y + thumb_height
-        # Click below thumb - scroll down by page
-        scroll_by_page(1, vertical: true)
-      end
-    end
-
-    private def handle_horizontal_scrollbar_click(local_point : Vec2, abs_point : Vec2)
-      # Check thumb FIRST (it can overlap with arrows visually)
-      if point_in_horizontal_thumb?(local_point)
-        @interaction_mode = ScrollbarInteractionMode::DraggingThumb
-        self.dragging_axis = :horizontal  # Track which axis for Both mode
-        @drag_start_offset = scroll_offset
-        @drag_start_point = abs_point  # Store absolute point for drag tracking
-        return
-      end
-
-      # Check left arrow
-      if point_in_horizontal_left_arrow?(local_point)
-        scroll_by_line(-1, vertical: false)
-        return
-      end
-
-      # Check right arrow
-      if point_in_horizontal_right_arrow?(local_point)
-        scroll_by_line(1, vertical: false)
-        return
-      end
-
-      # Click in track (left or right of thumb) - page scroll
-      thumb_x = calculate_horizontal_thumb_x
-      thumb_width = calculate_horizontal_thumb_width
-
-      if local_point.x < thumb_x
-        # Click left of thumb - scroll left by page
-        scroll_by_page(-1, vertical: false)
-      elsif local_point.x >= thumb_x + thumb_width
-        # Click right of thumb - scroll right by page
-        scroll_by_page(1, vertical: false)
+        @drag_start_point = abs_point # absolute, as the moves come
+      elsif at < ARROW_SIZE
+        step(bar, -LINE_SCROLL_AMOUNT)
+      elsif at >= bar.length - ARROW_SIZE
+        step(bar, LINE_SCROLL_AMOUNT)
+      elsif at < start || at >= stop
+        # A page is the SCROLLABLE data area, not the full viewport: the other bar (bar.viewport is the effective one)
+        # and any pinned sticky headers + ruler (@sticky_*) sit inside the viewport and do NOT scroll, so paging the
+        # full extent overshoots by that much and skips the rows/cols behind them. A plain ScrollView has neither.
+        page = {bar.viewport - (bar.vertical ? sticky_row_height : sticky_col_width), 0.0}.max
+        step(bar, at < start ? -page : page)
       end
     end
 
     # Scroll by line (arrow click)
     LINE_SCROLL_AMOUNT = 20.0
 
-    private def scroll_by_line(direction : Int32, vertical : Bool)
-      if vertical
-        @scroll_offset.set(Vec2.new(scroll_offset.x, scroll_offset.y + direction * LINE_SCROLL_AMOUNT))  # in-place: scroll path, no layout
-      else
-        @scroll_offset.set(Vec2.new(scroll_offset.x + direction * LINE_SCROLL_AMOUNT, scroll_offset.y))  # in-place: scroll path, no layout
-      end
-
-      clamp_scroll_offset
-
-      # VIEWPORT_CACHE: Update layer scroll_offset instead of triggering layout
-      if layer = @internal_layer
-        layer.scroll_offset = scroll_offset
-      end
-
-      update_visibility_on_scroll
-      mark_scrollbar_needs_render
-    end
-
-    # Scroll by page (track click)
-    private def scroll_by_page(direction : Int32, vertical : Bool)
-      # Page by the SCROLLABLE data area, not the full viewport. The opposite-axis scrollbar
-      # (effective_viewport_*) and any pinned sticky headers + ruler (@sticky_*) sit inside the
-      # viewport and do NOT scroll, so paging the full extent overshoots by that much and skips
-      # the rows/cols behind them. For a plain ScrollView both terms are 0 (full viewport).
-      if vertical
-        page_amount = {effective_viewport_height - @sticky_row_height, 0.0}.max
-        @scroll_offset.set(Vec2.new(scroll_offset.x, scroll_offset.y + direction * page_amount))  # in-place: scroll path, no layout
-      else
-        page_amount = {effective_viewport_width - @sticky_col_width, 0.0}.max
-        @scroll_offset.set(Vec2.new(scroll_offset.x + direction * page_amount, scroll_offset.y))  # in-place: scroll path, no layout
-      end
-
-      clamp_scroll_offset
-
-      # VIEWPORT_CACHE: Update layer scroll_offset instead of triggering layout
-      if layer = @internal_layer
-        layer.scroll_offset = scroll_offset
-      end
-
-      update_visibility_on_scroll
-      mark_scrollbar_needs_render
+    # The user's scroll `by` along a bar, from what shows
+    private def step(bar : Bar, by : Float64) : Nil
+      shown = scroll_offset
+      take_scroll(in_range(bar.at(shown, bar.along(shown) + by)))
     end
 
     # === VISIBILITY TRACKING ===
 
-    # Initial visibility tracking during layout
-    # Finds all widgets that intersect the current viewport
-    private def update_visibility_tracking(content : Widget)
-      return unless layer = @internal_layer
-
+    # Visibility tracking after a layout: all widgets that intersect the viewport at `offset`
+    private def update_visibility_tracking(content : Widget, offset : Vec2)
+      # Visibility is current at this offset: a scroll back to it must not be skipped by the dedup as a repeat of an
+      # older one (a range change or a reveal moved what shows without update_visibility_on_scroll)
+      @last_visibility_offset = offset
       @visible_widgets.clear
 
       # Calculate viewport rectangle in content coordinates
       viewport = Rect.new(
-        scroll_offset.x,
-        scroll_offset.y,
+        offset.x,
+        offset.y,
         effective_viewport_width,
         effective_viewport_height
       )
@@ -1336,29 +1085,19 @@ module CrymbleUI
         b.y + b.height <= a.y)
     end
 
-    # Update visibility on scroll (without triggering layout)
-    # Detects widgets entering/leaving viewport and wipes textures for exiting widgets
+    # Update visibility on scroll (without triggering layout): the widgets leaving the viewport lose their hover (the
+    # pointer's widget is found again by the frame: App#follow_pointer_hover)
     private def update_visibility_on_scroll
-      # NOTE: We CANNOT skip visibility tracking during drag for viewport_cache layers!
-      # Even during drag, entering widgets must be marked dirty so they get rendered.
-      # The per-widget texture approach requires each entering widget to be rendered
-      # to the layer buffer at its buffer-relative position.
-
       # OPTIMIZATION: Skip if already updated at this scroll offset (dedup multiple calls per frame)
       if scroll_offset.x == @last_visibility_offset.x && scroll_offset.y == @last_visibility_offset.y
         return
       end
       @last_visibility_offset = scroll_offset
-
-      # Notify parent (e.g., VirtualMatrix) of scroll change
-      @on_scroll_changed.try(&.call(scroll_offset))
-
       update_visibility_on_scroll_impl
     end
 
     private def update_visibility_on_scroll_impl
-      return unless layer = @internal_layer
-      return unless content = @content_widget
+      return unless @internal_layer && (content = content_widget)
 
       # Calculate new viewport rectangle
       viewport = Rect.new(
@@ -1372,66 +1111,15 @@ module CrymbleUI
       new_visible = Set(Widget).new
       collect_visible_widgets_into(content, viewport, new_visible)
 
-      # Find widgets that just left the viewport
-      exiting = @visible_widgets - new_visible
-      exiting.each do |widget|
-        # Wipe widget's texture to free memory
-        # Setting widget_backend to nil also clears last_rendered_layer_position,
-        # so the renderer auto-detects stale background on re-entry.
-        widget.widget_backend = nil
-        widget.background_backend = nil
-        # Clear hover state on widgets scrolling out of view
+      # The content layer repaints damage (LayerRenderer#render_damage): its buffer keeps what it holds wherever the viewport
+      # is, so a scroll marks nothing - the composite shows another part of the buffer, and a recenter is the body
+      # gate's (Layer#viewport_body_stale?). A widget that scrolled out of view loses its hover.
+      (@visible_widgets - new_visible).each do |widget|
         widget.on_mouse_exit if widget.responds_to?(:on_mouse_exit)
-      end
-
-      # Mark only newly entering widgets as dirty (they need rendering)
-      # For viewport_cache: widgets stay at fixed buffer positions, only viewport moves
-      # - Small scroll: compositor shows different part of cached buffer (no re-render)
-      # - Entering widgets: need rendering because their backends were cleared when they exited
-      # - Large scroll: handle_viewport_cache_scroll triggers full re-render when cache exceeded
-      entering = new_visible - @visible_widgets
-      entering.each do |widget|
-        widget.mark_needs_render
-        layer.mark_needs_render(widget)
       end
 
       # Update visible set
       @visible_widgets = new_visible
-
-      # Re-detect hover since widgets may have scrolled under/away from mouse
-      Widget.app?.try(&.redetect_hover)
-    end
-
-    # Clear widget_backend for ALL widgets in content tree
-    # Called by LayerRenderer when viewport_cache buffer is recentered (no overlap / full recenter).
-    # CRITICAL: Must clear ALL widgets, not just @visible_widgets, because:
-    # - @visible_widgets reflects OLD scroll position (updated during rendering)
-    # - After recenter, widgets that WERE off-buffer but WILL be visible still have
-    #   OLD backends with content rendered for OLD buffer_origin position
-    # - The fast path would blit OLD content at NEW position → shifted garbling
-    def clear_all_widget_backends
-      return unless content = @content_widget
-      clear_backends_recursive(content)
-    end
-
-    # Prepare for blit-shift recenter (overlap exists).
-    # No action needed — overlap widgets keep valid widget_backend + background_backend
-    # and pass the fast path. Background content (solid bg_color) is position-independent.
-    def prepare_backends_for_blit_shift(layer : Layer)
-    end
-
-    # Recursively clear widget_backend for widget and all descendants
-    private def clear_backends_recursive(widget : Widget) : Int32
-      count = 0
-      if widget.widget_backend
-        widget.widget_backend = nil
-        widget.background_backend = nil
-        count += 1
-      end
-      widget.children.each do |child|
-        count += clear_backends_recursive(child)
-      end
-      count
     end
 
     # Helper to collect visible widgets into a provided set

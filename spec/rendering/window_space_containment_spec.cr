@@ -19,11 +19,12 @@ WINDOW_SPACE_FILES = [
   "src/core/drag_manager.cr",
   "src/widgets/popup_host.cr",
   "src/widgets/menu.cr",
+  "src/widgets/popup_placement.cr", # every popup's place
 ]
 
 # A block of fixed size (the fitted case below).
 class WscBlock < CrymbleUI::Widget
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(40.0, 20.0)
   end
 
@@ -65,7 +66,7 @@ describe "window-space containment" do
     sv.set_content(child)
     sv.bounds = CrymbleUI::Rect.new(0.0, 0.0, 100.0, 100.0)
     child.bounds = CrymbleUI::Rect.new(0.0, 300.0, 50.0, 20.0)
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 120.0))
+    sv.scroll_offset = CrymbleUI::Vec2.new(0.0, 120.0)
 
     child.absolute_bounds.y.should eq(300.0)
     child.viewport_bounds.y.should eq(180.0)

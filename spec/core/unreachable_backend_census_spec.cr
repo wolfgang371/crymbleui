@@ -24,7 +24,7 @@ require "../../src/widgets/virtual_matrix"
 private class CensusCell < CrymbleUI::Widget
   include CrymbleUI::PrimitiveBuilder
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(
       constraints.max_width.finite? ? constraints.max_width : 80.0,
       constraints.max_height.finite? ? constraints.max_height : 20.0)
@@ -113,8 +113,9 @@ describe "unreachable backend census" do
     renderer.settle_rendering(app)
 
     created = CrymbleUI::Testing::TestRenderBackend.census_take
-    # Non-vacuity: an empty or tiny census would make the invariant trivially true.
-    created.size.should be > 10,
+    # Non-vacuity: an empty or tiny census would make the invariant trivially true. (Surfaces only: the renderer's
+    # window buffer is no surface - TestRenderBackend.window - and was the eleventh.)
+    created.size.should be >= 10,
       "census recorded only #{created.size} backends — the fixture is not exercising the renderer"
 
     stranded = CrymbleUI::Testing::SurfaceLeaks.stranded(app.root.not_nil!, renderer, created)
@@ -150,7 +151,7 @@ describe "unreachable backend census" do
     end
 
     created = CrymbleUI::Testing::TestRenderBackend.census_take
-    created.size.should be > 10,
+    created.size.should be >= 10,
       "census recorded only #{created.size} backends — the fixture is not exercising the renderer"
 
     stranded = CrymbleUI::Testing::SurfaceLeaks.stranded(app.root.not_nil!, renderer, created)

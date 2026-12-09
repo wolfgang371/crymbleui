@@ -128,35 +128,25 @@ describe CrymbleUI::StatusBar do
     end
 
     describe "hover state after rebuild" do
+        # Through the real input path: the click's rebuild replaces the button, and the frame after the release derives
+        # the hover on the new tree at the resting pointer
         it "maintains hover state after rebuild triggered by button click" do
             app = StatusBarHoverTestApp.new
+            renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+            CrymbleUI::Widget.app = app
             app.build_tree
+            renderer.settle_rendering(app)
 
-            # Layout the tree so widgets have proper bounds for hit testing
-            root = app.root.not_nil!
-            constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
-            root.layout(constraints, CrymbleUI::Vec2.zero)
-
-            # Find the button in the tree
-            btn = root.find_by_id("test_btn").not_nil!
-
-            # Simulate hover over button center
-            btn_center = CrymbleUI::Vec2.new(btn.bounds.x + btn.bounds.width / 2, btn.bounds.y + btn.bounds.height / 2)
-            app.update_hover(btn_center)
-
-            # Verify hover is on the button
+            btn = app.root.not_nil!.find_by_id("test_btn").not_nil!
+            center = btn.viewport_bounds.center
+            x, y = center.x.to_i, center.y.to_i
+            renderer.deliver(app, [CrymbleUI::Testing::Keys.move_to(x, y)])
             app.hovered_widget.should eq(btn)
 
-            # Simulate click (which triggers rebuild via state change)
-            app.handle_mouse_down(btn_center)
+            renderer.deliver(app, CrymbleUI::Testing::Keys.click_at(x, y))
+            app.clicks.should eq 1 # instrument: the click ran, and its state change rebuilt the tree
 
-            # Layout the new tree (in real app, renderer does this before rendering)
-            app.root.not_nil!.layout(constraints, CrymbleUI::Vec2.zero)
-
-            # Re-detect hover after layout (uses last known mouse position)
-            app.redetect_hover
-
-            # After rebuild, layout, and hover re-detection, should point to button in NEW tree
+            # After the rebuild and the frame's hover derivation, the hover is the button of the NEW tree
             new_btn = app.root.not_nil!.find_by_id("test_btn").not_nil!
             app.hovered_widget.should eq(new_btn)
         end

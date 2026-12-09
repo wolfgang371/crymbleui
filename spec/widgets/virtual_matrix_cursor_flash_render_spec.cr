@@ -10,8 +10,14 @@ require "../../src/dsl/builder"
 # repaints only if it moves frame_aggregate_rev. The flash is TIMER-driven — there is no input event
 # to force a redraw — so its dirty-mark MUST move the aggregate. When it only did mark_needs_render
 # (which moves no rev), the flash never woke the loop and the cursor repainted only when some other
-# timer moved the aggregate, aliasing the 400ms blink into irregular on/off durations. The fix is
-# mark_cursor_overlay_dirty -> mark_needs_clear_and_render (bumps clear_rev, which the aggregate sums).
+# timer moved the aggregate, aliasing the 400ms blink into irregular on/off durations. Today the timer toggles the
+# grid's flash phase, a Source the cursor overlay's node reads: the toggle re-derives the overlay and its enqueue marks
+# the overlay layer, whose render_rev the aggregate sums.
+#
+# Stated on the loop's decision, not on how the overlay is marked: the first example fires the flash's own timer (the
+# idle path the user hits), the second calls the PUBLIC signal a host uses for "the highlights changed" (Embrace's
+# change-highlight timer) - whatever the overlay's input is (a layer mark, a tracked value it reads), each must wake
+# an idle loop.
 class CursorFlashRenderApp < CrymbleUI::App
   include CrymbleUI::DSL::BuilderMethods
 
@@ -41,7 +47,8 @@ describe "VirtualMatrix cursor-flash render trigger" do
 
     # Fire the repeating cursor-flash timer (a 400ms toggle) by advancing well past its wake — this
     # runs the toggle callback, the exact idle path the user hits. It MUST move the pull trigger.
-    CrymbleUI::Widget.scheduler.run_expired_timers(Time.instant + 1.second)
+    CrymbleUI::Clock.advance(CrymbleUI::VirtualMatrix::CURSOR_FLASH_MS.milliseconds)
+    CrymbleUI::Widget.scheduler.run_expired_timers
     renderer.render_frame_if_needed(app).should be_true
   end
 
@@ -53,9 +60,10 @@ describe "VirtualMatrix cursor-flash render trigger" do
     renderer.settle_rendering(app)
 
     matrix = app.find("flash_grid").as(CrymbleUI::VirtualMatrix)
-    renderer.render_frame_if_needed(app).should be_false # idle baseline
+    matrix.cursor_overlay_layer.not_nil!.in_tree?(app.root.not_nil!).should be_true # instrument: an overlay to wake
+    renderer.render_frame_if_needed(app).should be_false # idle baseline (the positive control's negative)
 
-    matrix.mark_cursor_overlay_dirty
+    matrix.mark_cursor_overlay_dirty # the public signal
     renderer.render_frame_if_needed(app).should be_true
   end
 end

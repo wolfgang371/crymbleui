@@ -13,6 +13,7 @@ describe "ESC Key Handling" do
       menubar = CrymbleUI::MenuBar.new
 
       menu = CrymbleUI::Menu.new("File")
+      menu.add_child(CrymbleUI::MenuItem.new("New") { }) # a menu opens only with items to show
       menubar.add_child(menu)
       window.add_child(menubar)
       app.root_widget = window
@@ -20,7 +21,7 @@ describe "ESC Key Handling" do
       renderer.render_frame(app)
 
       # Open the menu
-      menu.on_click
+      menu.trigger_click
       menu.open?.should be_true
       menubar.menu_system_active.should be_true
 

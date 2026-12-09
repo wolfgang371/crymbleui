@@ -17,7 +17,7 @@ class FixedSizeContentWidget < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     # Always return FIXED size, regardless of content_width
     # This simulates CPUMonitor which has fixed padding around text
     CrymbleUI::Size.new(@widget_width, @widget_height)
@@ -52,7 +52,7 @@ end
 # stays the same, old pixels remain visible because:
 # 1. mark_needs_render doesn't trigger layout (widget size unchanged)
 # 2. Transparent background can't clear old pixels
-# 3. Selective rendering only updates new content area
+# 3. Selective rendering (the texture path, since removed) only updated the new content area
 #
 # This is different from widget_shrink_cache_spec.cr where widget SIZE actually changes.
 describe "Widget Content Shrink Without Size Change" do

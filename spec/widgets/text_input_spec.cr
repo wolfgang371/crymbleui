@@ -13,8 +13,7 @@ class ValueRenderApp < CrymbleUI::App
             value: "initial",
             width: 100.0
         )
-        window.children << input
-        input.parent = window
+        window.add_child(input)
         window
     end
 end
@@ -28,8 +27,7 @@ class BorderTestApp < CrymbleUI::App
             width: 100.0,
             border_color: CrymbleUI::Color.new(0, 0, 255, 255)  # Blue border
         )
-        window.children << input
-        input.parent = window
+        window.add_child(input)
         window
     end
 end
@@ -88,13 +86,15 @@ describe CrymbleUI::TextInput do
             size.width.should eq(200.0)
         end
 
-        it "stores on_change callback" do
-            called = false
-            input = CrymbleUI::TextInput.new { |v| called = true }
+        it "stores on_change callback: a programmatic value= does not call it, an edit does" do
+            changes = [] of String
+            input = CrymbleUI::TextInput.new { |v| changes << v }
 
-            # Callback should be set
             input.value = "test"
-            # Note: value= doesn't trigger callback, only text input does
+            changes.should be_empty
+            input.on_text_input('!')
+            input.value.should_not eq("test")
+            changes.should eq([input.value]) # one call, with the edited value
         end
 
         # Display-only prefix property — mirror of ComboBox's "»value"
@@ -540,7 +540,7 @@ describe CrymbleUI::TextInput do
         it "requests focus" do
             input = CrymbleUI::TextInput.new
 
-            input.on_click
+            input.trigger_click
 
             input.focused?.should be_true
         end
@@ -920,7 +920,7 @@ describe CrymbleUI::TextInput do
                 input.on_key_down(SF::Keyboard::Key::A, true, false)  # Select all
                 input.has_selection?.should be_true
 
-                input.on_click
+                input.trigger_click
                 input.has_selection?.should be_false
             end
         end
@@ -1034,7 +1034,7 @@ describe CrymbleUI::TextInput do
         describe "cursor visible after focus" do
             it "renders cursor after on_click" do
                 input = CrymbleUI::TextInput.new(value: "hello")
-                input.on_click  # Click triggers focus
+                input.trigger_click  # Click triggers focus
 
                 # Cursor should be visible immediately after focus
                 bounds = CrymbleUI::Rect.new(0.0, 0.0, 200.0, 24.0)

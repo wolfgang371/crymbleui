@@ -3,7 +3,7 @@ require "../../src/widgets/window"
 require "../../src/widgets/window_panel"
 require "../../src/testing/test_renderer"
 
-# Headless twin for the retired scrollview_panel_autotest (bug-1: drag-reveal ghost).
+# Headless twin of a retired SFML autotest's drag-reveal ghost.
 #
 # When a front panel is dragged off an overlapping back panel, the strip it uncovers
 # must repaint with the BACK panel's pixels — not a ghost of the front panel's old
@@ -16,17 +16,20 @@ require "../../src/testing/test_renderer"
 # DISTINCT solid backgrounds (back = red, front = green) over the distinct default
 # window background; the front is dragged away and the revealed strip is checked.
 #
-# The FIRST `it` is the mandated PRE-CHECK: prove the headless window composite models
-# overlap-repaint on CURRENT-GOOD code (else this is a harness gap, not a twin). The
-# SECOND `it` is the twin proper, whose RED is a seeded ghost (see the block comment
-# there) — the 685adef drag-layer hunk (update_scrollview_layers_for_drag) no longer
-# exists (pull-based bounds superseded it), so it is not separably revertible.
+# The first example proves the headless window composite models overlap-repaint at all (else
+# this were a harness gap, not a twin). The second is the reported case: the back panel holds
+# a ScrollView, whose own layer must composite in the revealed strip - the layer that, on
+# SFML, kept compositing at its old place (685adef's drag-layer hunk; pull-based bounds have
+# since replaced it, so it is not revertible on its own).
 private BACK_COLOR  = CrymbleUI::Color.new(200, 0, 0, 255)   # red
 private FRONT_COLOR = CrymbleUI::Color.new(0, 200, 0, 255)   # green
+private VIEW_COLOR  = CrymbleUI::Color.new(0, 0, 200, 255)   # blue: the back panel's ScrollView content
+private FRONT_VIEW  = CrymbleUI::Color.new(200, 200, 0, 255) # yellow: the front panel's ScrollView content
 
-# Build two overlapping panels, render, then drag the FRONT panel down-right so it no
-# longer covers the sample strip. Returns the settled renderer with the composite drawn.
-private def render_after_reveal_drag : {CrymbleUI::Testing::TestRenderer, CrymbleUI::WindowPanel}
+# Build two overlapping panels (each holding a ScrollView of solid cells when `scroll_view`:
+# VIEW_COLOR in the back, FRONT_VIEW in the front), render, then drag the FRONT panel down-right so it no longer covers the
+# sample strip. Returns the settled renderer with the composite drawn.
+private def render_after_reveal_drag(scroll_view : Bool = false) : {CrymbleUI::Testing::TestRenderer, CrymbleUI::WindowPanel}
   renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
   app = TestApp.new
   window = CrymbleUI::Window.new("Test", 800, 600)
@@ -38,6 +41,13 @@ private def render_after_reveal_drag : {CrymbleUI::Testing::TestRenderer, Crymbl
   front = CrymbleUI::WindowPanel.new("front", 250.0, 250.0, 300.0, 300.0, id: "front")
   front.background_color = FRONT_COLOR
   front.z_index = 10
+  if scroll_view
+    {back => VIEW_COLOR, front => FRONT_VIEW}.each do |panel, color|
+      column = CrymbleUI::VStack.new(spacing: 0.0)
+      30.times { column.add_child(SolidColorCell.new(color)) }
+      panel.add_child(CrymbleUI::ScrollView.new.tap(&.set_content(column)))
+    end
+  end
 
   window.add_child(back)
   window.add_child(front)
@@ -84,4 +94,14 @@ describe "Panel drag reveal (back-panel repaint, no front ghost)" do
     end
   end
 
+  it "shows the back panel's ScrollView in the revealed strip, the dragged one's where its panel went" do
+    renderer, front = render_after_reveal_drag(scroll_view: true)
+    moved = renderer.backend.get_pixel((front.x + 60.0).to_i, (front.y + 100.0).to_i).not_nil!
+    {moved.r, moved.g, moved.b}.should eq({FRONT_VIEW.r, FRONT_VIEW.g, FRONT_VIEW.b}) # the dragged view followed its panel
+    SAMPLE_POINTS.each do |(sx, sy)|
+      px = renderer.backend.get_pixel(sx, sy).not_nil!
+      {px.r, px.g, px.b}.should eq({VIEW_COLOR.r, VIEW_COLOR.g, VIEW_COLOR.b}),
+        "revealed strip at (#{sx},#{sy}) is RGBA(#{px.r},#{px.g},#{px.b},#{px.a}), expected the ScrollView's blue"
+    end
+  end
 end

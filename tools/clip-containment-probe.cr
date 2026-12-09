@@ -138,7 +138,7 @@ puts "containment (each interlude is a real layer_renderer.cr sequence):"
 # A — the plain cold draw. RED before the fix.
 w.contained("A cold draw, no interlude") { }
 
-# B — create_widget_backend (:1441/:1453) constructs a backend whose ctor clears.
+# B — create_scratch_backend (the cache validator's fresh render) constructs a backend whose ctor clears.
 w.contained("B construct another backend (its ctor clears)") { w.backend }
 
 # C — a push/pop on another backend (:1059-1063, :1648-1654); the pop disables scissor.
@@ -146,15 +146,6 @@ w.contained("C push+pop a clip on another backend") do
   b = w.backend
   b.push_clip(Rect.new(0.0, 0.0, 10.0, 10.0))
   b.pop_clip
-end
-
-# D — suspend_clip (:1483) -> work on other backends -> resume_clip (:1624).
-w.contained("D suspend -> draw on another backend -> resume") do |a|
-  a.suspend_clip
-  b = w.backend
-  b.fill_rect(Rect.new(0.0, 0.0, 10.0, 10.0), GREEN)
-  b.display
-  a.resume_clip
 end
 
 # E — display() mid-clip (:1608), which does active = false.
@@ -249,7 +240,7 @@ w.report("K glyph-atlas growth inside a clip window", gout == 0 && gin > 0, "ins
 # L — clear() under a live clip. SFML documents the view scissor as governing "draw or
 # clear operations", and RenderTarget::clear applies the view. No production site clears
 # a target that holds its own live clip (audited), but this pins the contract for the
-# next caller, and it is what decides whether suspend_clip/resume_clip can ever go.
+# next caller.
 be = w.backend
 be.push_clip(w.clip_rect)
 be.clear(Color.new(0, 255, 0))
@@ -257,11 +248,10 @@ be.pop_clip
 gi, go = w.split(be, GREEN, {CX, CY, CW, CH})
 w.report("L clear() under a live clip is scissored", go == 0 && gi > 0, "inside=#{gi} outside=#{go}")
 
-# M: a SPRITE BLIT under a live clip. This is the one primitive the probe had no case
-# for, and it is the architecture's main path — layer_renderer blits each widget texture
-# into the layer INSIDE the layer clip, in COPY mode. docs/BUGFIXING.md names exactly this
-# as the probe's blind spot ("says nothing about ... the widget-texture blit-to-layer
-# step"), so the headless twin of this case had no production evidence behind it.
+# M: a SPRITE BLIT under a live clip. This is the one primitive the probe had no case for, and it was the architecture's
+# main path — layer_renderer blitted each widget texture into the layer INSIDE the layer clip, in COPY mode (the texture
+# path, since removed). docs/BUGFIXING.md names exactly this as the probe's blind spot ("says nothing about ... the
+# widget-texture blit-to-layer step"), so the headless twin of this case had no production evidence behind it.
 src = w.backend
 src.fill_rect(Rect.new(0.0, 0.0, W.to_f64, H.to_f64), RED)
 src.display

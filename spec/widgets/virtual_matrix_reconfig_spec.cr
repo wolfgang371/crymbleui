@@ -49,7 +49,26 @@ end
 # When grid dimensions change (row/col count), stale pixels from the old layout
 # can "shine through" in the content area if the layer backend isn't cleared.
 # These tests verify that reconfiguration correctly clears the content layer.
-describe "VirtualMatrix grid reconfiguration", tags: "slow" do
+#
+# "Cleared" is read off the buffer's PIXELS, not TestRenderBackend#clear_count: a poison colour planted on a lattice
+# over the whole retained buffer must be gone (every pixel repainted, gutters included, which no cell paints). A layer
+# that repaints damage wipes its whole buffer as one damage rect (clear_region), not by a whole-surface clear; the
+# claim is the same either way. The control: a frame with no change keeps the poison where no cell paints (the last
+# example here).
+RECONFIG_POISON = CrymbleUI::Color.new(251, 3, 247, 255)
+
+def reconfig_plant_poison(backend : CrymbleUI::Testing::TestRenderBackend) : Array({Int32, Int32})
+  points = [] of {Int32, Int32}
+  (0...backend.height).step(24) { |y| (0...backend.width).step(24) { |x| points << {x, y} } }
+  points.each { |(x, y)| backend.set_pixel(x, y, RECONFIG_POISON) }
+  points.size.should be > 100 # instrument: the lattice covers the buffer
+  points
+end
+
+def reconfig_poisoned(backend : CrymbleUI::Testing::TestRenderBackend, points : Array({Int32, Int32})) : Int32
+  points.count { |(x, y)| backend.get_pixel(x, y) == RECONFIG_POISON }
+end
+describe "VirtualMatrix grid reconfiguration" do
   # DSL rebuild path: copy_state_from preserves content_layer from old widget.
   # Without explicit clearing, old pixels persist in the reconciled buffer.
   it "clears content layer when grid dimensions change on DSL rebuild" do
@@ -70,7 +89,7 @@ describe "VirtualMatrix grid reconfiguration", tags: "slow" do
     # replaced during rendering (same scrollbar visibility = same content area size).
     content_layer = matrix.content_layer.not_nil!
     content_backend = content_layer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-    content_backend.reset_counters
+    points = reconfig_plant_poison(content_backend)
 
     # Reconfigure: reduce row header levels from 2 to 1
     app.nrhl = 1
@@ -84,7 +103,8 @@ describe "VirtualMatrix grid reconfiguration", tags: "slow" do
     # Content layer must have been cleared to erase stale pixels from old layout.
     # Without the fix, copy_state_from doesn't clear the reconciled content layer,
     # so old header column pixels persist in the buffer.
-    content_backend.clear_count.should be > 0
+    new_matrix.content_layer.not_nil!.backend.should be content_backend # oracle self-validation: the SAME buffer
+    reconfig_poisoned(content_backend, points).should eq 0
   end
 
   # Non-DSL path: adapter.invalidate_all! triggers flush_invalidate_all.
@@ -104,7 +124,7 @@ describe "VirtualMatrix grid reconfiguration", tags: "slow" do
     # Grab content layer backend reference
     content_layer = matrix.content_layer.not_nil!
     content_backend = content_layer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-    content_backend.reset_counters
+    points = reconfig_plant_poison(content_backend)
 
     # Change dimensions and trigger full invalidation
     adapter.col_count_val = 8
@@ -112,14 +132,47 @@ describe "VirtualMatrix grid reconfiguration", tags: "slow" do
     renderer.settle_rendering(app)
 
     # Content layer must have been cleared to erase stale pixels
-    content_backend.clear_count.should be > 0
+    matrix.cols.should eq 8                                         # instrument: the invalidation re-read the dims
+    content_layer.backend.should be content_backend                 # oracle self-validation: the SAME buffer
+    reconfig_poisoned(content_backend, points).should eq 0
   end
+
+  # The poison oracle's positive control: a settled grid with no change keeps every planted pixel, so the two
+  # examples above see a repaint of the whole buffer, not one that every frame makes. Not under -Dcache_validation:
+  # a poison that survives IS a buffer that differs from its cells, which the validator reports by design.
+  {% unless flag?(:cache_validation) %}
+  it "keeps the planted pixels when nothing changes (the oracle's control)" do
+    adapter = MutableReconfigAdapter.new(20, 10)
+    renderer = CrymbleUI::Testing::TestRenderer.new(800, 400)
+    app = TestApp.new
+    matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "reconfig_grid")
+    app.root_widget = matrix
+    app.build_tree
+    renderer.settle_rendering(app)
+    content_backend = matrix.content_layer.not_nil!.backend.as(CrymbleUI::Testing::TestRenderBackend)
+    points = reconfig_plant_poison(content_backend)
+
+    matrix.mark_needs_render
+    renderer.settle_rendering(app)
+
+    # What no active cell covers: a cell may repaint its own rect, only a clear repaints the gutters and margin
+    layer = matrix.content_layer.not_nil!
+    rects = matrix.active_cells.values.map do |cell|
+      b = cell.absolute_bounds
+      CrymbleUI::Rect.new(b.x - layer.bounds.x - layer.buffer_origin.x, b.y - layer.bounds.y - layer.buffer_origin.y,
+        b.width, b.height)
+    end
+    gaps = points.reject { |(x, y)| rects.any? { |r| x + 0.5 >= r.x && x + 0.5 < r.right && y + 0.5 >= r.y && y + 0.5 < r.bottom } }
+    gaps.size.should be > 50 # instrument: the lattice reaches the gutters and margin
+    reconfig_poisoned(content_backend, gaps).should eq gaps.size
+  end
+  {% end %}
 
   # DSL rebuild path with non-zero scroll_offset: the needs_clear branch in
   # render_layer must update buffer_origin for viewport_cache layers.
   # Without this, buffer_origin stays at Vec2.zero while scroll_offset is large,
   # causing the compositor to sample the wrong region → gray band artifact.
-  it "recenters buffer_origin after grid reconfiguration at non-zero scroll position", tags: "slow" do
+  it "recenters buffer_origin after grid reconfiguration at non-zero scroll position" do
     renderer = CrymbleUI::Testing::TestRenderer.new(800, 400)
     app = ReconfigDSLApp.new
     app.build_tree

@@ -7,12 +7,13 @@ require "../../src/rendering/layer_renderer"
 # These tests catch "black screen" bugs where tests pass but nothing displays.
 
 describe "VirtualMatrix rendering verification" do
-  # === WIDGET BACKEND CHECKS ===
+  # === CELL PAINT CHECKS ===
   # These verify cells actually render (catches "nothing renders" bugs)
 
-  # A matrix content cell renders direct-to-layer (no per-cell widget_backend), so "did this cell
-  # paint?" is answered by the renderer's per-frame disposition (:rendered / :blitted / :skipped =
-  # painted; nil = culled/absent = the black-screen signature), NOT by widget_backend presence.
+  # "Did this cell paint?" is asked of the layer that paints it: the cell's ink in that layer's buffer
+  # (painted_ink?: a pixel of its span there that is not the layer background; no buffer = no ink). Not by
+  # the frame's disposition: a cell may be repainted into the buffer, or be kept there from an earlier
+  # frame, and either way it shows.
   describe "cell paint verification (basic rendering)" do
     it "visible cells are painted after render" do
       renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
@@ -27,10 +28,11 @@ describe "VirtualMatrix rendering verification" do
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
       renderer.render_frame(app)
 
-      # Get a visible cell widget from active_cells
-      cell_widget = matrix.active_cells[{0, 0}]?
-      cell_widget.should_not be_nil, "Cell (0,0) not in active_cells"
-      renderer.widget_disposition(cell_widget.not_nil!).should_not be_nil, "Cell (0,0) was not painted (nothing rendered!)"
+      # Get a visible cell widget from active_cells (not the cursor's: the cursor overlay draws that one)
+      matrix.cursor_rc.should_not eq({1, 1})
+      cell_widget = matrix.active_cells[{1, 1}]?
+      cell_widget.should_not be_nil, "Cell (1,1) not in active_cells"
+      painted_ink?(cell_widget.not_nil!).should be_true, "Cell (1,1) shows no ink (nothing rendered!)"
     end
 
     it "multiple visible cells are painted" do
@@ -49,7 +51,7 @@ describe "VirtualMatrix rendering verification" do
       # Check multiple cells
       cells_painted = 0
       matrix.active_cells.each do |key, widget|
-        cells_painted += 1 unless renderer.widget_disposition(widget).nil?
+        cells_painted += 1 if painted_ink?(widget)
       end
 
       cells_painted.should be > 0, "No cells were painted (nothing rendered!)"
@@ -71,6 +73,7 @@ describe "VirtualMatrix rendering verification" do
       renderer.render_frame(app)
 
       # Scroll to make row 50 visible
+      before = matrix.active_cells.keys.to_set
       matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, 1000.0)
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
       renderer.render_frame(app)
@@ -83,7 +86,8 @@ describe "VirtualMatrix rendering verification" do
       test_row = visible_rows.first
       cell_widget = matrix.active_cells[{test_row, 0}]?
       cell_widget.should_not be_nil, "Cell (#{test_row}, 0) not in active_cells after scroll"
-      renderer.widget_disposition(cell_widget.not_nil!).should_not be_nil, "Cell (#{test_row}, 0) was not painted after scroll"
+      before.includes?({test_row, 0}).should be_false # instrument: the cell entered with the scroll
+      painted_ink?(cell_widget.not_nil!).should be_true, "Cell (#{test_row}, 0) shows no ink after scroll"
     end
   end
 

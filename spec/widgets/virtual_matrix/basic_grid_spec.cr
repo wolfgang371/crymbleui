@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../../src/widgets/virtual_matrix"
+require "../../../src/testing/test_renderer"
 
 # Test app for scroll preservation testing (must be declared outside describe block)
 class ScrollPreserveTestApp < CrymbleUI::App
@@ -103,22 +104,18 @@ describe CrymbleUI::VirtualMatrix do
       app = TestApp.new
       app.root_widget = matrix
       app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      renderer.settle_rendering(app)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Cell (0,0) should start at origin (no header offsets)
-      # Use matrix.active_cells which contains the actual cell widgets
-      if cell = matrix.active_cells[{0, 0}]?
-        cell.bounds.x.should eq 0.0  # Starts at origin
-        cell.bounds.y.should eq 0.0  # Starts at origin
-      end
-
-      # Cell (0,1) should be further right than cell (0,0)
-      if cell_01 = matrix.active_cells[{0, 1}]?
-        if cell_00 = matrix.active_cells[{0, 0}]?
-          cell_01.bounds.x.should be > cell_00.bounds.x
-        end
+      # Layout arithmetic at frame height 20, no rulers, no sticky lines, no scroll: a column's
+      # pitch is 3 + 5.0*20 = 103px (its cell box 100px), a row's 3 + 1.0*20 = 23px (box 20px).
+      # Cell (r, c) therefore sits at (103*c, 23*r) on screen.
+      [{0, 0}, {0, 1}, {0, 3}, {2, 0}, {2, 3}].each do |(row, col)|
+        cell = matrix.active_cells[{row, col}].viewport_bounds
+        cell.x.should be_close(col * 103.0, 0.5), "cell (#{row},#{col}) x: #{cell}"
+        cell.y.should be_close(row * 23.0, 0.5), "cell (#{row},#{col}) y: #{cell}"
+        cell.width.should be_close(100.0, 0.5), "cell (#{row},#{col}) width: #{cell}"
+        cell.height.should be_close(20.0, 0.5), "cell (#{row},#{col}) height: #{cell}"
       end
     end
 

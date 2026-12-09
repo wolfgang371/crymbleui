@@ -52,7 +52,7 @@ class MultiItemMenuApp < CrymbleUI::App
 
     # Add many items to create larger dropdown
     5.times do |i|
-      item = CrymbleUI::MenuItem.new("Item #{i}", "") { }
+      item = CrymbleUI::MenuItem.new("Item #{i}") { } # no shortcut: nil ("" names no chord and raises)
       menu.add_child(item)
     end
 

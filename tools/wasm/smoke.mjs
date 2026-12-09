@@ -1,7 +1,8 @@
 // The web flavour's smoke: crymble-ui's own examples, built unchanged by bin/crymble-web, driven in headless
 // Chromium. Positions are hard-coded per example (a smoke, not a layout test); each check names what it holds and
 // waits on the app going idle (__crymble.idle()) rather than on time. Any stderr line from an app, a page error or
-// a failed check fails the run.
+// a failed check fails the run; an app that stops (idle() rejects: it never ticks again) fails its example there,
+// and the run goes on with the next.
 // usage: node smoke.mjs BIN_WEB_DIR   (bin/web, holding tutorial-22, tutorial-07, tutorial-24 and showcase_demo)
 import { serve, launch, open } from './browser.mjs';
 
@@ -57,9 +58,20 @@ async function app(target, options = {}) {
   return a;
 }
 
+// One example on its page: the body's checks, then done()'s. An exception - an app that stopped, or a smoke step
+// that threw - ends the body as a failed check of its own.
+async function example(target, options, body) {
+  const a = await app(target, options);
+  try {
+    await body(a);
+  } catch (e) {
+    check(`${target}: runs through its checks`, false, String(e?.message ?? e).split('\n')[0]);
+  }
+  await a.done();
+}
+
 // --- tutorial-22: VirtualMatrix - clicks, the wheel, blit-shift scrolling, and garbage collection ----------------
-{
-  const a = await app('tutorial-22');
+await example('tutorial-22', {}, async (a) => {
   const header = [184, 90, 760, 60]; // the sticky column headers
   const body = [184, 170, 760, 300];
   await a.page.mouse.move(...a.at(500, 350)); // first: the hover moves with the mouse
@@ -81,8 +93,8 @@ async function app(target, options = {}) {
     `checkbox ink ${before} -> ${await a.ink(...toggle)}`);
 
 
-  // 20 scroll cycles, collecting after each: the heap and the live canvases flat over cycles 2..20, and released
-  // backends freeing their canvases (created and freed both move)
+  // 20 scroll cycles, collecting after each: the heap and the live canvases flat over cycles 2..20, and no canvas
+  // made at all - a scroll repaints the layers in place (a canvas freed with its backend: showcase_demo's list)
   const samples = [];
   let frameMs = [];
   for (let cycle = 1; cycle <= 20; cycle++) {
@@ -103,16 +115,15 @@ async function app(target, options = {}) {
   const spread = (k) => Math.max(...later.map((s) => s[k])) - Math.min(...later.map((s) => s[k]));
   check('tutorial-22: heap flat over 20 scroll cycles', spread('heap') <= 2, `heap MB ${samples.map((s) => s.heap).join(' ')}`);
   check('tutorial-22: live canvases flat over 20 scroll cycles', spread('canvases') === 0,
-    `live ${samples.map((s) => s.canvases).join(' ')}; per cycle made ${samples[1].made}, freed ${samples[1].freed}`);
-  check('tutorial-22: scrolling makes and frees canvases', later.every((s) => s.made > 0 && s.freed > 0));
+    `live ${samples.map((s) => s.canvases).join(' ')}`);
+  check('tutorial-22: scrolling makes no canvas (the layers repaint in place)', samples.every((s) => s.made === 0),
+    `made per cycle ${samples.map((s) => s.made).join(' ')}`);
   frameMs.sort((x, y) => x - y);
   console.log(`info tutorial-22: wheel step to idle, median ${frameMs[frameMs.length >> 1]} ms, worst ${frameMs[frameMs.length - 1]} ms`);
-  await a.done();
-}
+});
 
 // --- tutorial-07: TextInput - typing, a Ctrl shortcut, AltGr, paste, copy, browser keys, the leave guard, resize ---
-{
-  const a = await app('tutorial-07', { viewport: { width: 1000, height: 700 } });
+await example('tutorial-07', { viewport: { width: 1000, height: 700 } }, async (a) => {
   await a.page.context().grantPermissions(['clipboard-read', 'clipboard-write']);
   const leave = () => a.page.evaluate(() => { const e = new Event('beforeunload', { cancelable: true }); window.dispatchEvent(e); return e.defaultPrevented; });
   check('tutorial-07: leaving is not guarded before any input', (await leave()) === false);
@@ -164,29 +175,55 @@ async function app(target, options = {}) {
   await a.page.keyboard.type('!');
   await a.idle();
   check('tutorial-07: input still works after the resize', (await a.ink(...value)) > pasted);
-  await a.done();
-}
+});
 
 // --- tutorial-24: images arrive after their asynchronous decode ---------------------------------------------------
-{
-  const a = await app('tutorial-24');
+await example('tutorial-24', {}, async (a) => {
   await a.page.waitForTimeout(300);
   await a.idle();
   check('tutorial-24: the image is drawn after its decode (late images re-render)', (await a.ink(30, 110, 100, 90)) > 2000,
     `ink ${await a.ink(30, 110, 100, 90)}`);
-  await a.done();
-}
+});
 
-// --- showcase_demo: starts, names the browser-kept shortcuts, links its source ------------------------------------
-{
-  const a = await app('showcase_demo');
+// --- showcase_demo: starts, names the browser-kept shortcuts, links its source, a ComboBox's list ------------------
+await example('showcase_demo', {}, async (a) => {
   check('showcase_demo: renders', (await a.ink(0, 0, 900, 600)) > 5000);
   const note = await a.page.textContent('#keylist');
   check('showcase_demo: the page names the shortcuts the browser keeps', note.includes('Ctrl+Tab'), note);
   const source = await a.page.getAttribute('header a[href]:not([href="NOTICES"])', 'href');
   check('showcase_demo: the page links the source', !!source && source.startsWith('https://'), source);
-  await a.done();
-}
+
+  // the Theme ComboBox: its list opens, a click outside closes it, a pick applies (the theme turns dark) - each a
+  // callback the list calls
+  const combo = [180, 153], list = [86, 170, 200, 85], desktop = [400, 540, 200, 40];
+  const outside = [600, 560], dark = [120, 239]; // the empty desktop below the windows; the list's "Dark"
+  const shut = await a.region(...list);
+  await a.click(...combo);
+  check('showcase_demo: a click opens the ComboBox list', (await a.region(...list)) !== shut);
+  await a.click(...outside);
+  check('showcase_demo: a click outside the list closes it', (await a.region(...list)) === shut);
+  const light = await a.region(...desktop);
+  await a.click(...combo);
+  await a.click(...dark);
+  check('showcase_demo: picking from the list applies it (the theme turns dark)',
+    (await a.region(...desktop)) !== light);
+
+  // 10 times open and close the list: closing it frees its canvases at once - no collection asked for (made and
+  // freed both move and match), and the live canvases stay flat
+  const live = [];
+  let made = 0, freed = 0;
+  for (let i = 0; i < 10; i++) {
+    const c0 = await a.page.evaluate(() => window.__crymble.canvasCounts());
+    await a.click(...combo);
+    await a.click(...outside);
+    const c1 = await a.page.evaluate(() => window.__crymble.canvasCounts());
+    made += c1.created - c0.created;
+    freed += c1.freed - c0.freed;
+    live.push(await a.page.evaluate(() => window.__crymble.canvases()));
+  }
+  check('showcase_demo: a closed list frees its canvases, the live ones stay flat over 10 opens',
+    made > 0 && freed === made && new Set(live).size === 1, `made ${made}, freed ${freed}, live ${live.join(' ')}`);
+});
 
 // --- browsers it cannot run in: a message, and the module is never downloaded ------------------------------------
 for (const [name, init, expect] of [

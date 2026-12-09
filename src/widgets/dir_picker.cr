@@ -44,6 +44,11 @@ module CrymbleUI
       "Choose"
     end
 
+    # A typed path (the "..." entry): a folder - there; a file - its folder (the list holds folders only).
+    def enter_typed(text : String) : Nil
+      enter_path(text)
+    end
+
     def new_folder_name : String
       @folder_name_source.get
     end
@@ -59,7 +64,7 @@ module CrymbleUI
       # A panel showing `picker`: folder_dialog_panel's ids plus "<id>_current" (what Choose takes),
       # "<id>_filename" (the name for New folder) and "<id>_hidden".
       def dir_picker(picker : DirPicker, x : Float64 = 100.0, y : Float64 = 80.0,
-                     width : Float64 = 600.0, height : Float64 = 450.0)
+                     width : Float64 = 600.0, height : Float64 = 450.0) : WindowPanel
         id = picker.id
         folder_dialog_panel(picker, x, y, width, height) do
           text("Choose: #{picker.candidate}", font_scale: -1, id: "#{id}_current")

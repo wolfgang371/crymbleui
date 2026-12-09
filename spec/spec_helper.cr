@@ -16,14 +16,23 @@ require "../src/testing/test_font"
 require "../src/testing/test_clipboard"
 require "../src/testing/gui_test_helpers"
 require "../src/testing/test_renderer"
+require "../src/testing/x87_leak"
+require "../src/testing/x87_spec_hooks" # an example that leaves an unanswered x87 fault fails the run
+require "../src/testing/stalled_clock" # -Dstalled_clock: every read of the real clock finds a stall (the file says why)
 require "../src/input/focus_manager"
 require "../src/widgets/virtual_matrix/adapter"
+# Shared spec helpers (spec/support/window_renderer_double.cr is required by its users: it links SFML)
+require "./support/pixel_probes"
+require "./support/solid_color_cell"
+require "./support/grid_wheel"
 {% if flag?(:cache_validation) %}
   require "../src/rendering/cache_validation"
 {% end %}
 
 # Include GUI test helpers for all specs
 include CrymbleUI::Testing::GUITestHelpers
+# leak_x87 & co. and the independent x87 probe, for the x87 guard's specs
+include CrymbleUI::Testing::X87Leak
 
 # Setup headless font for text measurement (no SFML required)
 CrymbleUI::Widget.font = CrymbleUI::Testing::TestFont.new
@@ -41,14 +50,14 @@ CrymbleUI::Layer.strict_nesting = true
 CrymbleUI::Widget.focus_manager = CrymbleUI::FocusManager.new
 
 # Reset state before each test to ensure isolation
-# Every app a TestRenderer renders is recorded (TestRenderer.rendered_apps) and released before the next example:
-# a discarded app is otherwise never released, and the suite's memory grew with every app it built. Consequence for
-# spec authors: an app (or its renderer) is done with when its example ends - never share one across examples.
-CrymbleUI::Testing::TestRenderer.rendered_apps = [] of CrymbleUI::App
+# Every app a TestRenderer renders is released before the next example (the shared hook, as core's) - required HERE,
+# between the focus clear (blur runs on the still-live tree) and this file's before_each: hooks run in the order they
+# register, and the release must come before Layer.clear_registry below (it reads the registry). Never share an app
+# across examples.
+Spec.before_each { CrymbleUI::Widget.focus_manager.clear_focus } # Clear any leftover focus from previous tests
+require "../src/testing/app_release_spec_hooks"
 
 Spec.before_each do
-  CrymbleUI::Widget.focus_manager.clear_focus  # Clear any leftover focus from previous tests (before the release: blur runs)
-  CrymbleUI::Testing::TestRenderer.release_rendered_apps # before Layer.clear_registry: it reads the registry
   CrymbleUI::FontSizing.reset_zoom
   CrymbleUI::Theme.set(:light)  # Ensure tests run with light theme
   # REPLACE (not clear) the clipboard: a fresh instance is the only way an example can
@@ -79,6 +88,7 @@ end
   end
 {% end %}
 
+
 # Source-scanning specs (lint tripwires, containment guards, "is this still the sole override?")
 # compare paths against "src/..." literals. Dir.glob hands back PLATFORM separators, so on Windows the
 # results come back as "src\\rendering\\layer_renderer.cr" and every such comparison fails; worse, a
@@ -88,6 +98,14 @@ end
 # path-scanning spec cannot re-learn this the hard way.
 def src_glob(pattern : String) : Array(String)
   Dir.glob(pattern).map(&.gsub('\\', '/')).sort
+end
+
+# Every popup lies in a window (Popup#placed_position asserts it): `popup` made an overlay of an 800x600 Window laid out
+# at the origin, for a spec that lays the popup out by itself. Inside the window it is placed where it is asked to be.
+def in_a_window(popup : CrymbleUI::Popup) : Nil
+  window = CrymbleUI::Window.new("spec", 800, 600)
+  window.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0)), CrymbleUI::Vec2.zero)
+  window.add_overlay(popup)
 end
 
 # Concrete widget implementation for testing.
@@ -106,7 +124,7 @@ class TestWidget < CrymbleUI::Widget
         @label
     end
 
-    def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
         @measured_size || CrymbleUI::Size.new(100.0, 50.0)
     end
 
@@ -214,7 +232,7 @@ class TestVisibleCell < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     w = constraints.max_width.finite? ? constraints.max_width : 100.0
     h = constraints.max_height.finite? ? constraints.max_height : 20.0
     CrymbleUI::Size.new(w, h)
@@ -232,40 +250,29 @@ class TestVisibleCell < CrymbleUI::Widget
   end
 end
 
-# SPEC_TIMING=1 — the WHOLE ranking of example durations, where `--profile` shows only ten.
-# Inert unless asked for, so it costs nothing in a normal run. The array is declared at top level
-# because a constant cannot be declared inside an `if`.
-SPEC_TIMINGS = [] of Tuple(String, Float64)
+# A FRAME THAT SWALLOWED AN EXCEPTION FAILS ITS EXAMPLE. Both renderers recover from a frame exception exactly as the
+# app does; in this suite the frame then raises at its end (UndeclaredFrameException, the original as its cause), so an
+# invariant or a -Dverify_bounds check that raises inside a frame turns its example red by itself. A spec that means
+# the swallow - one that tests recovery - declares the act: `TestRenderer.expect_swallowed(n, /pattern/) { act }`.
+# Production never sets this; core's spec_helper has its own check (an at_exit list) and does not opt in.
+CrymbleUI::LayerRenderer.fail_undeclared_swallows = true
 
-# The suite's frame exceptions that the TestRenderer recovered from instead of letting out - printed so a change can
-# be judged by the TOTAL before vs after: a raise a release path causes inside a frame is otherwise invisible here
-# (graceful_degradation_spec's deliberate ones are the known baseline).
+# The suite's total of recovered frame exceptions, printed so a change can be judged by it before vs after.
 Spec.after_suite do
   STDERR.puts "\n[frames] swallowed frame exceptions: #{CrymbleUI::Testing::TestRenderer.frame_exceptions_swallowed}"
 end
 
-if ENV["SPEC_TIMING"]?
-  Spec.around_each do |example|
-    started = Time.instant
-    example.run
-    SPEC_TIMINGS << {example.example.description, (Time.instant - started).total_seconds}
-  end
+# THE SURFACE CENSUS gate: every surface an example (or the file around it) makes is held by a live holder or released
+require "../src/testing/surface_census_spec_hooks"
 
-  # after_suite, not at_exit: at_exit handlers run in REVERSE registration order, so one
-  # registered here fires BEFORE the specs do and reports an empty list.
+# Under -Dverify_bounds, the layout grid's sibling gate (Testing::SiblingOverlapRecorder: the overlaps the no-overlap
+# tripwire's tolerance lets through) over the whole run, printed so a run can be judged by it: an overlap that shares
+# a device pixel is a defect.
+{% if flag?(:verify_bounds) %}
   Spec.after_suite do
-    total = SPEC_TIMINGS.sum { |(_, s)| s }
-    next if total <= 0.0
-    STDERR.puts "\n[timing] #{SPEC_TIMINGS.size} examples, #{total.round(1)}s of example time"
-    cum = 0.0
-    SPEC_TIMINGS.sort_by { |(_, s)| -s }.each_with_index do |(name, s), i|
-      cum += s
-      break if i >= 30
-      STDERR.puts "  #{s.round(2).to_s.rjust(7)}s #{(100 * s / total).round(1).to_s.rjust(5)}% " \
-                  "cum #{(100 * cum / total).round(0).to_s.rjust(3)}%  #{name[0, 88]}"
-    end
+    STDERR.puts "[layout grid] #{CrymbleUI::Testing::SiblingOverlapRecorder.summary}"
   end
-end
+{% end %}
 
 # Every third data row two and a half lines tall, for a ConfigurableMatrixAdapter: a region the placement
 # rule still slides a label in, where a one-line row's label is cut where it sits.

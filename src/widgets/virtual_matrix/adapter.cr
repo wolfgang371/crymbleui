@@ -56,6 +56,14 @@ module CrymbleUI::Widgets::VirtualMatrix
     # The widget for the given cell position - a new one, or one the adapter kept from an earlier call (it
     # comes back whole: a cell that leaves is detached, never destroyed; MATRIX_LAWS § Cells).
     # Called by VirtualMatrix when a cell enters the visible region.
+    #
+    # An adapter that KEEPS its cells (returns the same instance again):
+    # - at most one live matrix shows a kept cell at a time (a checked build raises in the matrix's layout);
+    # - handing the adapter to the next build's matrix is fine: the cells come back whole;
+    # - a matrix that leaves for good (a rebuild left it out or replaced it, its popup closed, its root was replaced)
+    #   releases its cells - layers retired, pull nodes released, an open edit committed - and the adapter may hand
+    #   them to a later matrix.
+    # An adapter that makes fresh cells has nothing to do.
     abstract def cell_paint(row : Int32, col : Int32) : CrymbleUI::Widget
 
     # Called at the start of each render frame the content layer RENDERS (for change-animation buffer
@@ -118,20 +126,15 @@ module CrymbleUI::Widgets::VirtualMatrix
     #
     # Widgets that cannot report a content width (they have no text of their own) contribute 0,
     # i.e. they never widen a column; a Checkbox is the case that matters.
+    #
+    # Measured LOOSE, outside any tree: a widget never laid out registers on nothing it reads (the layout input
+    # channel), so a throwaway cell is kept by no Source - a bound one included.
     def cell_natural_size(row : Int32, col : Int32) : NamedTuple(width: Float64, height: Float64, lines: Int32)
       widget = cell_paint(row, col)
       loose = CrymbleUI::BoxConstraints.loose(CrymbleUI::Size.new(Float64::INFINITY, Float64::INFINITY))
       width = widget.responds_to?(:content_width) ? widget.content_width : 0.0
       lines = widget.responds_to?(:content_line_count) ? widget.content_line_count : 1
       {width: width, height: widget.measure(loose).height, lines: lines}
-    end
-
-    # Row operations (optional - default implementations do nothing)
-    def insert_row(at : Int32) : Int32
-      at
-    end
-
-    def delete_row(at : Int32)
     end
 
     # Assign a new string value to a cell (commit edit).
@@ -170,14 +173,24 @@ module CrymbleUI::Widgets::VirtualMatrix
       "#{row},#{col}"
     end
 
-    # Optional: Get highlight alpha for change animation (0 = no highlight, 1-255 = white border)
-    # Override in adapters that track cell changes across frames
+    # Optional: Get highlight alpha for change animation (0 = no highlight, 1-255 = a white wash at half of it)
+    # Override in adapters that track cell changes across frames.
+    #
+    # THE CONTRACT of a time-based highlight (one whose alpha changes with no write of the grid's): the host signals
+    # the grid - VirtualMatrix#mark_cursor_overlay_dirty - whenever the DRAWN highlight changes: on every frame of a
+    # fade, on the tick a fade-in reaches full (a stage boundary - the first tick too, when it comes after the fade-in
+    # ended), and once when the last highlight ends; never needed
+    # through a solid hold. The grid wakes no frame of its own for it: the signal wakes the loop, and the grid then
+    # polls a digest of the drawn alphas (VirtualMatrix#poll_overlay_inputs), so a signal on a frame that changes
+    # nothing repaints nothing. A frame some other change brings is enough too - but a background grid may get none.
     def cell_highlight_alpha(row : Int32, col : Int32) : UInt8
       0_u8
     end
 
-    # Whether any cells currently have active change highlights
-    # Used to skip per-cell iteration in cursor overlay when no highlights exist
+    # Whether any cells currently have active change highlights - the grid computes its highlight digest, and the
+    # cursor overlay scans the visible cells, only while this is true (an idle grid pays one call per frame). A host
+    # answers false once nothing is drawn (no highlight with an alpha left to show), not when it next tidies up. See
+    # cell_highlight_alpha for the signal contract.
     def has_active_highlights? : Bool
       false
     end
@@ -202,7 +215,8 @@ module CrymbleUI::Widgets::VirtualMatrix
       @_on_invalidate_all = on_all
     end
 
-    # Public API for adapter authors: signal that a single cell changed
+    # Public API for adapter authors: signal that a single cell changed. Any constituent of a merged cell names it:
+    # the grid refreshes the cell that shows (row, col).
     def invalidate_cell!(row : Int32, col : Int32)
       @_on_invalidate_cell.try &.call(row, col)
     end

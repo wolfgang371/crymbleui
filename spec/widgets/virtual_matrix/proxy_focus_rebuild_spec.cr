@@ -7,10 +7,10 @@ require "../../../src/input/focus_cycler"
 
 # CONFIRMATION test: after a DSL rebuild while a matrix
 # cell editor holds proxy focus — with NO cursor move and NO adapter invalidation —
-# @proxy_focused_widget (a bare @[Reconcile] ivar, virtual_matrix.cr:362) migrates a
-# pointer to the OLD (now dead) cell, while @active_cells is recreated fresh (line
-# 223). The nil-gated re-establish `if @proxy_focused_widget.nil? && focused?`
-# (line 1644) is skipped because the migrated pointer is non-nil. So forwarded text
+# @proxy_edit (a bare @[Reconcile] ivar) migrates a
+# pointer to the OLD (now dead) cell, while @active_cells is recreated fresh. The
+# nil-gated re-establish `if @proxy_edit.nil? && focused?` (update_visible_cells)
+# is skipped because the migrated pointer is non-nil. So forwarded text
 # should land in the orphaned old cell instead of the live cursor cell.
 #
 # This test asserts the USER-VISIBLE behaviour (typed text reaches the live cell).
@@ -120,7 +120,7 @@ describe "VirtualMatrix proxy focus across rebuild" do
     matrix.cursor_rc = {0, 0}
     renderer.render_frame(app) # proxy on live {0,0}
 
-    # Type into the live cell (QuickEntry replaces): value diverges from value_on_focus.
+    # Type into the live cell (QuickEntry replaces): value diverges from what the cell showed when it took the keyboard.
     CrymbleUI::Widget.focus_manager.handle_text_input('X')
     matrix.active_cells[{0, 0}].as(CrymbleUI::TextInput).value.should eq "X"
 

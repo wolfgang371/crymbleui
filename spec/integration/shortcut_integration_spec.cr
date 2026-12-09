@@ -40,13 +40,8 @@ describe "Keyboard Shortcut Integration" do
 
         # Simulate Ctrl+I key press
         event = SF::Event::KeyPressedEvent.new
-        {% if flag?(:darwin) %}
-            event.system = true
-            event.control = false
-        {% else %}
-            event.control = true
-            event.system = false
-        {% end %}
+        event.control = true
+        event.system = false
         event.alt = false
         event.shift = false
         event.code = SF::Keyboard::I

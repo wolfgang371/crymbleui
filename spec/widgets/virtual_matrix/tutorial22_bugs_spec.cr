@@ -123,7 +123,8 @@ private def setup_tutorial22_matrix(viewport_width = 600.0, viewport_height = 40
 end
 
 # Setup with VirtualMatrix inside VStack(padding) — creates non-zero absolute_bounds
-# offset, exposing the coordinate space mismatch bug in blit_plan.
+# offset, exposing a coordinate space mismatch in whatever places the sticky band cells
+# (the bug was in the band's blit plan: dest coords without the matrix's offset).
 private def setup_tutorial22_with_offset(padding = 10.0, viewport_width = 600, viewport_height = 400)
   adapter = Tutorial22TestAdapter.new
   matrix = CrymbleUI::VirtualMatrix.new(adapter: adapter, id: "t22_offset")
@@ -141,9 +142,40 @@ private def setup_tutorial22_with_offset(padding = 10.0, viewport_width = 600, v
   {matrix, app, renderer, adapter}
 end
 
+# How many band cells selected by `pick` (row, col) stand on a sticky band and show ink there: the positive
+# control that the band holds the cells the window comparison is about
+private def t22_band_shown(matrix, & : Int32, Int32 -> Bool) : Int32
+  matrix.active_cells.count do |(row, col), widget|
+    next false unless yield(row, col)
+    (widget.render_layer.try(&.id.starts_with?("sticky_")) || false) && painted_ink?(widget)
+  end
+end
+
+# How many window pixels differ from a fresh render of the same fixture at the matrix's scroll: scrolled there,
+# settled, then every layer the matrix shows cleared and rendered whole (a scroll's own frame is not the oracle -
+# it takes the path under test)
+private def t22_fresh_diff(matrix, renderer, padding : Float64) : Int32
+  fresh, fresh_app, fresh_renderer, _ = setup_tutorial22_with_offset(padding: padding)
+  fresh.scroll_offset = matrix.scroll_offset
+  fresh_renderer.settle_rendering(fresh_app)
+  fresh.scroll_offset.should eq(matrix.scroll_offset) # instrument: the fresh render shows the same scroll
+  sv = fresh.content_scroll_view.not_nil!
+  {fresh.content_layer, fresh.cursor_overlay_layer, fresh.drag_overlay_layer, sv.content_layer, sv.scrollbar_layer,
+   sv.sticky_row_layer, sv.sticky_col_layer, sv.sticky_corner_layer}.each { |l| l.try(&.mark_needs_clear_and_render) }
+  fresh_renderer.settle_rendering(fresh_app)
+  w, h = renderer.backend.width, renderer.backend.height
+  a = renderer.backend.capture_region_pixels(0, 0, w, h)
+  b = fresh_renderer.backend.capture_region_pixels(0, 0, w, h)
+  a.zip(b).count { |(x, y)| x != y }
+end
+
 describe CrymbleUI::VirtualMatrix, tags: "slow" do
-  describe "Bug 1: Sticky header blit_plan positions with parent offset" do
-    it "sticky row cells are blitted at correct positions after vertical scroll" do
+  # A scroll step with the matrix offset in the window (VStack padding): every sticky band shows its cells where a
+  # fresh render at the same scroll shows them - the WHOLE composited window compared, so a band cell placed at
+  # layer coords that miss the matrix's offset (the bug: blit dest coords without it) is a wrong pixel, whatever
+  # paints the band.
+  describe "Bug 1: Sticky header positions with parent offset" do
+    it "sticky row cells are shown at correct positions after vertical scroll" do
       matrix, app, renderer, _ = setup_tutorial22_with_offset(padding: 10.0)
 
       # Precondition: VirtualMatrix has non-zero absolute offset from VStack padding
@@ -152,103 +184,31 @@ describe CrymbleUI::VirtualMatrix, tags: "slow" do
       matrix.absolute_bounds.y.should be > 0,
         "Test setup error: VirtualMatrix should have non-zero absolute Y offset"
 
-      # Scroll down to trigger blit_plan path on next render.
       # Vertical scroll should NOT change sticky row positions (they're fixed in Y).
       abs = matrix.absolute_bounds
       center = CrymbleUI::Vec2.new(abs.x + abs.width / 2, abs.y + abs.height / 2)
       matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
       renderer.render_frame(app)
+      matrix.scroll_offset.y.should be > 0.0 # instrument: the step scrolled
 
-      sv = matrix.content_scroll_view.not_nil!
-      row_layer = sv.sticky_row_layer.not_nil!
-      row_backend = row_layer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-      vm_abs = matrix.absolute_bounds
-
-      # Verify cell content appears at expected layer-local positions.
-      # For each sticky row cell, sample a pixel from its widget_backend interior
-      # and check it matches the corresponding layer backend pixel.
-      verified = 0
-      matrix.active_cells.each do |key, widget|
-        row, col = key
-        next unless row < 2 && col >= 2  # Sticky row cells (non-corner)
-
-        wb = widget.widget_backend
-        next unless wb
-        wb_backend = wb.as(CrymbleUI::Testing::TestRenderBackend)
-        next if wb_backend.width < 6 || wb_backend.height < 6
-
-        # Sample interior pixel from widget_backend (5px in to avoid borders)
-        cell_pixel = wb_backend.get_pixel(5, 5)
-        next unless cell_pixel
-
-        # Expected layer-local position: same formula as blit_plan fix
-        dest_x = (vm_abs.x + widget.bounds.x - row_layer.bounds.x).to_i
-        dest_y = (vm_abs.y + widget.bounds.y - row_layer.bounds.y).to_i
-
-        # Verify the cell pixel landed at the right spot in the layer
-        layer_pixel = row_backend.get_pixel(dest_x + 5, dest_y + 5)
-        layer_pixel.should_not be_nil,
-          "Cell #{key}: expected pixel at layer (#{dest_x + 5}, #{dest_y + 5}) is nil (off-screen?). " \
-          "vm_abs=(#{vm_abs.x},#{vm_abs.y}), cell bounds=(#{widget.bounds.x},#{widget.bounds.y}), " \
-          "layer bounds=(#{row_layer.bounds.x},#{row_layer.bounds.y})"
-        layer_pixel.should eq(cell_pixel),
-          "Cell #{key}: pixel mismatch at layer (#{dest_x + 5}, #{dest_y + 5}). " \
-          "Expected #{cell_pixel} (from widget_backend), got #{layer_pixel}. " \
-          "blit_plan dest coords may not account for VirtualMatrix's absolute offset."
-        verified += 1
-      end
-
-      verified.should be > 0,
-        "No sticky row cells were verified — test setup may be broken"
+      t22_band_shown(matrix) { |row, col| row < 2 && col >= 2 }.should be > 0
+      t22_fresh_diff(matrix, renderer, padding: 10.0).should eq(0)
     end
 
-    it "sticky col cells are blitted at correct positions after horizontal scroll" do
+    it "sticky col cells are shown at correct positions after horizontal scroll" do
       matrix, app, renderer, _ = setup_tutorial22_with_offset(padding: 10.0)
 
       matrix.absolute_bounds.x.should be > 0
       matrix.absolute_bounds.y.should be > 0
 
-      # Scroll right to trigger blit_plan path
       abs = matrix.absolute_bounds
       center = CrymbleUI::Vec2.new(abs.x + abs.width / 2, abs.y + abs.height / 2)
       matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center, shift: true)
       renderer.render_frame(app)
+      matrix.scroll_offset.x.should be > 0.0 # instrument: the step scrolled sideways
 
-      sv = matrix.content_scroll_view.not_nil!
-      col_layer = sv.sticky_col_layer.not_nil!
-      col_backend = col_layer.backend.as(CrymbleUI::Testing::TestRenderBackend)
-      vm_abs = matrix.absolute_bounds
-
-      verified = 0
-      matrix.active_cells.each do |key, widget|
-        row, col = key
-        next unless col < 2 && row >= 2  # Sticky col cells (non-corner)
-
-        wb = widget.widget_backend
-        next unless wb
-        wb_backend = wb.as(CrymbleUI::Testing::TestRenderBackend)
-        next if wb_backend.width < 6 || wb_backend.height < 6
-
-        cell_pixel = wb_backend.get_pixel(5, 5)
-        next unless cell_pixel
-
-        dest_x = (vm_abs.x + widget.bounds.x - col_layer.bounds.x).to_i
-        dest_y = (vm_abs.y + widget.bounds.y - col_layer.bounds.y).to_i
-
-        layer_pixel = col_backend.get_pixel(dest_x + 5, dest_y + 5)
-        layer_pixel.should_not be_nil,
-          "Cell #{key}: expected pixel at layer (#{dest_x + 5}, #{dest_y + 5}) is nil (off-screen?). " \
-          "vm_abs=(#{vm_abs.x},#{vm_abs.y}), cell bounds=(#{widget.bounds.x},#{widget.bounds.y}), " \
-          "layer bounds=(#{col_layer.bounds.x},#{col_layer.bounds.y})"
-        layer_pixel.should eq(cell_pixel),
-          "Cell #{key}: pixel mismatch at layer (#{dest_x + 5}, #{dest_y + 5}). " \
-          "Expected #{cell_pixel} (from widget_backend), got #{layer_pixel}. " \
-          "blit_plan dest coords may not account for VirtualMatrix's absolute offset."
-        verified += 1
-      end
-
-      verified.should be > 0,
-        "No sticky col cells were verified — test setup may be broken"
+      t22_band_shown(matrix) { |row, col| col < 2 && row >= 2 }.should be > 0
+      t22_fresh_diff(matrix, renderer, padding: 10.0).should eq(0)
     end
   end
 
@@ -321,7 +281,7 @@ describe CrymbleUI::VirtualMatrix, tags: "slow" do
     end
   end
 
-  describe "Bug A: Rulers visible after scroll (blit_plan must not clear rulers)" do
+  describe "Bug A: Rulers visible after scroll (a band repaint must keep the ruler)" do
     it "column ruler pixels remain in sticky_row_layer after vertical scroll" do
       matrix, app, renderer, _ = setup_tutorial22_with_offset(padding: 10.0)
 
@@ -338,13 +298,13 @@ describe CrymbleUI::VirtualMatrix, tags: "slow" do
       pre_pixel = row_backend.get_pixel(5, ruler_h // 2)
       pre_pixel.should_not be_nil, "Pre-scroll: ruler area should have rendered content"
 
-      # Scroll down to trigger blit_plan fast path on next render
+      # Scroll down: the bands repaint (the column band slides) on the next render
       abs = matrix.absolute_bounds
       center = CrymbleUI::Vec2.new(abs.x + abs.width / 2, abs.y + abs.height / 2)
       matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
       renderer.render_frame(app)
 
-      # After scroll, blit_plan clears layer and only blits cells — ruler is lost.
+      # (Under the deleted blit plan a scroll cleared the layer and blitted only cells — the ruler was lost.)
       # The ruler area should still contain the ruler's rendered content.
       post_pixel = row_backend.get_pixel(5, ruler_h // 2)
       post_pixel.should eq(pre_pixel),
@@ -379,7 +339,7 @@ describe CrymbleUI::VirtualMatrix, tags: "slow" do
       adapter.button_clicked.should be_true,
         "Button callback not triggered by mouse click. " \
         "hit_test returns VirtualMatrix (self), so trigger_click goes to VM (no-op). " \
-        "Need VirtualMatrix.trigger_click to forward to @proxy_focused_widget."
+        "Need VirtualMatrix.trigger_click to forward to proxy_focused_widget."
     end
   end
 

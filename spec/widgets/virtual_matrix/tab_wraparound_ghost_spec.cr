@@ -19,8 +19,8 @@ require "../../../src/testing/test_renderer"
 # @pending_replace and invalidate_primitive_cache (a persistent signal).
 #
 # These are GUI-behaviour tests: they drive Tab through the REAL dispatch
-# (press_tab -> FocusManager), render each step, then assert on the cells' rendered
-# textures (widget_backend pixels) — what the user actually sees — not internal flags.
+# (press_tab -> FocusManager), render each step, then assert on the pixels each cell
+# shows on the layer that paints it — what the user actually sees — not internal flags.
 
 private class GhostMatrixAdapter
   include CrymbleUI::Widgets::VirtualMatrix::HeaderlessMatrixAdapter
@@ -38,20 +38,17 @@ private class GhostMatrixAdapter
   end
 end
 
-# True if the cell's cached texture contains the QuickEntry select-all highlight
-# color. Reads the widget's OWN backend (where input_selection is stored verbatim,
-# unblended) and matches it exactly — never the composited window (which blends).
+# True if the pixels the cell shows on the layer that paints it hold the select-all highlight colour. Read from the
+# layer (shown_pixels, which raises on a missing buffer), not the cell's own texture: a cell that holds no texture
+# would answer "no highlight" whatever is on screen. The colour is opaque in both themes, so it lands verbatim.
 private def cell_shows_highlight?(widget : CrymbleUI::Widget) : Bool
-  backend = widget.widget_backend
-  return false unless backend.is_a?(CrymbleUI::Testing::TestRenderBackend)
-  return false if backend.width <= 0 || backend.height <= 0
   sel = CrymbleUI::Theme.current.input_selection
-  backend.get_pixels(0, 0, backend.width, backend.height).any? do |c|
-    c.r == sel.r && c.g == sel.g && c.b == sel.b
+  shown_pixels(widget).any? do |row|
+    row.any? { |c| c.r == sel.r && c.g == sel.g && c.b == sel.b }
   end
 end
 
-# VISIBLE (in-viewport) non-cursor cells whose cached texture shows the highlight.
+# VISIBLE (in-viewport) non-cursor cells that show the highlight.
 private def visible_ghosts(matrix : CrymbleUI::VirtualMatrix) : Array(Tuple(Int32, Int32))
   vis = matrix.visible_cell_indices
   ghosts = [] of Tuple(Int32, Int32)
@@ -103,6 +100,13 @@ describe "VirtualMatrix Tab-wraparound ghost highlight" do
     (vis[:rows].size * vis[:cols].size).should be > 1
 
     visible_ghosts(matrix).should eq([] of Tuple(Int32, Int32))
+
+    # Positive control: the probe sees a REAL selection on the layer - Ctrl+A in the cursor cell highlights it
+    cursor_cell = matrix.active_cells[matrix.cursor_rc]?.should_not be_nil
+    cell_shows_highlight?(cursor_cell).should be_false
+    press_key(SF::Keyboard::Key::A, control: true)
+    renderer.settle_rendering(app)
+    cell_shows_highlight?(matrix.active_cells[matrix.cursor_rc]).should be_true
   end
 
   it "shows no select-all highlight on the fresh cursor cell (cell-nav mode)" do
@@ -156,20 +160,20 @@ describe "VirtualMatrix Tab-wraparound ghost highlight" do
     fresh.pending_replace.should be_false
   end
 
-  it "does not invalidate untouched cells on a cursor move (perf)" do
-    app, matrix, renderer = build_scrolling_matrix
-    renderer.settle_rendering(app)
+  # Under -Dcache_validation the validator does a 2nd ground-truth render per frame, inflating
+  # primitive_count: the counter means nothing there, so the example exists only without it.
+  {% unless flag?(:cache_validation) %}
+    it "does not invalidate untouched cells on a cursor move (perf)" do
+      app, matrix, renderer = build_scrolling_matrix
+      renderer.settle_rendering(app)
 
-    # One in-viewport cursor move repaints only the leaving + arriving cells (plus
-    # the cursor overlay), NOT the whole viewport. A viewport-wide invalidation
-    # (~15 cells) would blow this primitive bound.
-    renderer.reset_counters
-    press_tab(app)
-    renderer.render_frame(app)
-    {% unless flag?(:cache_validation) %}
-      # Under -Dcache_validation the validator does a 2nd ground-truth render per frame,
-      # inflating primitive_count — perf-counter assertions are meaningless in that mode.
+      # One in-viewport cursor move repaints only the leaving + arriving cells (plus
+      # the cursor overlay), NOT the whole viewport. A viewport-wide invalidation
+      # (~15 cells) would blow this primitive bound.
+      renderer.reset_counters
+      press_tab(app)
+      renderer.render_frame(app)
       renderer.primitive_count.should be < 100
-    {% end %}
-  end
+    end
+  {% end %}
 end

@@ -19,7 +19,7 @@ class UnbCell < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(300.0, 40.0)
   end
 
@@ -40,7 +40,7 @@ class UnbSpy < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     @seen << constraints.max_width
     CrymbleUI::Size.new(40.0, 20.0)
   end

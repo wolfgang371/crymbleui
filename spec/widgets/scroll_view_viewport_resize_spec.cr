@@ -24,7 +24,7 @@ describe "ScrollView viewport resize" do
     max_scroll = content_height - viewport_height
 
     # Scroll to bottom
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, max_scroll))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, max_scroll)
     scroll_view.scroll_offset.y.should eq max_scroll  # Sanity check
 
     # Now simulate viewport growing by 100px
@@ -56,7 +56,7 @@ describe "ScrollView viewport resize" do
     renderer.render_frame(app)
 
     # Scroll to middle position
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 100.0))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, 100.0)
     middle_offset = scroll_view.scroll_offset.y
 
     # Re-layout with smaller constraints (simulating window resize smaller)

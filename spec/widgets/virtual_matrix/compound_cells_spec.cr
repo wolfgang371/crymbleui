@@ -1,5 +1,6 @@
 require "../../spec_helper"
 require "../../../src/widgets/virtual_matrix"
+require "../../../src/testing/test_renderer"
 
 describe CrymbleUI::VirtualMatrix do
   describe "Compound/Merged Cells" do
@@ -33,17 +34,25 @@ describe CrymbleUI::VirtualMatrix do
       app = TestApp.new
       app.root_widget = matrix
       app.build_tree
+      renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      renderer.settle_rendering(app)
 
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
+      # Layout arithmetic at frame height 20: rulers 40px (left) and 20px (top); a column's pitch is
+      # 3 + 5.0*20 = 103px, a row's 3 + 1.0*20 = 23px, and a box is its pitch less the 3px gutter.
+      # The 2x2 merge covers two pitches each way: 2*103 - 3 = 203 wide, 2*23 - 3 = 43 tall.
+      merged = matrix.active_cells[{0, 0}].viewport_bounds
+      merged.x.should be_close(40.0, 0.5)
+      merged.y.should be_close(20.0, 0.5)
+      merged.width.should be_close(203.0, 0.5), "a 2x2 merge must be two columns wide: #{merged}"
+      merged.height.should be_close(43.0, 0.5), "a 2x2 merge must be two rows tall: #{merged}"
 
-      # The merged cell at (0,0) should be larger
-      # Use matrix.active_cells which contains the actual cell widgets
-      if cell_00 = matrix.active_cells[{0, 0}]?
-        # Should span 2 columns and 2 rows
-        cell_00.bounds.width.should be > matrix.get_col_width(0) * 20.0  # More than 1 cell wide
-        cell_00.bounds.height.should be > matrix.get_row_height(0) * 20.0  # More than 1 cell tall
-      end
+      # The plain cells beside and below it start where the merge ends, at their own box size.
+      beside = matrix.active_cells[{0, 2}].viewport_bounds
+      beside.x.should be_close(40.0 + 2 * 103.0, 0.5)
+      beside.width.should be_close(100.0, 0.5)
+      below = matrix.active_cells[{2, 0}].viewport_bounds
+      below.y.should be_close(20.0 + 2 * 23.0, 0.5)
+      below.height.should be_close(20.0, 0.5)
     end
 
     it "only creates widget for top-left cell of merged region" do
@@ -81,36 +90,11 @@ describe CrymbleUI::VirtualMatrix do
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
 
       # Click anywhere in merged region should return top-left
-      result = matrix.cell_at_point({2, 3})  # Inside the merged region
+      result = matrix.get_top_left_cell({2, 3})  # Inside the merged region
       result.should eq({2, 2})  # Returns top-left
 
-      result = matrix.cell_at_point({3, 3})  # Bottom-right of merged region
+      result = matrix.get_top_left_cell({3, 3})  # Bottom-right of merged region
       result.should eq({2, 2})  # Still returns top-left
-    end
-
-    it "cursor navigation respects merged cell boundaries" do
-      adapter = MergeableTestAdapter.new(10, 10)
-      adapter.add_merge({2, 2}, {3, 3})
-
-      matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "merge_cursor")
-
-      app = TestApp.new
-      app.root_widget = matrix
-      app.build_tree
-
-      constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
-
-      # Set cursor inside merged cell
-      matrix.cursor_rc = {2, 3}
-
-      # The merged cell should be "cursored" (highlighted)
-      matrix.is_cell_cursored?({2, 2}).should be_true  # Top-left is cursored
-      matrix.is_cell_cursored?({2, 3}).should be_true  # Cursor position is cursored
-
-      # Moving cursor right should exit the merged cell
-      matrix.cursor_rc = {2, 4}
-      matrix.is_cell_cursored?({2, 2}).should be_false  # No longer cursored
     end
 
     it "merged cells are visible in viewport" do

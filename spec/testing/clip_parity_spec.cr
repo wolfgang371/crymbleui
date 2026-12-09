@@ -17,7 +17,7 @@ describe "TestRenderBackend clip parity with CrSFMLBackend" do
 
   # Big enough on BOTH axes that 299 is in bounds — otherwise the fractional cases are
   # bounds rejections that the fix could never turn green.
-  backend = -> { CrymbleUI::Testing::TestRenderBackend.new(400, 400) }
+  backend = -> { CrymbleUI::Testing::TestRenderBackend.fixture(400, 400) }
   wrote = ->(be : CrymbleUI::Testing::TestRenderBackend, x : Int32, y : Int32) do
     be.set_pixel(x, y, ink)
     be.get_pixel(x, y) == ink
@@ -111,18 +111,6 @@ describe "TestRenderBackend clip parity with CrSFMLBackend" do
     end
   end
 
-  describe "suspension" do
-    it "bypasses the clip while suspended and restores the SAME box on resume" do
-      be = backend.call
-      be.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 10.0, 10.0))
-      be.suspend_clip
-      wrote.call(be, 50, 50).should be_true
-      be.resume_clip
-      wrote.call(be, 51, 51).should be_false
-      wrote.call(be, 5, 5).should be_true
-    end
-  end
-
   describe "draw_rect draws all four edges, INSIDE bounds" do
     # Production draws a border as four FILLED rects positioned inside the rect, so an edge
     # sitting on the clip boundary is inside the scissor and IS drawn. The instrument used
@@ -194,20 +182,21 @@ describe "TestRenderBackend clip parity with CrSFMLBackend" do
       inked.call(be).should eq(62 * 42)
     end
 
-    it "GUARD (green before and after): clear while suspended still fills everything" do
-      # Not RED-first — clear ignored the clip entirely before this change. It pins the
-      # suspend contract the layer-background clear depends on.
+    it "GUARD: clear fills the WHOLE buffer once the clip stack is empty again" do
+      # The layer-background clear's contract: a backend whose clips were all popped clears
+      # every pixel - the bulk writer's box follows the pop, not the last clip pushed. The
+      # per-pixel twin is "is unclipped again once the stack empties".
       be = backend.call
       be.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 10.0, 10.0))
-      be.suspend_clip
+      be.pop_clip
       be.clear(ink)
-      be.get_pixel(300, 300).should eq(ink)
+      inked.call(be).should eq(400 * 400)
     end
 
     it "an empty/off-buffer clip box writes nothing and does not raise" do
       # ClipMath legitimately returns boxes outside the buffer. A naive intersection
-      # inverts, and Array#fill then RAISES on a negative count — or, worse, silently
-      # fills the buffer's tail on a negative start.
+      # inverts, and the bulk writers cannot take an inverted box: fill_rect's clamp
+      # raises on an inverted range, and fill_span writes through raw row pointers.
       be = backend.call
       be.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 40.0, 40.0))
       be.push_clip(CrymbleUI::Rect.new(1000.0, 1000.0, 40.0, 40.0))
@@ -220,14 +209,14 @@ describe "TestRenderBackend clip parity with CrSFMLBackend" do
 
   describe "blit honours the TARGET's clip" do
     src = -> do
-      b = CrymbleUI::Testing::TestRenderBackend.new(400, 400)
+      b = CrymbleUI::Testing::TestRenderBackend.fixture(400, 400)
       b.fill_rect(CrymbleUI::Rect.new(0.0, 0.0, 400.0, 400.0), ink)
       b
     end
 
     it "COPY mode does not paint past the target's clip" do
-      # The layer_renderer shape: a widget texture blitted into the layer INSIDE the layer
-      # clip. use_alpha_blend: false takes the fast path.
+      # The shape layer_renderer's texture path (since removed) had: a widget texture blitted
+      # into the layer INSIDE the layer clip. use_alpha_blend: false takes the fast path.
       tgt = backend.call
       tgt.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 20.0, 20.0))
       src.call.blit_to(tgt, 0, 0, use_alpha_blend: false)
@@ -279,43 +268,12 @@ describe "TestRenderBackend clip parity with CrSFMLBackend" do
 
     it "GUARD: governed by the TARGET's clip, not the SOURCE's" do
       # An implementation reading self.writable_box instead of the target's would pass
-      # every case above and then silently change background memorization.
+      # every case above and then silently change every clipped blit.
       b = src.call
       b.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 5.0, 5.0))
       tgt = backend.call
       b.blit_to(tgt, 0, 0, use_alpha_blend: false)
       tgt.get_pixel(50, 50).should eq(ink)
-    end
-
-    it "GUARD: governed by the TARGET's suspension, not the source's" do
-      tgt = backend.call
-      tgt.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 10.0, 10.0))
-      tgt.suspend_clip
-      src.call.blit_to(tgt, 0, 0, use_alpha_blend: false)
-      tgt.get_pixel(50, 50).should eq(ink)
-    end
-  end
-
-  describe "a push or a pop CANCELS a suspension, as production's apply_clip does" do
-    it "re-installs the stack's box on push" do
-      # Production's push_clip calls apply_clip unconditionally, overwriting the
-      # full-target scissor suspend_clip installed. A sticky flag let the instrument stay
-      # unclipped for a backend's whole life after an unbalanced suspend —
-      # render_single_widget suspends and resumes with no `ensure`.
-      be = backend.call
-      be.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 10.0, 10.0))
-      be.suspend_clip
-      be.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 300.0, 300.0))
-      wrote.call(be, 50, 50).should be_false
-    end
-
-    it "re-installs the stack's box on pop" do
-      be = backend.call
-      be.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 10.0, 10.0))
-      be.push_clip(CrymbleUI::Rect.new(0.0, 0.0, 8.0, 8.0))
-      be.suspend_clip
-      be.pop_clip
-      wrote.call(be, 50, 50).should be_false
     end
   end
 end

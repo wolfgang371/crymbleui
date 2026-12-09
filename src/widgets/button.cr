@@ -2,7 +2,7 @@ require "../core/widget"
 require "../core/types"
 require "../core/font_scalable"
 require "../dsl/primitive_builder"
-require "../input/shortcut_format"
+require "../input/shortcut"
 
 module CrymbleUI
   # Button widget with text and click handling
@@ -17,9 +17,14 @@ module CrymbleUI
     # Shortcut (optional) — raw string (e.g., "^S"); reactive so it re-renders on change
     reactive_property shortcut : String? = nil
 
+    def shortcut=(value : String?) : Nil
+      previous_def
+      shortcut_changed # it registers the shortcut it now shows (Widget#shortcut)
+    end
+
     # Platform-specific display (e.g., "Ctrl+S") — derived live from the raw shortcut
     def shortcut_display : String?
-      ShortcutFormat.to_display(shortcut)
+      Shortcut.to_display(shortcut)
     end
 
     # Get display text with shortcut (if present)
@@ -36,7 +41,7 @@ module CrymbleUI
     theme_property background_color, button_background
     theme_property border_color, button_border
     reactive_property text_align : TextAlign = TextAlign::Center
-    reactive_property padding : Float64, layout: true
+    reactive_property padding : Float64
 
     # Hover state (reactive: read in to_primitives auto-captures; the setter re-renders)
     reactive_property hovered : Bool = false
@@ -90,8 +95,8 @@ module CrymbleUI
     end
 
     # Measure button size including padding
-    def measure(constraints : BoxConstraints) : Size
-      Widget.increment_measure_count # Instrumentation for performance tests
+    def perform_measure(constraints : BoxConstraints) : Size
+      Widget::Counters.measure_count &+= 1 # Instrumentation for performance tests
       # Use actual text measurement (visual bounds) with display_text (includes shortcut)
       text_size = measure_text(display_text, font_size)
       text_width = text_size.width
@@ -107,10 +112,7 @@ module CrymbleUI
     end
 
     # Layout the button at the given position
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      @bounds = Rect.new(position, size)
-    end
+    include LeafLayout
 
     # Generate primitives for rendering
     # Primitives are in widget-local coordinates (0,0 origin)
@@ -123,8 +125,8 @@ module CrymbleUI
       bd_color = border_color
       txt_color = text_color
 
-      if !enabled?
-        txt_color = Color.new(txt_color.r, txt_color.g, txt_color.b, (txt_color.a // 3).to_u8)
+      if !chain_enabled?
+        txt_color = txt_color.dimmed
       elsif hovered || focus_highlighted?
         hover_brightness = Theme.current.brightness_hover
         bg_color = bg_color.highlight(hover_brightness)
@@ -166,9 +168,7 @@ module CrymbleUI
       self.hovered = false
     end
 
-    # Override on_click to call callback
     def on_click
-      return unless enabled?
       @on_click_callback.try &.call
     end
 
@@ -193,11 +193,6 @@ module CrymbleUI
 
     def takes_activation_keys? : Bool
       true
-    end
-
-    # Trigger click programmatically (used for keyboard activation with Enter/Space)
-    def trigger_click
-      on_click
     end
   end
 end

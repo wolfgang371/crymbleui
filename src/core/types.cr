@@ -1,4 +1,22 @@
 module CrymbleUI
+    # The largest coordinate or extent that can be PAINTED, in absolute (content or window) pixels: 2^29. Every
+    # paint expression converts to Int32 (2^31), and the worst of them sums three such terms (the foreground pass,
+    # the slot walks: measured to overflow at 7.158e8 = 2^31 / 3), so 3 x 2^29 < 2^31 keeps each within Int32. It
+    # is also a content-height limit: about 18M rows of 30 px. Geometry past it is skipped, not painted
+    # (Rect#paintable?).
+    MAX_PAINT_COORD = 536_870_912.0
+
+    # The widest or tallest a single widget can be RENDERED. Not a policy — it is the driver's
+    # texture limit, and the span arithmetic would overflow on an INFINITY/MAX bound
+    # besides. A widget larger than this is drawn truncated, so anything that CHOOSES a size
+    # (content sizing, a resize gesture) should stop here rather than ask for pixels that will
+    # never appear: past this point a cell would lose content while its cut marker, which
+    # compares text against the box it was given, still reported everything as fitting.
+    MAX_WIDGET_SPAN = 16384.0
+    # The same limit as a device span: what a SCALED span is clamped to, the most a layer may extend (a layer
+    # over it is not painted) and the most its backend is allocated at
+    MAX_TEXTURE_SPAN = MAX_WIDGET_SPAN.to_i32
+
     # 2D vector for positions and offsets
     struct Vec2
         property x : Float64
@@ -74,6 +92,21 @@ module CrymbleUI
             @width <= 0.0 || @height <= 0.0
         end
 
+        # Can a widget or layer of this size be painted: both extents positive and within MAX_PAINT_COORD.
+        # Written as what a size must be, so NaN fails every term and an infinity fails the bound. The gate is
+        # this, not `!is_empty?`: that lets NaN and infinity through.
+        def paintable? : Bool
+            @width > 0.0 && @width <= MAX_PAINT_COORD && @height > 0.0 && @height <= MAX_PAINT_COORD
+        end
+
+        # Empty in either axis - zero, or less than a pixel below it: nothing to paint, and nothing wrong (a
+        # collapsed section, a closed panel; a layout's subtraction leaves rounding noise under zero, measured
+        # 3.55e-15). Every other way to fail paintable? - a pixel or more below zero, non-finite, out of range -
+        # is BAD geometry, which a gate reports as it skips it. NaN is in neither interval.
+        def empty_extent? : Bool
+            (@width > -1.0 && @width <= 0.0) || (@height > -1.0 && @height <= 0.0)
+        end
+
         def contains(other : Size) : Bool
             @width >= other.width && @height >= other.height
         end
@@ -143,9 +176,12 @@ module CrymbleUI
             )
         end
 
+        # Half-open, [left, right) x [top, bottom): input follows paint (RENDERING_LAWS). An empty rect holds no
+        # point, and an edge two siblings share belongs to the right/lower one, whose pixels start there.
+        # Points only: intersects and contains? stay closed (a damage rect that touches a widget repaints it).
         def contains_point(point : Vec2) : Bool
-            point.x >= left && point.x <= right &&
-                point.y >= top && point.y <= bottom
+            point.x >= left && point.x < right &&
+                point.y >= top && point.y < bottom
         end
 
         def intersects(other : Rect) : Bool
@@ -178,6 +214,12 @@ module CrymbleUI
 
         def ==(other : Rect) : Bool
             @position == other.position && @size == other.size
+        end
+
+        # Can this rect be painted: its origin within MAX_PAINT_COORD of zero and its size paintable (see
+        # Size#paintable?). Written positively, so a NaN origin fails too - the pixel conversion raises on it.
+        def paintable? : Bool
+            x.abs <= MAX_PAINT_COORD && y.abs <= MAX_PAINT_COORD && @size.paintable?
         end
 
         def to_s(io : IO)
@@ -218,16 +260,6 @@ module CrymbleUI
             Color.new(r, g, b, a)
         end
 
-        # Create from normalized floats (0.0 - 1.0)
-        def self.from_floats(r : Float64, g : Float64, b : Float64, a : Float64 = 1.0) : Color
-            Color.new(
-                (r * 255).to_u8,
-                (g * 255).to_u8,
-                (b * 255).to_u8,
-                (a * 255).to_u8
-            )
-        end
-
         def to_hex : String
             if @a == 255_u8
                 "#%02X%02X%02X" % [@r, @g, @b]
@@ -238,6 +270,12 @@ module CrymbleUI
 
         def with_alpha(alpha : UInt8) : Color
             Color.new(@r, @g, @b, alpha)
+        end
+
+        # The text colour of a disabled control (a third of the alpha). Text of an inactive control is exempt from the
+        # contrast floors (WCAG 1.4.3 / 1.4.11), so it may fall below them; no non-text cue is dimmed with it.
+        def dimmed : Color
+            with_alpha((@a // 3).to_u8)
         end
 
         def ==(other : Color) : Bool
@@ -255,29 +293,8 @@ module CrymbleUI
             to_s(io)
         end
 
-        # Common colors
-        def self.black : Color
-            Color.new(0, 0, 0)
-        end
-
         def self.white : Color
             Color.new(255, 255, 255)
-        end
-
-        def self.red : Color
-            Color.new(255, 0, 0)
-        end
-
-        def self.green : Color
-            Color.new(0, 255, 0)
-        end
-
-        def self.blue : Color
-            Color.new(0, 0, 255)
-        end
-
-        def self.transparent : Color
-            Color.new(0, 0, 0, 0)
         end
 
         # Multiply RGB channels by scalar (clamped) - useful for brightness
@@ -296,8 +313,8 @@ module CrymbleUI
             g_norm = g / 255.0
             b_norm = b / 255.0
 
-            max = [r_norm, g_norm, b_norm].max
-            min = [r_norm, g_norm, b_norm].min
+            max = {r_norm, g_norm, b_norm}.max
+            min = {r_norm, g_norm, b_norm}.min
             delta = max - min
 
             # Hue calculation
@@ -364,26 +381,9 @@ module CrymbleUI
             Color.from_hsv(hsv[:h], (hsv[:s] * factor).clamp(0.0, 1.0), hsv[:v], hsv[:a])
         end
 
-        # Rotate hue (in degrees)
-        def rotate_hue(degrees : Float64) : Color
-            hsv = to_hsv
-            Color.from_hsv((hsv[:h] + degrees) % 360.0, hsv[:s], hsv[:v], hsv[:a])
-        end
-
-        # Lighten (increase value)
-        def lighten(amount : Float64 = 0.1) : Color
-            scale_brightness(1.0 + amount)
-        end
-
         # Darken (decrease value)
         def darken(amount : Float64 = 0.1) : Color
             scale_brightness(1.0 - amount)
-        end
-
-        # Add brightness (additive in HSV V space, works for black)
-        def add_brightness(amount : Float64) : Color
-            hsv = to_hsv
-            Color.from_hsv(hsv[:h], hsv[:s], (hsv[:v] + amount).clamp(0.0, 1.0), hsv[:a])
         end
 
         # Smart highlight: adds brightness for dark colors, subtracts for bright colors
@@ -397,16 +397,6 @@ module CrymbleUI
                       hsv[:v] + amount
                     end
             Color.from_hsv(hsv[:h], hsv[:s], new_v.clamp(0.0, 1.0), hsv[:a])
-        end
-
-        # Saturate
-        def saturate(amount : Float64 = 0.1) : Color
-            scale_saturation(1.0 + amount)
-        end
-
-        # Desaturate
-        def desaturate(amount : Float64 = 0.1) : Color
-            scale_saturation(1.0 - amount)
         end
 
         # WCAG relative luminance. NOT HSV `value` — `to_hsv` reports the max channel, which
@@ -443,7 +433,7 @@ module CrymbleUI
         # Quantisation is directional (ceil the lighter candidate, floor the darker), i.e.
         # always AWAY from the backdrop. Rounding to nearest instead lands at 2.977:1 against a
         # 3.0 floor in the worst case: the 8-bit step is the difference between holding the
-        # floor and missing it. `Color.from_floats` truncates, so it is deliberately not used.
+        # floor and missing it; a plain `(v * 255).to_u8` truncates, which is neither.
         def contrasting_neutral(min_ratio : Float64 = 4.5) : Color
             l = relative_luminance
             lighter = min_ratio * (l + 0.05) - 0.05
@@ -502,6 +492,20 @@ module CrymbleUI
         SizeNWSE
         SizeNESW
         SizeAll
+    end
+
+    # An edge of a rectangle, or a corner: the union of its two edges (None: neither). A WindowPanel's resize handle
+    # (WindowPanel#get_resize_edge), and the window edge a bar docks to (Widget#docked_edge)
+    @[Flags]
+    enum ResizeEdge
+        Top
+        Bottom
+        Left
+        Right
+        TopLeft     = Top | Left
+        TopRight    = Top | Right
+        BottomLeft  = Bottom | Left
+        BottomRight = Bottom | Right
     end
 
     # Checkbox states for tristate checkboxes
@@ -616,11 +620,11 @@ module CrymbleUI
         end
 
         def constrain_width(width : Float64) : Float64
-            [[@min_width, width].max, @max_width].min
+            { {@min_width, width}.max, @max_width }.min
         end
 
         def constrain_height(height : Float64) : Float64
-            [[@min_height, height].max, @max_height].min
+            { {@min_height, height}.max, @max_height }.min
         end
 
         def enforce(constraints : BoxConstraints) : BoxConstraints
@@ -634,10 +638,10 @@ module CrymbleUI
 
         def tighten(width : Float64? = nil, height : Float64? = nil) : BoxConstraints
             BoxConstraints.new(
-                min_width: width.nil? ? @min_width : [[width, @min_width].max, @max_width].min,
-                max_width: width.nil? ? @max_width : [[width, @min_width].max, @max_width].min,
-                min_height: height.nil? ? @min_height : [[height, @min_height].max, @max_height].min,
-                max_height: height.nil? ? @max_height : [[height, @min_height].max, @max_height].min
+                min_width: width.nil? ? @min_width : { {width, @min_width}.max, @max_width }.min,
+                max_width: width.nil? ? @max_width : { {width, @min_width}.max, @max_width }.min,
+                min_height: height.nil? ? @min_height : { {height, @min_height}.max, @max_height }.min,
+                max_height: height.nil? ? @max_height : { {height, @min_height}.max, @max_height }.min
             )
         end
 

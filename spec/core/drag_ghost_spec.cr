@@ -94,7 +94,7 @@ end
 
 # A source with no Text: a fixed box
 private class Swatch < CrymbleUI::Widget
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(60.0, 20.0)
   end
 

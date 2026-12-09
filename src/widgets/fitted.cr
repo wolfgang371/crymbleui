@@ -1,3 +1,4 @@
+require "../core/fixed"
 require "../core/widget"
 require "../core/layer"
 require "../core/layer_owner"
@@ -6,9 +7,10 @@ module CrymbleUI
   # A container that shows its one child uniformly SCALED to fit the space it is given (Flutter's FittedBox,
   # BoxFit.contain): the child is laid out with no limit on either axis - its natural size N - and drawn at
   #   f = min over the axes the box bounds (with N > 0) of max / N      (none -> 1; a max of 0 -> 0)
-  # into a layer this widget owns, text rasterised at its final size, input landing where it is drawn. No
-  # widget inside knows: the scale is declared once (scale_for, compute_scale_for_layer) and applied by the
-  # generic walks and the renderer.
+  # into a layer this widget owns, text rasterised at a whole size (the largest at which it lies within the
+  # slot layout gave it, times the scale: DrawText#scaled), input landing where it is drawn. No widget inside
+  # knows: the scale is declared once (scale_for, compute_scale_for_layer) and applied by the generic walks
+  # and the renderer.
   #
   # Its size is the box's constraints applied to N * f. Given more than that (a tight slot, such as a window's
   # single child) it centres the image and the rest is letterbox - what lies behind shows, it paints nothing.
@@ -48,7 +50,7 @@ module CrymbleUI
       f.finite? ? f : 1.0
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       child = @children.first? || return constraints.constrain(Size.zero)
       natural = child.measure(UNBOUNDED)
       f = Fitted.fit_factor(natural, constraints)
@@ -58,11 +60,11 @@ module CrymbleUI
     # It shows its child at whatever size it is given: there is no smallest acceptable size. (The inherited
     # default measures it unbounded on one axis - the child scaled up to the other axis's limit - and a window
     # panel flooring at that could never be narrower than the image at its height-bound factor.)
-    def min_intrinsic_width(height : Float64) : Float64
+    def perform_min_intrinsic_width(height : Float64) : Float64
       0.0
     end
 
-    def min_intrinsic_height(width : Float64) : Float64
+    def perform_min_intrinsic_height(width : Float64) : Float64
       0.0
     end
 
@@ -89,22 +91,21 @@ module CrymbleUI
       size = constraints.constrain(image)
       @bounds = Rect.new(position, size)
       # The image centred in what it was given; the same constraints again, so this only moves it
-      at = Vec2.new((size.width - image.width) / 2.0, (size.height - image.height) / 2.0)
+      # On the layout grid, as Widget#layout will place it (R1): an off-grid `at` never equals the snapped
+      # position, and the child would be laid out again on every pass
+      at = Vec2.new(Fixed.snap_f((size.width - image.width) / 2.0), Fixed.snap_f((size.height - image.height) / 2.0))
       child.layout(UNBOUNDED, at) unless at == child.bounds.position
       layer.widgets << child
       apply_scale(f) unless f == scale
     end
 
-    # A new factor. Every widget of the subtree releases its surfaces and the layer clears and repaints: each
-    # widget re-captures its background over the cleared, parent-first buffer at its new device size (as a
-    # zoom change does) - never the flat fill a mere size change would give it, which leaves a transparent
-    # child's parent showing through as a hole. A live resize changes the factor every frame, so this
-    # reallocates every frame: inherent, the sizes change.
+    # A new factor: the layer repaints whole (every span moves), from the subtree's primitives at the new scale - its
+    # widgets hold no surfaces of their own (a Fitted's layer repaints damage). A live resize changes the factor
+    # every frame, so every frame repaints the layer: inherent, the sizes change.
     private def apply_scale(f : Float64) : Nil
-      Fitted.apply_scale_calls += 1
+      Fitted.apply_scale_calls &+= 1
       self.scale = f
       @internal_layer.try(&.mark_needs_clear_and_render)
-      @children.each(&.free_subtree_surfaces)
     end
 
     # Nothing that owns a layer may be inside: a layer composites at an additive position, and below a scale
@@ -114,7 +115,7 @@ module CrymbleUI
     end
 
     private def refuse_layer_owners(widget : Widget) : Nil
-      Fitted.refusal_walk_visits += 1
+      Fitted.refusal_walk_visits &+= 1
       raise ArgumentError.new(refusal(widget)) if widget.is_a?(LayerOwner)
       widget.children.each { |child| refuse_layer_owners(child) }
     end

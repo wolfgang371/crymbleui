@@ -4,34 +4,55 @@ name: CI
 # locallib/{sfml3,csfml3}/lib/{linux,win32}/ and wired by setup.sh / setup.bat — so we do
 # NOT build SFML here. The specs run headless (TestRenderBackend / TestFont), no display
 # needed, and run in a single `crystal spec` (unlike embrace, crymble-ui has no GUI/non-GUI
-# fiber split). Slow specs (tag "slow", ~10 min) are skipped to keep CI fast — run the full
-# suite locally before a release.
+# fiber split). The fast run filters out the specs tagged "slow"; a slow spec runs in a job that names its file
+# without that filter (the cache-coherency gate's list, or a file run whole below). Which job runs an example is
+# therefore said in three places - its tags, these commands and the flag?() branches around it - and
+# spec/tools/ci_coverage_spec.cr (tools/ci_coverage.cr, in the fast run) fails when an example or a flag arm is
+# compiled and selected by no job here. Its reach: ci.yml's `crystal spec` lines; a job or step with an `if:` or
+# continue-on-error does not count.
 #
-# ONE EXCEPTION, added 2026-09-17: the scroll-cost budgets. They are tagged "slow" and were
-# therefore excluded, and that exclusion is exactly why they sat red for eight days after the
-# placement rule landed, without anyone noticing. They cost ~1 min, they assert COUNTERS
-# rather than timings — so they are deterministic and need only one platform — and a scroll that
-# starts repainting the whole viewport instead of its edge bands is precisely the regression CI
-# should be catching rather than a human noticing months later.
+# The files run whole, slow examples included:
+# - the scroll-cost budgets (2026-09-17). They sat red for eight days while the fast run skipped them. They assert
+#   COUNTERS, not timings - deterministic, one platform is enough.
+# - spec/platform/x87_guard_spec.cr (2026-10-24): its slow example builds the real miscompile and checks the guard
+#   reports it; and spec/tools/x87_scan_spec.cr, whose slow example is the scan's positive control: the repro built
+#   --release must hit, its debug build must not. With them, a release showcase's IR scanned by bin/crymble-x87-scan.
+# - the scorecard's plant and arm specs under their flags (the no-op plant a build of its own, the two arms one).
 
 on:
   push:
     branches: [ main, master ]
   pull_request:
-  # awesome-crystal requires periodical builds against latest stable Crystal so
-  # list entries don't silently rot. Weekly, Monday 06:00 UTC.
+  # awesome-crystal requires periodical builds so list entries don't silently rot. Weekly, Monday 06:00 UTC.
+  # The compiler is fixed (1.22.2, the local gate's and the budgets'): a weekly run against a moving `latest`
+  # failed on compiler changes, not on this repository's. Raising it is a deliberate commit.
   schedule:
     - cron: '0 6 * * 1'
+  # The scorecard's planted run (docs/perf/README.md): a plant built into the default build must turn the
+  # scorecard step red here - the proof that CI's gate gates. Run by hand: Actions -> CI -> Run workflow.
+  workflow_dispatch:
+    inputs:
+      plant:
+        description: "a scorecard plant to build in - its counters must go OVER here (none: a normal run)"
+        type: choice
+        options: [none, draw, damage, layout]
+        default: none
+      parity:
+        description: "run the instruction-count parity job: callgrind's Ir on this runner against perf/budgets.yml"
+        type: boolean
+        default: false
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    # pinned: the scorecard's budgets are taken on Ubuntu 26.04 (glibc 2.43, valgrind 3.26) - local == CI. The vendored
+    # SFML runs on it; only its audio module wants libFLAC.so.12 (26.04 has .so.14), and nothing here links audio.
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
 
       - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: latest
+          crystal: "1.22.2"
 
       - name: Install SFML 3 build + runtime libraries
         run: |
@@ -39,7 +60,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libgl1-mesa-dev libopenal1 libfreetype6 \
             libx11-6 libxrandr2 libxcursor1 libxi6 libudev1 \
-            libvorbisfile3 libflac12
+            libvorbisfile3 libpcre2-dev libyaml-dev
 
       - name: shards install
         run: shards install
@@ -57,10 +78,29 @@ jobs:
           crystal build --no-codegen --cross-compile --target wasm32-unknown-wasi -Dwithout_mt -Dwithout_main \
             examples/showcase_demo.cr
 
+      # A hang guard for the job, never a spec's verdict: no spec waits with a timeout (spec/tools/spec_clock_spec.cr), so
+      # a spec that hangs (a child that never ends) is stopped here
       - name: Specs (headless, excl. slow)
+        timeout-minutes: 60
         run: |
           source setup.sh
           crystal spec -- --tag '~slow'
+
+      # THE SCORECARD, its deterministic columns (docs/perf/README.md): the GPU ledger and the renderer's counters,
+      # gated exactly against perf/budgets.yml. The CPU columns are reported, never gated here: this runner's
+      # compiler build (install-crystal's tarball, not the snap) and CPU are not the budgets' build, and it has no
+      # perf_event (--no-cpu).
+      - name: Scorecard (ledger and renderer columns)
+        timeout-minutes: 20
+        env:
+          PLANT: ${{ github.event.inputs.plant }} # an env, never pasted into the script
+        run: |
+          source setup.sh
+          if [ -n "$PLANT" ] && [ "$PLANT" != "none" ]; then
+            tools/scorecard.sh --no-cpu --plant "$PLANT"
+          else
+            tools/scorecard.sh --no-cpu
+          fi
 
       # Deliberately NOT excluded by the ~slow filter above: see the note at the top of this file.
       # Linux only — these are counters, so a second platform buys nothing.
@@ -69,20 +109,128 @@ jobs:
           source setup.sh
           crystal spec spec/widgets/virtual_matrix_cursor_scroll_perf_spec.cr
 
+      # The scorecard's build is the same from any checkout (tools/scorecard/build.sh): two release builds of one small
+      # program from two paths must be byte-identical (tagged slow, run anyway). Linux only, as the scorecard.
+      - name: Scorecard build path (tagged slow, run anyway)
+        run: |
+          source setup.sh
+          crystal spec spec/tools/scorecard_build_path_spec.cr
+
+      # What only a measuring build reads is compiled only into one (src/core/measuring.cr): a production build - and
+      # a -Dverify_bounds one - runs none of it, a build with the measuring backend all of it (tagged slow: it builds
+      # three programs; run anyway). Linux only: the rule is a compile-time one, the same on every target.
+      - name: Measuring build arms (tagged slow, run anyway)
+        run: |
+          source setup.sh
+          crystal spec spec/tools/measuring_build_spec.cr
+
+      # The x87 guard's and the scan's files whole: their slow examples build the real miscompile (-O1, --release) -
+      # the guard must report it, the scan must hit its release build and not its debug one (the scan's positive
+      # control, through --control-source as a user finds it). Linux only; the miscompile is the same LLVM bug on every
+      # x86_64.
+      - name: x87 guard and scan against the real miscompile (tagged slow, run anyway)
+        timeout-minutes: 60 # a hang guard (the children are waited for to their end)
+        run: |
+          source setup.sh
+          crystal spec spec/platform/x87_guard_spec.cr spec/tools/x87_scan_spec.cr
+
+      # The build-time half of that guard (README, "Build note"): a release build's own LLVM IR is scanned for tail
+      # jumps into x87-returning functions; the scan's positive control is the step above. Linux only: the rule is the
+      # same on every x86_64 target; the release workflow scans each target's own IR, with its pinned compiler, on
+      # each platform it ships.
+      - name: x87 tail-jump scan of a release build
+        run: |
+          source setup.sh
+          shards build showcase_demo --release --no-debug --emit=llvm-ir
+          bin/crymble-x87-scan bin/showcase_demo bin/showcase_demo.ll
+
+      # The scorecard's plant and measuring arms (docs/perf/README.md), each spec under its flags: what the no-op
+      # plant's build changes (its types renumber the library's), and what each arm changes. `scorecard.sh --controls`
+      # runs the no-op spec too, on the budgets' compiler, where its type ids are the ones the scorecard compares.
+      - name: Scorecard plant and arm specs under their flags
+        run: |
+          source setup.sh
+          crystal spec -Dscorecard_plant_noop spec/testing/scorecard_plants_spec.cr
+          crystal spec -Dscorecard_arm_fresh_prims -Dscorecard_arm_full_layout spec/testing/scorecard_arms_spec.cr
+
+  # THE INSTRUCTION COUNT'S PARITY (docs/perf/README.md, "The gated instruction count"): the scorecard's gated
+  # cpu.instructions is callgrind's Ir, measured in a closed process with glibc's CPU-dependent choices pinned - meant to
+  # read the same on any x86-64 that runs the budgets' build, compiler and valgrind. This job is that claim's proof on a
+  # hosted runner (a VM, another CPU, no hardware counters): the budgets' compiler (the snap, as perf/budgets.yml names
+  # it), valgrind from the image's apt, every scenario under callgrind, `check` against the committed budgets. Green:
+  # every gated count identical here. Ungated: the scorecard says which part of the signature differs (compiler,
+  # callgrind / emulated CPU, window libraries, process environment). Run by hand: Actions -> CI -> Run workflow,
+  # `parity` ticked. Its results are uploaded either way (scorecard-parity).
+  scorecard-parity:
+    if: github.event_name == 'workflow_dispatch' && inputs.parity
+    runs-on: ubuntu-26.04 # the budgets' glibc (2.43) and valgrind (3.26.0), as perf/budgets.yml was taken locally
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      # The budgets' compiler: the snap (latest/stable), not install-crystal's tarball - another LLVM is another count
+      - name: Install the snap compiler and valgrind
+        run: |
+          sudo snap install crystal --classic
+          [ -e /snap/bin/shards ] || sudo snap alias crystal.shards shards
+          echo /snap/bin >> "$GITHUB_PATH"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends valgrind \
+            libgl1-mesa-dev libopenal1 libfreetype6 \
+            libx11-6 libxrandr2 libxcursor1 libxi6 libudev1 \
+            libvorbisfile3 libpcre2-dev libyaml-dev
+
+      - name: What this runner is
+        run: |
+          crystal --version
+          valgrind --version
+          ldd --version | head -1
+          grep -m1 'model name' /proc/cpuinfo
+          nproc
+          # what perf/budgets.yml was taken with - the scorecard compares the whole signature itself
+          sed -n '/^signature:/,/^scenarios:/p' perf/budgets.yml
+
+      - name: shards install
+        run: shards install
+
+      - name: Scorecard under callgrind (the gated instruction count)
+        timeout-minutes: 45
+        run: |
+          source setup.sh
+          set +e
+          tools/scorecard.sh
+          echo "scorecard exit $?" | tee temp/scorecard/exit.txt
+          grep -E 'cpu\.instructions' perf/scorecard.md
+          # the job's verdict: every gated row ok, and the instructions gated at all (not "ungated: another build")
+          ! grep -E 'OVER|UNDER|INVALID|MISSING' perf/scorecard.md &&
+            ! grep -E '\| cpu\.instructions \|.*ungated' perf/scorecard.md
+
+      - name: Upload the parity results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: scorecard-parity
+          path: |
+            perf/scorecard.md
+            temp/scorecard/results.jsonl*
+            temp/scorecard/exit.txt
+            temp/scorecard/build_default.log
+
   # Cache-coherency gate: build the matrix/ScrollView coherency specs with
   # -Dcache_validation, which re-renders each content layer from scratch and pixel-compares it
   # against the cached buffer — failing on the stale-cache ghost class. Separate
-  # job because it ~doubles render work and is incompatible with perf-counter specs.
-  # cv-coherency.sh also carries -Dverify_bounds: the viewport_cache buffer_origin
+  # job because it ~doubles render work (the validator puts every counter back, so counter specs hold here too).
+  # The cv gate also carries -Dverify_bounds: the viewport_cache buffer_origin
   # invariant (whole + always-fitting) raises at the writer + both composite seams here.
   cache-validation:
-    runs-on: ubuntu-latest
+    # pinned as the linux job: Ubuntu 26.04, the OS the work is done on (local == CI); nothing here links SFML's audio
+    runs-on: ubuntu-26.04
     steps:
       - uses: actions/checkout@v4
 
       - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: latest
+          crystal: "1.22.2"
 
       - name: Install SFML 3 build + runtime libraries
         run: |
@@ -90,15 +238,174 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             libgl1-mesa-dev libopenal1 libfreetype6 \
             libx11-6 libxrandr2 libxcursor1 libxi6 libudev1 \
-            libvorbisfile3 libflac12
+            libvorbisfile3 libpcre2-dev libyaml-dev
 
       - name: shards install
         run: shards install
 
       - name: Cache-coherency gate (dual renderer)
+        # The cache-coherency spec list (docs/RENDERING_PIPELINES.md, "The Cache-Coherency Gate"); it lives here only.
         run: |
           source setup.sh
-          ./tools/cv-coherency.sh
+          crystal spec -Dcache_validation -Dverify_bounds \
+            spec/rendering/cache_validation_spec.cr \
+            spec/rendering/cache_validation_widen_spec.cr \
+            spec/rendering/cv_non_matrix_oracle_spec.cr \
+            spec/rendering/cv_untracked_oracle_spec.cr \
+            spec/rendering/cv_frame_clock_spec.cr \
+            spec/rendering/panel_damage_cv_spec.cr \
+            spec/rendering/panel_damage_repaint_spec.cr \
+            spec/rendering/panel_content_change_spec.cr \
+            spec/rendering/panel_damage_guards_spec.cr \
+            spec/rendering/panel_drag_performance_spec.cr \
+            spec/rendering/hidden_layer_reveal_spec.cr \
+            spec/rendering/cheap_rebuild_staleness_spec.cr \
+            spec/input/focus_scope_spec.cr \
+            spec/widgets/popup_spec.cr \
+            spec/widgets/popup_dsl_close_spec.cr \
+            spec/rendering/popup_fitted_damage_spec.cr \
+            spec/widgets/menu_interaction_spec.cr \
+            spec/widgets/menubar_spec.cr \
+            spec/rendering/menubar_text_during_resize_spec.cr \
+            spec/widgets/statusbar_spec.cr \
+            spec/widgets/maximize_statusbar_spec.cr \
+            spec/widgets/layer_box_content_spec.cr \
+            spec/rendering/drop_highlight_placement_spec.cr \
+            spec/rendering/drag_scaling_spec.cr \
+            spec/widgets/text_clip_spec.cr \
+            spec/widgets/text_clip_siblings_spec.cr \
+            spec/rendering/scroll_view_resize_cv_spec.cr \
+            spec/rendering/image_shrink_ghost_cv_spec.cr \
+            spec/rendering/repaint_under_parent_cv_spec.cr \
+            spec/rendering/unpaintable_geometry_spec.cr \
+            spec/rendering/copy_within_spec.cr \
+            spec/rendering/scroll_view_damage_spec.cr \
+            spec/rendering/scroll_view_damage_inputs_spec.cr \
+            spec/rendering/scroll_view_damage_guards_spec.cr \
+            spec/rendering/scroll_view_damage_cv_spec.cr \
+            spec/widgets/combo_box_popup_spec.cr \
+            spec/rendering/scroll_shift_stale_background_spec.cr \
+            spec/rendering/scrolled_layer_space_spec.cr \
+            spec/rendering/flush_changes_composite_spec.cr \
+            spec/widgets/virtual_matrix/layer_owning_cell_spec.cr \
+            spec/widgets/virtual_matrix_rendering_spec.cr \
+            spec/widgets/virtual_matrix_black_rows_spec.cr \
+            spec/widgets/virtual_matrix_sticky_ghosting_spec.cr \
+            spec/widgets/virtual_matrix_blit_shift_spec.cr \
+            spec/widgets/virtual_matrix_scrollbar_sync_spec.cr \
+            spec/widgets/virtual_matrix_sticky_scroll_sync_spec.cr \
+            spec/widgets/virtual_matrix_hscroll_drag_desync_spec.cr \
+            spec/widgets/virtual_matrix_ruler_scroll_spec.cr \
+            spec/widgets/virtual_matrix_content_offset_spec.cr \
+            spec/widgets/virtual_matrix_row_gap_spec.cr \
+            spec/widgets/virtual_matrix_reconcile_adapter_contract_spec.cr \
+            spec/widgets/virtual_matrix_sticky_row_hscroll_spec.cr \
+            spec/widgets/virtual_matrix_tab_roundrobin_spec.cr \
+            spec/widgets/virtual_matrix_text_input_spec.cr \
+            spec/widgets/virtual_matrix/scroll_render_spec.cr \
+            spec/widgets/virtual_matrix/cursor_spec.cr \
+            spec/widgets/virtual_matrix/cursor_overlay_spec.cr \
+            spec/widgets/virtual_matrix/sticky_snap_spec.cr \
+            spec/widgets/virtual_matrix/tutorial22_bugs_spec.cr \
+            spec/widgets/virtual_matrix/tab_wraparound_ghost_spec.cr \
+            spec/widgets/virtual_matrix/offbuffer_skip_probe_spec.cr \
+            spec/rendering/matrix_viewport_stale_after_reexpand_spec.cr \
+            spec/rendering/matrix_direct_render_spec.cr \
+            spec/rendering/theme_recolor_cached_cell_spec.cr \
+            spec/bugs/col_resize_ruler_static_spec.cr \
+            spec/core/backend_release_on_drop_spec.cr \
+            spec/core/layer_hosted_backend_release_spec.cr \
+            spec/core/discarded_generation_teardown_spec.cr \
+            spec/core/one_list_spec.cr \
+            spec/rendering/graceful_degradation_spec.cr \
+            spec/widgets/virtual_matrix/matrix_damage_spec.cr \
+            spec/widgets/virtual_matrix/matrix_damage_flush_spec.cr \
+            spec/widgets/virtual_matrix/matrix_damage_resize_spec.cr \
+            spec/widgets/virtual_matrix/live_grow_resize_spec.cr \
+            spec/widgets/virtual_matrix/matrix_damage_edges_spec.cr \
+            spec/widgets/virtual_matrix/matrix_damage_guards_spec.cr \
+            spec/widgets/virtual_matrix/matrix_damage_cv_spec.cr \
+            spec/widgets/virtual_matrix/band_damage_spec.cr \
+            spec/widgets/virtual_matrix/band_damage_rulers_spec.cr \
+            spec/widgets/virtual_matrix/band_damage_scenarios_spec.cr \
+            spec/widgets/virtual_matrix/band_damage_guards_spec.cr \
+            spec/widgets/virtual_matrix/band_damage_cv_spec.cr \
+            spec/widgets/virtual_matrix/band_damage_widgets_spec.cr \
+            spec/widgets/virtual_matrix/overlay_damage_spec.cr \
+            spec/widgets/virtual_matrix/overlay_time_spec.cr \
+            spec/rendering/scrollbar_damage_spec.cr \
+            spec/rendering/sibling_overlap_guard_spec.cr \
+            spec/rendering/panel_resize_reflow_spec.cr \
+            spec/rendering/panel_resize_ghost_spec.cr \
+            spec/layout/subtree_relaxation_skip_spec.cr \
+            spec/layout/vstack_spec.cr \
+            spec/layout/hstack_spec.cr \
+            spec/layout/flow_spec.cr \
+            spec/widgets/fitted_cv_spec.cr \
+            spec/widgets/virtual_matrix/compound_scroll_spec.cr \
+            spec/widgets/virtual_matrix/compound_shifted_visibility_spec.cr \
+            spec/widgets/virtual_matrix/header_resize_bugs_spec.cr \
+            spec/widgets/virtual_matrix/merged_header_scroll_repro_spec.cr \
+            spec/widgets/virtual_matrix/scroll_roundtrip_pixel_spec.cr \
+            spec/widgets/virtual_matrix/vacated_cell_clear_spec.cr \
+            spec/widgets/virtual_matrix_fractional_bounds_spec.cr \
+            spec/widgets/virtual_matrix_reconfig_spec.cr \
+            spec/widgets/virtual_matrix_resize_spec.cr \
+            spec/widgets/virtual_matrix_ruler_spec.cr \
+            spec/widgets/virtual_matrix_zoom_reconcile_spec.cr \
+            spec/widgets/virtual_matrix_zoom_spec.cr \
+            spec/widgets/virtual_matrix/one_line_hold_spec.cr \
+            spec/widgets/virtual_matrix/placement_invariants_spec.cr \
+            spec/widgets/virtual_matrix/ink_tie_spec.cr \
+            spec/widgets/virtual_matrix/ink_derived_spec.cr \
+            spec/bugs/history_matrix_shrink_no_heal_spec.cr \
+            spec/core/theme_switch_widget_spec.cr \
+            spec/core/unreachable_backend_census_spec.cr \
+            spec/rendering/button_zoom_pixel_spec.cr \
+            spec/rendering/clear_rev_spec.cr \
+            spec/rendering/composite_order_spec.cr \
+            spec/rendering/layer_discovery_spec.cr \
+            spec/rendering/render_trigger_backstop_off_spec.cr \
+            spec/widgets/virtual_matrix/adapter_spec.cr \
+            spec/widgets/virtual_matrix/auto_size_ruler_spec.cr \
+            spec/widgets/virtual_matrix/auto_size_spec.cr \
+            spec/widgets/virtual_matrix/basic_grid_spec.cr \
+            spec/widgets/virtual_matrix_bounds_grow_cells_spec.cr \
+            spec/widgets/virtual_matrix/caret_leaves_with_editor_spec.cr \
+            spec/widgets/virtual_matrix_cell_drag_spec.cr \
+            spec/widgets/virtual_matrix_cluster_header_autosize_spec.cr \
+            spec/widgets/virtual_matrix/column_ruler_x_spec.cr \
+            spec/widgets/virtual_matrix/compound_edge_symmetry_spec.cr \
+            spec/widgets/virtual_matrix/compound_enters_at_content_speed_spec.cr \
+            spec/widgets/virtual_matrix/compound_label_visibility_spec.cr \
+            spec/widgets/virtual_matrix/compound_scroll_out_spec.cr \
+            spec/widgets/virtual_matrix_custom_size_mismatch_spec.cr \
+            spec/widgets/virtual_matrix/drag_highlight_spec.cr \
+            spec/widgets/virtual_matrix/ink_stays_in_band_spec.cr \
+            spec/widgets/virtual_matrix_pinned_autosize_spec.cr \
+            spec/widgets/virtual_matrix/pinned_clone_spec.cr \
+            spec/widgets/virtual_matrix/placement_boxes_spec.cr \
+            spec/widgets/virtual_matrix/placement_sweep_spec.cr \
+            spec/widgets/virtual_matrix/reported_shape_spec.cr \
+            spec/widgets/virtual_matrix/ruler_cursor_nav_spec.cr \
+            spec/widgets/virtual_matrix/ruler_label_visibility_spec.cr \
+            spec/widgets/virtual_matrix/ruler_render_harness_spec.cr \
+            spec/widgets/virtual_matrix/scroll_space_matrix_spec.cr \
+            spec/widgets/virtual_matrix/scrollview_refactor_spec.cr \
+            spec/widgets/virtual_matrix_shrink_grow_spec.cr \
+            spec/widgets/virtual_matrix/snap_to_cursor_spec.cr \
+            spec/widgets/virtual_matrix/span_resize_spec.cr \
+            spec/widgets/virtual_matrix/sticky_cell_window_space_spec.cr \
+            spec/widgets/virtual_matrix_sticky_col_region_key_spec.cr \
+            spec/widgets/virtual_matrix_sticky_edit_spec.cr \
+            spec/widgets/virtual_matrix/sticky_hit_test_spec.cr \
+            spec/widgets/virtual_matrix/sticky_ink_band_spec.cr \
+            spec/widgets/virtual_matrix_sticky_jump_clear_spec.cr \
+            spec/widgets/virtual_matrix/sticky_nested_widget_repaint_spec.cr \
+            spec/widgets/virtual_matrix/sticky_positioning_spec.cr \
+            spec/widgets/virtual_matrix/tall_row_visibility_spec.cr \
+            spec/widgets/virtual_matrix/variable_sizes_spec.cr \
+            spec/widgets/window_panel_close_reveal_spec.cr
 
   windows:
     runs-on: windows-latest
@@ -107,7 +414,7 @@ jobs:
 
       - uses: crystal-lang/install-crystal@v1
         with:
-          crystal: latest
+          crystal: "1.22.2"
 
       - uses: ilammy/msvc-dev-cmd@v1
 
@@ -129,5 +436,6 @@ jobs:
         run: shards build showcase_demo
 
       - name: Specs (headless, excl. slow)
+        timeout-minutes: 90 # a hang guard, never a spec's verdict (as the Linux job's)
         shell: bash
         run: crystal spec -- --tag '~slow'

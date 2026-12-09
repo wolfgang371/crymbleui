@@ -42,16 +42,22 @@ finding the widget by position:
 
 1. close the popups a click at the widget's centre would close (`App#dismiss_popups`) - for
    `drag_cell`, at the cell it presses;
-2. give the widget the keyboard when a press would (`takes_focus_on_click?`: a TextInput, a Button or
-   Checkbox unless `focus_on_click = false`);
+2. give the widget the keyboard when a press would (`App#focus_on_press`: `takes_focus_on_click?` - a TextInput, a
+   Button or Checkbox unless `focus_on_click = false` - and no reveal, as a press reveals nothing); an act that PUTS
+   the keyboard (`type(id)`, `press(on:)`, a cell act) focuses there instead, with a reveal (a programmatic focus);
 3. close open menus unless the widget is inside an overlay surface (`App#dismiss_menus`);
 4. bring the containing panel to front - which hands it the keyboard unless the keyboard is already
    inside (step 2 put it there for a focusable widget);
 5. call the handler (`trigger_click`, `trigger_right_click`, `DragManager#drag_onto`, typing);
 6. settle - render until nothing changes (a requested rebuild is applied by the first frame).
 
-`focus_cell` and `cell_text` reveal a cell through the same act, so the grid's panel comes to the front
-too.
+`focus_cell` reveals a cell through the same act (the grid revealed in its views, the cell in the grid), so the
+grid's panel comes to the front too.
+
+**Acts and reads.** Only an act (click, drag, hover, type, press, wheel, a cell act) changes or reveals what the
+screen shows. A read (`text`, `enabled?`, `checked?`, `cursor`, `cell_text`, `can_drop?`, `focused_id`) changes
+nothing and reveals nothing: it answers for the screen as it is - a frame the app requested is not drawn by a read
+(`settle` first), a widget a collapsed section hides drags nothing, a cell out of view is not read.
 
 The Driver's lookup covers what a user can see: the window's tree, then its overlays (popups,
 context menus). The app's own lookups (`App#find`, `Widget#find_by_id`, `find_all`) stay tree-only on
@@ -88,14 +94,14 @@ to a subtree.
 | `right_click(id)` | raises when no handler sits at or above the widget |
 | `drag(id, onto: id)` | the Draggable and the DropTarget at or ABOVE each id, as real input finds a draggable from the widget under the mouse; the drop lands at the target's centre; raises with the reason when refused ("\"shut\" is not shown") |
 | `can_drop?(id, onto: id)` | whether that drag would land - for asserting a refusal |
-| `type(id, text)` | raises unless the widget can take focus, and for a widget inside a grid (the grid keeps the focus and hands keys to its cursor cell: `focus_cell`); focuses it, then types as SFML delivers typing |
-| `type(text)` | to whatever holds the keyboard - where the app put it (a click, a dialog opening), never the Driver; raises when nothing holds it. `type(id, text)`, `press(on:)` and `focus_cell` PUT the keyboard there: for a spec about that widget. A spec about where the app leaves the keyboard - "click the cell, type" - clicks (`click`, `click_cell`), then `type(text)` |
+| `type(id, text)` | raises unless the widget can take focus (a disabled one never takes the keyboard: "is disabled"), and for a widget inside a grid (the grid keeps the focus and hands keys to its cursor cell: `focus_cell`); focuses it, then types as SFML delivers typing |
+| `type(text)` | to whatever holds the keyboard - where the app put it (a click, a dialog opening), never the Driver; raises when nothing holds it, or when its holder is disabled (it hears nothing). `type(id, text)`, `press(on:)` and `focus_cell` PUT the keyboard there: for a spec about that widget. A spec about where the app leaves the keyboard - "click the cell, type" - clicks (`click`, `click_cell`), then `type(text)` |
 | `press(chord, on: id?)` | `"Enter"`, `"Escape"`, `"Ctrl+S"`, `"Ctrl+Shift+Z"`; `on:` focuses first, refused as for `type`; without it, to whatever holds the keyboard |
 | `keys(events)` | raw events built with `Testing::Keys`, when `type`/`press` cannot say it |
 | `hover(id)` | the app's real hover path at the widget's centre |
-| `press_title(panel_id)` | a real press and release on a WindowPanel's title bar: the panel comes to the front and takes the keyboard. The point is a spot of the bar clear of the resize bands and both buttons where the press reaches the bar, the one farthest from this panel's previous press - two presses never make the double-click that maximizes it. Raises when the whole bar is covered |
+| `press_title(panel_id)` | a real press and release on a WindowPanel's title bar: the panel comes to the front and takes the keyboard. The point is a spot of the bar clear of the resize bands and both buttons where the press reaches the bar. Two presses are two presses, never the double-click that maximizes it (the clock steps before each press: see below); `double_click_title(panel_id)` is that double-click (raises when the panel did not toggle). Raises when the whole bar is covered |
 | `close_panel(panel_id)` | a real press on a WindowPanel's close button; raises when it is covered or the panel is not closeable |
-| `advance(seconds)` | lets time pass for the app's timers (accumulates; never behind the real clock) - including those its `on_start` started, which the first frame runs |
+| `advance(seconds)` | moves `CrymbleUI::Clock` (in a spec build held at one instant from the first read on, every example starting there; outside one, held from the first advance or press on: real time does not move it) and runs the app's timers that come due - including those its `on_start` started, which the first frame runs. The double-click checks read the same clock; a spec moves it only by `Clock.advance` (or this) |
 
 `press` takes SFML's key names (`SF::Keyboard::Key`): `Enter`, `Escape`, `Tab`, `Space`,
 `Backspace`, `Delete`, `Insert`, `Home`, `End`, `PageUp`, `PageDown`, `Left`, `Right`, `Up`, `Down`,
@@ -103,18 +109,32 @@ to a subtree.
 
 **Grids and file browsers** (VirtualMatrix): `focus_cell(matrix_id, row, col)` focuses the matrix
 on a cell and brings it into view - an off-screen cell has no widget until the matrix materializes
-it. `cell_text(matrix_id, row, col)` is what the cell DISPLAYS, not the stored value (a stored 42.0
-may display as "42"); it moves the cursor there. `select_file(matrix_id, name)` and
+it; `focus_cell` and every click on a cell raise on a disabled matrix (it never takes the keyboard nor acts), as
+`click` does - reads (`cell_text`) and right-clicks do not, on the cells the grid shows (a disabled or hidden grid
+brings no cell into view: one out of view raises, naming why). `cell_text(matrix_id, row, col)` is what the cell DISPLAYS, not the stored value (a stored 42.0
+may display as "42") - a cell the matrix shows now: it moves nothing, and raises for a cell out of view
+(`focus_cell` brings one in). `select_file(matrix_id, name)` and
 `open_file(matrix_id, name)` click a DirBrowser row once or twice, by file name, as `click_cell` does; a path
 `"sub/x.emb"` opens each directory on the way. The browser acts on a second click whenever it comes, so
-`open_file`'s second click is not refused as a double-click. `cursor(matrix_id)` reads the cursor cell and moves
-nothing.
+`open_file`'s second click is a double-click as a user's, accepted whether the grid counts it or not.
+`cursor(matrix_id)` reads the cursor cell and moves nothing.
+
+**Separate acts are separate in time.** Before each press of its own - `click`, `press_title`, `close_panel`,
+`click_cell`, `right_click_cell`, `drag_cell` - the Driver moves `CrymbleUI::Clock` past the double-click time (the
+largest of the library's: WindowPanel's, TextInput's and a grid's default; a grid's own `double_click_interval` when
+larger), so no two acts make a double-click by how fast a spec ran. Only `double_click_title` and
+`double_click_cell` press twice within it. In a spec build the clock is held from its first read on, every example starting at one instant;
+outside one, from the first press on. Each such press counts as
+time passing for timers too: one due within the step (a 500 ms debounce after 301 ms of presses) fires at the next
+`advance` - a spec counting on a timer NOT having fired advances less, or presses none in between.
 
 `click_cell(matrix_id, row, col)` clicks one cell as the mouse does. It brings the cell into view, then
 presses and releases through the grid's own handlers with frames between. The release over the grid
 then clicks the cell's widget, so a checkbox cell toggles. Its limits:
 - A merged cell is clicked by its top-left.
-- A second click on the same cell straight after the first is a double-click and is refused (see below).
+- A second click on the same cell is a second click, never a double-click; `double_click_cell(matrix_id, row, col)`
+  is that double-click (it activates the cell, and raises when the grid would not count the second press - a
+  double-click time of 0; a rebuild between them keeps the first click, as for a user).
 
 `right_click_cell(matrix_id, row, col)` right-clicks one cell the same way: the grid puts its cursor there and
 hands the press to the right-click handler at or above it (a host's cell menu), at the press point in window
@@ -140,11 +160,8 @@ Two refusals are limits of this act, not app behaviour:
 
 - **The same cell as source and target.** A user can drag out of a cell and back; this act has one
   point per cell, so a press and release that close is a click.
-- **A second `drag_cell` from the same cell straight after the first.** That is a double-click: the
-  grid times clicks with the real clock, which `advance` cannot move. Drag another cell, or set the
-  grid's `double_click_interval` shorter.
 
-**Reads.** `text(id)` - a Text's text, a Button's or a Checkbox's label, a TextInput's value, a StatusBar's text, a ComboBox's selected value;
+**Reads.** `text(id)` - a Text's text, a Button's or a Checkbox's label, a TextInput's value, a StatusBar's text, a combo box's shown value (the string its closed box paints at its width, without the "»": a ComboBox's selected value, a MultiComboBox's summary as fitted);
 any other widget answers its Text descendants' texts joined with a space, in tree order.
 `enabled?(id)`, `checked?(id)` (Checkbox, MenuItem), `focused_id`.
 
@@ -160,9 +177,66 @@ arriving together, a script typing. Build the events with `Testing::Keys` (`type
 `press_at`, `move_to`, ...). `TestRenderer#key_down` renders after every key and so cannot show a
 batch. The Driver's acts are not affected: they trigger handlers by id, not through this path.
 
-Nothing releases an app a spec is done with: its widgets stay registered with the global zoom and theme
-Sources, and a grid's layer-hosted overlays hold the grid, so a suite's memory grows with every app it
-builds. Arm `TestRenderer.rendered_apps = [] of App` once, and call `TestRenderer.release_rendered_apps`
-at the top of `Spec.before_each` (after clearing focus, before `Layer.clear_registry`): every app a
-TestRenderer rendered - the Driver's too - is released the way a rebuild releases a discarded tree. An
-app, and its renderer, must then not outlive its example. crymble-ui's own `spec/spec_helper.cr` does.
+A spec build's clock needs no hook: `CrymbleUI::Clock` is held at one instant (`Clock::SPEC_EPOCH`) whenever the spec
+runner is compiled in, whatever loads first, and every example starts there again - time in a spec passes only by
+`Clock.advance`, so no verdict depends on how much real time passed between two lines, not even at load or in a hook.
+So a program that loads Spec is a spec program, without exception: it runs examples, and its time moves only when an
+example moves it. A program that runs on its own - an autotest, a tool, a fixture that is no spec - must not load
+Spec (no `require "spec"`, no spec_helper): its clock would never move, and its timers would never fire.
+An app's spec_helper requires crymble-ui's three shared spec hooks, as crymble-ui's and core's do:
+`crymble-ui/testing/x87_spec_hooks` (an example that leaves an unanswered x87 fault fails the run),
+`crymble-ui/testing/surface_census_spec_hooks` (every surface an example makes is held or released) and
+`crymble-ui/testing/app_release_spec_hooks` (every app a TestRenderer rendered - the Driver's too - is released before
+the next example, the way a rebuild releases a discarded tree: kept, its widgets stay dependents of the global zoom
+and theme Sources and its layers registered, and the suite's memory grows with every app it builds). The release hook
+registers its before_each where it is required: above a before_each that clears the layer registry.
+It requires `crymble-ui/testing/stalled_clock` too (`-Dstalled_clock`: every real-clock read finds 10 s passed, a
+run by hand that turns a verdict on real time red; nothing without the flag), and its own spec code is held to the
+spec clock tripwire: `SpecClock.findings_in(its root)` (tools/spec_clock.cr), and the files only its specs compile
+(`SpecClock.reached` from its specs minus from its shard.yml targets) all among those it reads - core's
+spec/spec_clock_spec.cr. An app, and its
+renderer, must not outlive its example. A release that raises fails ONE example - the next one, whose before_each
+ran it ("releasing the previous example's app: ..."): the apps leave the list before they are released, every app
+and every step of each is released, and the first failure is raised after. It cannot be reported on the example that
+rendered the app: Crystal's runner reports a raise from a before_each or the example only (an after_each runs in the
+example's `ensure`, an around_each wraps it - a raise from either escapes the report).
+
+A spec that runs its own binary again - a child example started with `-e`, under setarch or callgrind, or a copy of
+the image - starts `CrymbleUI::Testing.own_executable` (`src/testing/own_executable.cr`), never a path:
+`crystal spec` writes every spec binary to one shared path (the snap's pinned cache, or `~/.cache/crystal`) and
+deletes it when its run ends, so another run on the machine deletes or replaces the file under a running spec. On
+Linux the helper names the process's own open image (`/proc/<pid>/fd/<n>`, opened from `/proc/self/exe` as the
+program starts - under valgrind too, where `/proc/<pid>/exe` is valgrind's tool), which a child runs whatever became
+of the file; elsewhere the path it was started from (a running Windows exe cannot be deleted or renamed over). The
+tripwire in `spec/testing/own_executable_spec.cr` keeps spec code (spec/, src/testing/, tools/) from naming its
+executable any other way.
+
+## Which CI job runs a spec
+
+The fast run (`crystal spec -- --tag '~slow'`, Linux and Windows) leaves out every example tagged `slow`; the
+cache-coherency gate runs its list of files under `-Dcache_validation -Dverify_bounds`, slow examples included; a few
+files run whole in steps of their own (.github/workflows/ci.yml). So an example's job follows from three things: its
+tags, those commands, and the `flag?()` branches around it - and a combination no job takes runs nowhere while every
+suite stays green. `spec/tools/ci_coverage_spec.cr` (tools/ci_coverage.cr) reads all three, the jobs from ci.yml
+itself, and fails naming each example or flag arm no job compiles and selects. When it names one: put the file on the
+job's list, run it in a step, drop a tag that no longer measures cost, or delete the branch no build needs.
+It refuses what it cannot read (a CI command of another shape, a condition term it cannot judge) rather than guess.
+Its reach is "compiled and selected": an example that calls `pending!` at run time on every runner is beyond it.
+An arm for a platform no runner builds (macOS, which is not supported) is a hole like any other: test a platform's
+behaviour as a value every runner passes (as `Shortcut::MAC` is), not behind a target flag.
+
+## Mutation triage (retired)
+
+Whether a spec goes red when the code it guards breaks was once measured by a mutation triage tool (break the
+code one mutant at a time, rebuild, record which examples go red). It is retired from the tree and kept at the tag
+`spec-triage-final`; its method, batches and verdicts stay in docs/plans/ (the spec-triage plan and its batch
+files, which name the tool's paths as they are at the tag). To run it again, create a worktree at the tag and start from a fresh baseline in a new evidence
+directory: the source has moved under every frozen verdict.
+
+Its cheapest lint lives on in the fast suite: **every example asserts**. `spec/tools/spec_assertions_spec.cr`
+(tools/spec_assertions.cr) reads the spec code with the shared reader and fails on an example whose block holds no
+call that asserts - `should` / `should_not`, an `assert_*` / `expect_*` check, `fail`, a `raise` in the example, or a
+spec-side helper (or local proc) that holds one, derived by name. A "does nothing" example asserts the nothing it
+claims: the state that stays, the callback not called, the counter that does not move. The rule asks only whether an
+assertion is there, not whether every path reaches it: an environment gate (a child-process arm, a hardware
+`pending!`) is legitimate. It refuses a file it cannot read.

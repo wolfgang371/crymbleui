@@ -67,30 +67,7 @@ module CrymbleUI
       @on_drop_handler.try(&.call(data, to_window(position)))
     end
 
-    # Measure: delegate to single child
-    def measure(constraints : BoxConstraints) : Size
-      return Size.new(0.0, 0.0) if @children.empty?
-      @children.first.measure(constraints)
-    end
-
-    # Passthrough: min is the wrapped child's min.
-    def min_intrinsic_height(width : Float64) : Float64
-      return 0.0 if @children.empty?
-      @children.first.min_intrinsic_height(width)
-    end
-
-    # Passthrough on the width axis too — the width dual.
-    def min_intrinsic_width(height : Float64) : Float64
-      return 0.0 if @children.empty?
-      @children.first.min_intrinsic_width(height)
-    end
-
-    # Layout: position child at (0,0)
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      @bounds = Rect.new(position, size)
-      @children.first?.try { |child| child.layout(constraints, Vec2.new(0.0, 0.0)) }
-    end
+    include PassThrough # its size and its floors are its child's
 
     # Draw background only - hover highlight is handled by overlay layer
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)

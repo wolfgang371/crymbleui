@@ -1,4 +1,5 @@
 require "../spec_helper"
+require "../../src/testing/perf_counters"
 
 describe CrymbleUI::Vec2 do
     describe ".new" do
@@ -237,20 +238,9 @@ describe CrymbleUI::Color do
         end
     end
 
-    describe ".from_floats" do
-        it "creates color from normalized values" do
-            c = CrymbleUI::Color.from_floats(1.0, 0.5, 0.0)
-            c.r.should eq(255)
-            c.g.should eq(127)
-            c.b.should eq(0)
-        end
-    end
-
     describe "common colors" do
         it "provides predefined colors" do
-            CrymbleUI::Color.black.should eq(CrymbleUI::Color.new(0, 0, 0))
             CrymbleUI::Color.white.should eq(CrymbleUI::Color.new(255, 255, 255))
-            CrymbleUI::Color.red.should eq(CrymbleUI::Color.new(255, 0, 0))
         end
     end
 
@@ -366,16 +356,6 @@ describe CrymbleUI::Color do
         end
     end
 
-    describe "#lighten" do
-        it "increases brightness" do
-            c = CrymbleUI::Color.new(100, 100, 100, 255)
-            lighter = c.lighten(0.2)
-            lighter.r.should be > c.r
-            lighter.g.should be > c.g
-            lighter.b.should be > c.b
-        end
-    end
-
     describe "#darken" do
         it "decreases brightness" do
             c = CrymbleUI::Color.new(150, 150, 150, 255)
@@ -383,35 +363,6 @@ describe CrymbleUI::Color do
             darker.r.should be < c.r
             darker.g.should be < c.g
             darker.b.should be < c.b
-        end
-    end
-
-    describe "#saturate" do
-        it "increases saturation" do
-            c = CrymbleUI::Color.new(150, 100, 100, 255)
-            saturated = c.saturate(0.2)
-            hsv1 = c.to_hsv
-            hsv2 = saturated.to_hsv
-            hsv2[:s].should be > hsv1[:s]
-        end
-    end
-
-    describe "#desaturate" do
-        it "decreases saturation" do
-            c = CrymbleUI::Color.new(150, 100, 100, 255)
-            desaturated = c.desaturate(0.2)
-            hsv1 = c.to_hsv
-            hsv2 = desaturated.to_hsv
-            hsv2[:s].should be < hsv1[:s]
-        end
-    end
-
-    describe "#rotate_hue" do
-        it "rotates hue by degrees" do
-            c = CrymbleUI::Color.new(255, 0, 0, 255)  # Red (hue 0)
-            rotated = c.rotate_hue(120.0)  # Should become green
-            hsv = rotated.to_hsv
-            hsv[:h].should be_close(120.0, 0.1)
         end
     end
 end
@@ -494,4 +445,26 @@ describe CrymbleUI::BoxConstraints do
             c.is_bounded?.should be_false
         end
     end
+end
+
+# A constraint's clamps are on every measure and layout: they allocate nothing (two-element arrays made 256 B a
+# `constrain`). The bytes are this thread's own (PerfCounters' gc_bytes).
+describe "BoxConstraints' clamps" do
+  it "allocate nothing" do
+    CrymbleUI.on_gui_thread do
+      c = CrymbleUI::BoxConstraints.new(min_width: 10.0, max_width: 200.0, min_height: 5.0, max_height: Float64::INFINITY)
+      size = CrymbleUI::Size.new(300.0, 2.0)
+      c.constrain(size).should eq(CrymbleUI::Size.new(200.0, 5.0)) # instrument: both clamps bite
+      counters = CrymbleUI::Testing::PerfCounters.open
+      bytes = counters.measure do
+        1000.times do
+          c.constrain(size)
+          c.enforce(c)
+          c.tighten(width: 50.0, height: 3.0)
+        end
+      end.gc_bytes
+      counters.close
+      bytes.should eq(0)
+    end
+  end
 end

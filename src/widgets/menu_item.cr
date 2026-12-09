@@ -2,7 +2,7 @@ require "../core/widget"
 require "../core/types"
 require "../core/font_scalable"
 require "../dsl/primitive_builder"
-require "../input/shortcut_format"
+require "../input/shortcut"
 
 module CrymbleUI
     # MenuItem widget - item in a dropdown menu
@@ -31,11 +31,6 @@ module CrymbleUI
             font_size * 1.15
         end
 
-        # Dynamic checkmark size
-        def checkmark_size : Float64
-            font_size * 0.85
-        end
-
         # Dynamic checkmark line thickness
         def checkmark_line_thickness : Float64
             font_size * 0.2
@@ -52,10 +47,15 @@ module CrymbleUI
         # Raw shortcut string (e.g., "^S", "Ctrl+N") — reactive so it re-renders on change
         reactive_property shortcut : String? = nil
 
+        def shortcut=(value : String?) : Nil
+            previous_def
+            shortcut_changed # it registers the shortcut it now shows (Widget#shortcut)
+        end
+
         # Platform-specific display string (e.g., "Ctrl+S" on Linux, "Cmd+S" on Mac) —
         # derived live from the raw shortcut
         def shortcut_display : String?
-            ShortcutFormat.to_display(shortcut)
+            Shortcut.to_display(shortcut)
         end
 
         # Checkable state. `checked` (Bool) is the back-compat on/off; `check_state`
@@ -83,8 +83,7 @@ module CrymbleUI
         theme_property text_color, menu_item_text
         theme_property shortcut_color, menu_item_shortcut
         theme_property hover_color, menu_item_hover
-        reactive_property padding : Float64, layout: true
-        reactive_property min_width : Float64, layout: true
+        reactive_property padding : Float64
 
         # Hover state
         reactive_property hovered : Bool = false
@@ -92,14 +91,14 @@ module CrymbleUI
         # Click callback
         @on_click : Proc(Nil)?
 
-        # Setter for click action (allows setting action without shortcut registration).
-        # Used by the embrace consumer (zoom/maximize menu items) — a public API, not dead.
+        # Setter for the click action of an item built without a block (the shortcut it shows clicks it all the same:
+        # ShortcutManager). Used by the embrace consumer (zoom/maximize menu items).
         def on_click_action=(callback : Proc(Nil))
             @on_click = callback
         end
 
         # Maximum label width among sibling items (for shortcut alignment)
-        reactive_property max_label_width : Float64 = 0.0, layout: true
+        reactive_property max_label_width : Float64 = 0.0
 
         def initialize(
             label : String,
@@ -114,24 +113,11 @@ module CrymbleUI
             shortcut_color : Color? = nil,
             hover_color : Color? = nil,
             padding : Float64 = 8.0,
-            min_width : Float64 = 150.0,
             &block : -> Nil
         )
-            @label_text = Source(String).new(label)
-            @checked = Source(Bool).new(checked || false)
-            @check_state = Source(CheckState).new(check_state || CheckState::Unchecked)
-            @padding = Source(Float64).new(padding)
-            @min_width = Source(Float64).new(min_width)
-            @font_scale.set(font_scale)
-            super(id: id)
-            @text_color = text_color
-            @shortcut_color = shortcut_color
-            @hover_color = hover_color
-            @shortcut = Source(String?).new(shortcut)
+            initialize(label, shortcut, checked, checkable, check_state, tristate, id, font_scale, text_color,
+                shortcut_color, hover_color, padding)
             @on_click = block
-            @tristate = tristate
-            # Checkable if explicitly so, or if any check state / tristate was given.
-            @checkable = (checked.nil? && check_state.nil? && !tristate) ? checkable : true
         end
 
         # Constructor without block (for items that just toggle checked state)
@@ -147,21 +133,18 @@ module CrymbleUI
             text_color : Color? = nil,
             shortcut_color : Color? = nil,
             hover_color : Color? = nil,
-            padding : Float64 = 8.0,
-            min_width : Float64 = 150.0
+            padding : Float64 = 8.0
         )
             @label_text = Source(String).new(label)
             @checked = Source(Bool).new(checked || false)
             @check_state = Source(CheckState).new(check_state || CheckState::Unchecked)
             @padding = Source(Float64).new(padding)
-            @min_width = Source(Float64).new(min_width)
             @font_scale.set(font_scale)
             super(id: id)
             @text_color = text_color
             @shortcut_color = shortcut_color
             @hover_color = hover_color
             @shortcut = Source(String?).new(shortcut)
-            @on_click = nil
             @tristate = tristate
             # Checkable if explicitly so, or if any check state / tristate was given.
             @checkable = (checked.nil? && check_state.nil? && !tristate) ? checkable : true
@@ -178,15 +161,15 @@ module CrymbleUI
         end
 
         # Measure menu item size
-        def measure(constraints : BoxConstraints) : Size
+        def perform_measure(constraints : BoxConstraints) : Size
             # Width: check icon + label + minimum spacing + shortcut + padding
             check_width = check_icon_width
 
             # Use proper text measurement
             label_width = measure_text(label_text, font_size).width
 
-            # Use max_label_width for alignment when set (ensures popup is wide enough for aligned shortcuts)
-            effective_label_width = max_label_width > 0.0 ? max_label_width : label_width
+            # The dropdown's label column when wider (its shortcuts line up), never less than its own label
+            effective_label_width = {max_label_width, label_width}.max
 
             # Minimum space between label and shortcut
             min_spacing = if shortcut_display
@@ -210,15 +193,17 @@ module CrymbleUI
         end
 
         # Layout menu item
-        def perform_layout(constraints : BoxConstraints, position : Vec2)
-            size = measure(constraints)
-            @bounds = Rect.new(position, size)
+        include LeafLayout
+
+        # The menu this item is in, from the structure: its parent while the menu is closed, the dropdown's anchor while
+        # it is open (Menu#popup_closing takes the items back) - nil for an item no menu holds
+        def menu : Menu?
+            up = parent
+            up.as?(Menu) || up.as?(Popup).try(&.anchor.as?(Menu))
         end
 
-        # Trigger click callback - called by framework on mouse click
-        def trigger_click
-            return unless enabled?
-
+        # A click on the item, by the mouse or its shortcut (through trigger_click, the gate)
+        def on_click
             # Checkable items AUTO-CYCLE their own state (option B): a normal checkable
             # toggles on/off; a tristate item cycles Unchecked→Checked→Indeterminate.
             # The block still fires (and can react to / persist the new state).
@@ -227,25 +212,9 @@ module CrymbleUI
             # Execute callback
             @on_click.try &.call
 
-            # Only close menu for non-checkable items
-            # Checkable items (with checkmarks) should stay open for multi-toggle
-            unless @checkable
-                # Close parent menu via Popup's owner reference
-                if popup = @parent
-                    if popup.is_a?(Popup)
-                        if menu = popup.as(Popup).owner
-                            # Close the menu by triggering its toggle
-                            menu.on_click
-                        end
-                    end
-                end
-            end
-        end
-
-        # Handle click - execute callback and close parent menu (unless checkable)
-        # This is called when Menu closes via click (not used by mouse events)
-        def on_click
-            trigger_click
+            # A plain item that acted closes its menu (closing is no act); a checkable one keeps it open for
+            # multi-toggle. A closed menu (a shortcut) has nothing to close.
+            menu.try(&.close) unless @checkable
         end
 
         # Advance the checkbox state on a click (widget-owned). Non-tristate toggles
@@ -281,8 +250,8 @@ module CrymbleUI
 
             # Determine text color based on enabled/hover state
             base_text_color = text_color
-            txt = if !enabled?
-                Color.new(base_text_color.r, base_text_color.g, base_text_color.b, (base_text_color.a // 3).to_u8)
+            txt = if !chain_enabled?
+                base_text_color.dimmed
             elsif hovered
                 Color.white
             else
@@ -296,9 +265,6 @@ module CrymbleUI
             junction_radius = checkmark_junction_radius
 
             # Calculate text positions (widget-local coordinates)
-            check_x = 0.0 + padding
-            check_y = 0.0 + (height - font_size) / 2.0
-
             label_x = 0.0 + padding + check_width  # Leave space for checkmark
             label_y = vcentered_text_y(height, font_scale)
 

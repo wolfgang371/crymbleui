@@ -45,9 +45,13 @@ private def select_all_in(id : String)
   {app, input}
 end
 
+# Column `x` (widget-local) of what the widget shows on its layer. shown_pixels raises on a missing buffer; the
+# width check keeps the column local, i.e. no ancestor clip cut the span's left edge and shifted the index.
 private def column_colors(widget, x : Int32) : Array(CrymbleUI::Color?)
-  wb = widget.widget_backend.as(CrymbleUI::Testing::TestRenderBackend)
-  (0...wb.height).map { |y| wb.get_pixel(x, y) }
+  rows = shown_pixels(widget)
+  rows.size.should eq(widget.absolute_bounds.height.to_i)
+  rows.first.size.should eq(widget.absolute_bounds.width.to_i)
+  rows.map { |row| row[x].as(CrymbleUI::Color?) }
 end
 
 describe "a cut marker under an active selection" do

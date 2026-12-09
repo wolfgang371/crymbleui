@@ -68,18 +68,11 @@ describe "PrimitiveBuilder#vcentered_block_y" do
     begin
       probe = VCenterProbe.new
       step = 0.5
-      previous = nil
-      h = 1.0
-      while h <= 80.0
-        y = probe.vcentered_block_y(h, 3, 0, 0.0)
-        if prev = previous
-          # The anchor may not move faster than the band it sits in. A regime change that
-          # shifts it by half a line shows up here as a delta many times the step.
-          (y - prev).abs.should be <= step
-        end
-        previous = y
-        h += step
-      end
+      anchors = (0..158).map { |i| probe.vcentered_block_y(1.0 + i * step, 3, 0, 0.0) } # bands 1.0 to 80.0
+      # The anchor may not move faster than the band it sits in. A regime change that shifts it
+      # by half a line shows up here as a delta many times the step.
+      deltas = (1...anchors.size).map { |i| (anchors[i] - anchors[i - 1]).abs }
+      deltas.max.should be <= step
     ensure
       CrymbleUI::Widget.font = original
     end

@@ -46,11 +46,3 @@ describe "FocusManager#type_text" do
     widget.typed.should eq(['a'])
   end
 end
-
-describe "ShortcutFormat.to_display" do
-  it "shows Ctrl+Period as Ctrl+. - the path a menu label takes" do
-    {% unless flag?(:darwin) %}
-      CrymbleUI::ShortcutFormat.to_display("Ctrl+Period").should eq("Ctrl+.")
-    {% end %}
-  end
-end

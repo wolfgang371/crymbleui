@@ -10,7 +10,7 @@ require "../../src/testing/test_renderer"
 # This tests the nested layer-owning widget architecture
 describe "ScrollView inside Popup" do
   describe "content rendering" do
-    it "ScrollView content renders inside Popup (widget_backend not nil)" do
+    it "ScrollView content renders inside Popup (its fill shows on the content layer)" do
       # Create Window to host the overlay
       window = CrymbleUI::Window.new("Test", 400, 300)
 
@@ -29,8 +29,7 @@ describe "ScrollView inside Popup" do
 
       # Wire up the hierarchy
       scroll_view.set_content(vstack)
-      scroll_view.parent = popup
-      popup.children << scroll_view
+      popup.add_child(scroll_view)
 
       # Add popup as overlay
       window.add_overlay(popup)
@@ -42,11 +41,13 @@ describe "ScrollView inside Popup" do
       renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
       renderer.settle_rendering(app)
 
-      # CRITICAL ASSERTION: Content widgets should have render backends
-      # This proves they were actually rendered, not just created
+      # CRITICAL ASSERTION: the content was actually painted, not just created - read off the layer that paints it,
+      # (its damage repaint); shown_count raises on a layer
+      # with no buffer, so a read of nothing cannot pass
       first_button = buttons.first
-      first_button.widget_backend.should_not be_nil,
-        "Button inside ScrollView inside Popup has no render backend - content not rendered"
+      first_button.painting_layer.should be(scroll_view.content_layer) # instrument: it stands on the ScrollView's layer
+      shown_count(first_button, first_button.background_color).should be > 0,
+        "Button inside ScrollView inside Popup shows none of its fill - content not rendered"
     end
 
     it "ScrollView layer is collected when inside Popup" do
@@ -59,8 +60,7 @@ describe "ScrollView inside Popup" do
       vstack = CrymbleUI::VStack.new
       3.times { |i| vstack.add_child(CrymbleUI::Button.new("Item #{i}") { }) }
       scroll_view.set_content(vstack)
-      scroll_view.parent = popup
-      popup.children << scroll_view
+      popup.add_child(scroll_view)
       window.add_overlay(popup)
 
       # Create app and render
@@ -85,8 +85,7 @@ describe "ScrollView inside Popup" do
       vstack = CrymbleUI::VStack.new
       3.times { |i| vstack.add_child(CrymbleUI::Button.new("Item #{i}") { }) }
       scroll_view.set_content(vstack)
-      scroll_view.parent = popup
-      popup.children << scroll_view
+      popup.add_child(scroll_view)
       window.add_overlay(popup)
 
       # Create app and render
@@ -112,8 +111,7 @@ describe "ScrollView inside Popup" do
       vstack = CrymbleUI::VStack.new
       5.times { |i| vstack.add_child(CrymbleUI::Button.new("Item #{i}") { }) }
       scroll_view.set_content(vstack)
-      scroll_view.parent = popup
-      popup.children << scroll_view
+      popup.add_child(scroll_view)
       window.add_overlay(popup)
 
       # Create app and render
@@ -160,8 +158,7 @@ describe "ScrollView inside Popup" do
       vstack = CrymbleUI::VStack.new
       5.times { |i| vstack.add_child(CrymbleUI::Button.new("Item #{i}") { }) }
       scroll_view.set_content(vstack)
-      scroll_view.parent = popup
-      popup.children << scroll_view
+      popup.add_child(scroll_view)
       window.add_overlay(popup)
 
       # Create app and render
@@ -171,27 +168,30 @@ describe "ScrollView inside Popup" do
       renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
       renderer.render_frame(app)
 
-      scroll_layer = scroll_view.layer.not_nil!
+      # The window shows the buttons' own background inside the scroll view's viewport (the scrollbar strip excluded):
+      # only the scroll view's content layer carries it there. Any window pixel has alpha > 0 (the headless window is
+      # opaque white), so ink is told by its colour - a button's, which the popup's background is not.
+      button = vstack.children.first.as(CrymbleUI::Button)
+      button_bg = button.background_color
+      button_bg.should_not eq(popup.background_color) # instrument: a button pixel can be told from the popup's
       final_backend = renderer.backend
+      view = scroll_view.absolute_bounds
+      x0, x1 = view.x.ceil.to_i, (view.x + view.width - CrymbleUI::ScrollView::SCROLLBAR_WIDTH).floor.to_i
+      y0, y1 = view.y.ceil.to_i, (view.y + view.height).floor.to_i
+      shown = 0
+      (y0...y1).each { |y| (x0...x1).each { |x| shown += 1 if final_backend.get_pixel(x, y) == button_bg } }
 
-      # Check pixels inside the popup area (where ScrollView content should be visible)
-      composite_x = scroll_layer.bounds.x.to_i
-      composite_y = scroll_layer.bounds.y.to_i
-
-      # Sample a region at the composite destination
-      non_transparent_count = 0
-      20.times do |y|
-        20.times do |x|
-          pixel = final_backend.get_pixel(composite_x + x, composite_y + y)
-          if pixel && pixel.a > 0
-            non_transparent_count += 1
-          end
-        end
-      end
+      # The floor, measured from the first button: a quarter of its area inside the viewport (its text and border
+      # take the rest)
+      b = button.absolute_bounds
+      bw = {b.x + b.width, x1.to_f}.min - {b.x, x0.to_f}.max
+      bh = {b.y + b.height, y1.to_f}.min - {b.y, y0.to_f}.max
+      floor = (bw * bh / 4).to_i
+      floor.should be > 100 # instrument: the first button is in view
 
       # This test will FAIL if ScrollView's layer is not composited to window
-      non_transparent_count.should be > 0,
-        "ScrollView content not visible in final window output at (#{composite_x}, #{composite_y}) - nested layer NOT composited"
+      shown.should be >= floor,
+        "the window shows #{shown} button-background pixels in the scroll view (want >= #{floor}) - nested layer NOT composited"
     end
   end
 end

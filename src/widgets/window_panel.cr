@@ -1,24 +1,12 @@
 require "../core/widget"
 require "../core/types"
+require "../input/double_click"
 require "../core/layer"
 require "../core/layer_owner"
 require "../core/font_sizing"
 require "../dsl/primitive_builder"
 
 module CrymbleUI
-    # Resize edge/corner enum
-    enum ResizeEdge
-        None
-        Top
-        Bottom
-        Left
-        Right
-        TopLeft
-        TopRight
-        BottomLeft
-        BottomRight
-    end
-
     # Panel interaction mode
     enum InteractionMode
         Idle       # Not being interacted with
@@ -56,12 +44,12 @@ module CrymbleUI
             z_index
         end
 
-        # A WindowPanel draws a 1px chrome border at its edges, fresh each frame (never
-        # cached, so a resize leaves no ghost border). The renderer asks for it
-        # polymorphically (responds_to? :chrome_border) instead of sniffing the layer id
-        # and downcasting to WindowPanel.
-        def chrome_border : NamedTuple(bounds: Rect, color: Color)
-            {bounds: Rect.new(x, y, width, height), color: border_color}
+        # A WindowPanel has a 1px chrome border in this colour, drawn by the renderer on the window around the panel's
+        # composited layer, fresh each frame (LayerRenderer#chrome_border_of: whole pixels, so border and layer coincide
+        # wherever the panel's float rect lies). The renderer asks for it polymorphically (responds_to?
+        # :chrome_border_color) instead of sniffing the layer id and downcasting to WindowPanel.
+        def chrome_border_color : Color
+            border_color
         end
 
         # Pull-based layer background: the panel layer clears to the LIVE panel background so a
@@ -84,7 +72,7 @@ module CrymbleUI
         # sections above it. content_min depends only on STRUCTURE (which sections are expanded), not
         # on panel size, so it's recomputed in perform_layout and READ by the resize hot-path — O(1)
         # per resize frame. The grow is downward-only, no shrink-back; a panel the user never moved
-        # vertically is then lifted to keep its bottom inside the window (constrain_to_window_bounds).
+        # vertically is then lifted to keep its bottom inside the window (perform_layout's place).
         # Extension: a remembered desired-height (shrink-back on collapse); capping the height at the window.
         @content_min_height : Float64 = 0.0
         # The width dual: smallest content width, cached like @content_min_height.
@@ -114,7 +102,7 @@ module CrymbleUI
         # O(#panels), not O(content)).
         def self.all_in_tree(root : Widget) : Array(WindowPanel)
             @@all_panels.select do |panel|
-                Widget.increment_panel_walk_visits
+                Widget::Counters.panel_walk_visits &+= 1
                 panel.widget_in_tree?(root)
             end
         end
@@ -131,11 +119,6 @@ module CrymbleUI
             @@all_panels.clear
         end
 
-        # Current registry size (debugging/metrics/lifecycle specs).
-        def self.registry_size : Int32
-            @@all_panels.size
-        end
-
         # Debug counter: how many times content_min was RECOMPUTED (a structural-change cost). The
         # resize hot-path must NOT bump it (it reads the cache). Asserted by the perf-budget spec.
         @@min_floor_recompute_count = 0
@@ -148,27 +131,18 @@ module CrymbleUI
             @@min_floor_recompute_count = 0
         end
 
-        # Recompute the cached content minima from the content tree. Called from perform_layout (structural-change
-        # path), never from the resize fast-path. In two halves, width first: the width floor depends on the
-        # content's height only, so perform_layout settles the width between them and the height floor is
-        # measured at the width the content gets (wrapping content needs more height when narrowed).
-        private def recompute_content_min_width : Nil
-            @content_min_width = @content.min_intrinsic_width(Math.max(0.0, height - title_bar_height - CONTENT_PADDING * 2))
+        # Through the class: an instance method of a subclass would bump its own copy of the class var
+        def self.note_min_floor_recompute : Nil
+            @@min_floor_recompute_count &+= 1
         end
 
-        private def recompute_content_min_height : Nil
-            @content_min_height = @content.min_intrinsic_height(Math.max(0.0, width - CONTENT_PADDING * 2))
-            @@min_floor_recompute_count += 1 # ONE bump covers both walks — the perf-guard counts structural recomputes
-        end
-
-        # Smallest height this panel may have: its content's intrinsic minimum + chrome (title bar +
-        # 2·CONTENT_PADDING, matching Content#measure's inset), never below MIN_PANEL_SIZE.
+        # The smallest panel a content floor allows: the content's intrinsic minimum + chrome (title bar +
+        # 2·CONTENT_PADDING on the height, matching Content's inset; the padding alone on the width), never below
+        # MIN_PANEL_SIZE
         private def panel_min_height : Float64
             Math.max(MIN_PANEL_SIZE, @content_min_height + title_bar_height + CONTENT_PADDING * 2)
         end
 
-        # Smallest width this panel may have: its content's intrinsic minimum + 2·CONTENT_PADDING (no title
-        # bar on the width axis), never below MIN_PANEL_SIZE. The width dual of panel_min_height.
         private def panel_min_width : Float64
             Math.max(MIN_PANEL_SIZE, @content_min_width + CONTENT_PADDING * 2)
         end
@@ -189,7 +163,7 @@ module CrymbleUI
         # The x, y and width the app asked for: the build's x:/y:/width: at first placement, or the last write
         # from code (x=, y=, width=, move_to). Carried with no build shadow, like x/y/width, so a later build's
         # x:/y:/width: does not move a placed panel. What the user did not choose is derived from these, the
-        # content's floor and the window (perform_layout, constrain_to_window_bounds).
+        # content's floor and the window (perform_layout).
         @[::CrymbleUI::Reconcile]
         @asked_x : Float64
         @[::CrymbleUI::Reconcile]
@@ -202,25 +176,48 @@ module CrymbleUI
         # Only a change counts (like the gestures): writing back the current, fitted value - move_by(0, dy) for
         # the x, move_by(dx, 0) for the y, width = width - must not pin derived geometry as the ask. The layout
         # fits the new ask now, not at some later unrelated layout.
+        # Each setter puts the value on the layout grid FIRST (set_geometry), before the no-change guard and the
+        # ask, so the ask and the geometry cannot drift apart: x = 20.3 reads back 20.30078125.
         def x=(value : Float64)
+            value = Fixed.snap_f(value)
             return if value == x
             @asked_x = value
-            previous_def
-            mark_needs_layout
+            set_geometry(value, y, width, height)
         end
 
         def y=(value : Float64)
+            value = Fixed.snap_f(value)
             return if value == y
             @asked_y = value
-            previous_def
-            mark_needs_layout
+            set_geometry(x, value, width, height)
         end
 
         def width=(value : Float64)
+            value = Fixed.snap_f(value)
             return if value == width
             @asked_width = value
-            previous_def
-            mark_needs_layout
+            set_geometry(x, y, value, height)
+        end
+
+        # Not an ask (the height grows to the content's floor on its own); its write re-lays the panel out, as any
+        # geometry write (placement).
+        def height=(value : Float64)
+            value = Fixed.snap_f(value)
+            return if value == height
+            set_geometry(x, y, width, value)
+        end
+
+        # THE ONE DOOR for the panel's geometry outside layout: the constructor's values, the setters above,
+        # perform_layout's settle and place, the drag, the resize, maximize and
+        # restore all write through here. The panel is composited from these Sources (its layer bounds pull
+        # them), so they live on the 1/256 px layout grid (R2: a bounds writer outside layout snaps what it
+        # writes) - an off-grid panel would be moved by every layout of its content, at the cost of a
+        # re-render. In place (Source#set ignores an unchanged value): the drag and resize loops are hot.
+        private def set_geometry(x : Float64, y : Float64, w : Float64, h : Float64) : Nil
+            @x.set(Fixed.snap_f(x))
+            @y.set(Fixed.snap_f(y))
+            @width.set(Fixed.snap_f(w))
+            @height.set(Fixed.snap_f(h))
         end
 
         # Set by a gesture that actually moved the panel's x / its y / changed its width - not by a press,
@@ -229,8 +226,8 @@ module CrymbleUI
         # Per quantity: a moved x keeps the MIN_VISIBLE_MARGIN rule, a moved y keeps its title bar inside, a
         # sized panel keeps its width; the rest stays fitted to the window.
         reactive_property user_moved_x : Bool = false, reconcile: true
-        reactive_property user_moved_y : Bool = false, reconcile: true
-        reactive_property user_sized : Bool = false, reconcile: true
+        reactive_property user_moved_y : Bool = false, reconcile: true, setter: :private
+        reactive_property user_sized : Bool = false, reconcile: true, setter: :private
 
         # Z-ordering for overlapping panels (higher = on top)
         reactive_property z_index : Int32, reconcile: true
@@ -241,8 +238,8 @@ module CrymbleUI
             Layer.reorder!
         end
 
-        # Close button support
-        property closeable : Bool
+        # Close button support: the chrome paints the button while closeable (a changed write repaints the title bar)
+        reactive_property closeable : Bool
         reactive_property closed : Bool = false, reconcile: true
 
         # Where the keyboard lands in this panel when it has no memory of a widget there (FocusManager#enter). A
@@ -263,27 +260,22 @@ module CrymbleUI
 
         # Maximize state
         reactive_property maximized : Bool = false, reconcile: true
-        reactive_property pre_maximize_bounds : Rect = Rect.zero, reconcile: true
+        reactive_property pre_maximize_bounds : Rect = Rect.zero, reconcile: true, setter: :private
 
-        # Double-click detection for title bar maximize
+        # Double-click detection for title bar maximize: the first title click (its point), carried across a rebuild.
+        # The second lands within DOUBLE_CLICK_DISTANCE of it.
         DOUBLE_CLICK_THRESHOLD_MS = 300
-        @last_title_click_time : Time::Instant = Time.instant
-        @last_title_click_point : Vec2 = Vec2.new(0.0, 0.0)
+        DOUBLE_CLICK_DISTANCE     = 10.0
+        @[Reconcile]
+        @first_title_click = DoubleClick(Vec2).new(Vec2.zero)
 
         # Track last hit position for close button detection
         @last_hit_point : Vec2?
 
-        # Interaction support
+        # Interaction support: read by the hit test and the gestures, at the event - nothing paints or lays out from them
+        # and nothing reads them in a computation, so they are plain fields (a write takes effect at the next event)
         property draggable : Bool
         property resizable : Bool
-
-        # Right-click on the title-bar area. Set by the application; the
-        # internal Chrome widget dispatches to this handler instead of
-        # bubbling up the generic on_right_click_handler. Keeps
-        # body-area right-clicks (which inner widgets like VirtualMatrix
-        # claim for cell context menus) cleanly separated from
-        # title-bar gestures — no coordinate gating needed by callers.
-        property on_title_bar_right_click_handler : Proc(Vec2, Nil)? = nil
 
         # Optional widget placed at the leading edge of the title bar
         # (left of the title text). Sized + positioned by Chrome to fit
@@ -300,31 +292,27 @@ module CrymbleUI
 
         def title_bar_leading=(w : Widget?) : Widget?
             if old = @title_bar_leading
-                @chrome.children.delete(old)
-                old.parent = nil
+                @chrome.remove_child(old) # it leaves the tree: its layers retire
             end
             @title_bar_leading = w
-            if w
-                w.parent = @chrome
-                @chrome.children << w
-            end
+            @chrome.add_child(w) if w
             mark_needs_layout
             w
         end
 
-        reactive_property interaction_mode : InteractionMode = InteractionMode::Idle, reconcile: true
+        reactive_property interaction_mode : InteractionMode = InteractionMode::Idle, reconcile: true, setter: :private
 
         # Dragging state
-        reactive_property drag_offset : Vec2 = Vec2.new(0.0, 0.0), reconcile: true
-        # Track panel position when children were last laid out (for drag offset calculation)
-        @children_layout_position : Vec2 = Vec2.new(0.0, 0.0)
+        # The gesture's own state: read by the gesture alone (no layout, no paint) - plain fields, carried across a
+        # rebuild mid-gesture
+        reconcile_property drag_offset : Vec2 = Vec2.new(0.0, 0.0), setter: :private
 
         # Resizing state - reconciled to preserve resize across DSL rebuilds
-        reactive_property resize_edge : ResizeEdge = ResizeEdge::None, reconcile: true
-        reactive_property resize_start_pos : Vec2 = Vec2.new(0.0, 0.0), reconcile: true
+        reconcile_property resize_edge : ResizeEdge = ResizeEdge::None, setter: :private
+        reconcile_property resize_start_pos : Vec2 = Vec2.new(0.0, 0.0), setter: :private
         # The panel's bounds at the press of a drag or a resize: what a gesture compares against to tell a
         # move from a click (reconciled, so a rebuild between the press and the first motion keeps it)
-        reactive_property press_start_bounds : Rect = Rect.zero, reconcile: true
+        reconcile_property press_start_bounds : Rect = Rect.zero, setter: :private
 
         # Visual properties — theme colors resolve live (nil = follow Theme.current; explicit wins).
         # background_color is layer-held: it also feeds the panel layer's clear via the pull-based
@@ -333,9 +321,10 @@ module CrymbleUI
         theme_property title_text_color, panel_title_text
         theme_property border_color, panel_border
         theme_property background_color, panel_background
-        # Title font scale (relative sizing: 0 = base, +1 = larger, -1 = smaller)
-        # Note: Uses layout: true because title_bar_height depends on font_scale
-        reactive_property title_font_scale : Int32 = 0, layout: true
+        # Title font scale (relative sizing: 0 = base, +1 = larger, -1 = smaller). The title bar's height follows it:
+        # Content's measure reads it (its area is the panel's less the title bar), so a write re-lays the content
+        # out, and its new size the panel.
+        reactive_property title_font_scale : Int32 = 0
 
         # Calculated title font size (for internal use)
         def title_font_size : Float64
@@ -348,16 +337,6 @@ module CrymbleUI
         # Dynamic title bar height (scales with font zoom)
         def title_bar_height : Float64
             (FontSizing.calculate_size(title_font_scale) + 16.0).round
-        end
-
-        # The panel's content rectangle in absolute coords (below the title bar,
-        # inside the padding). Used during resize to clip descendant layers to
-        # the live content edge so they shrink only when the edge reaches them.
-        def content_clip_bounds : Rect
-            ty = title_bar_height
-            Rect.new(x + CONTENT_PADDING, y + ty,
-                Math.max(0.0, width - CONTENT_PADDING * 2),
-                Math.max(0.0, height - ty - CONTENT_PADDING))
         end
 
         # Dynamic close button size (proportional to title bar)
@@ -392,10 +371,6 @@ module CrymbleUI
         # Content padding (spacing between panel edges and content)
         CONTENT_PADDING = 8.0  # Padding around panel content area
 
-        # Texture cache constants (over-allocation to reduce reallocations during resize)
-        CACHE_BUFFER_FACTOR = 0.2  # 20% extra capacity
-        CACHE_MIN_BUFFER = 50.0    # Minimum buffer in pixels
-
         # Inner class: Panel chrome (title bar, close button)
         # Flex widget - width varies with panel width, always re-renders on panel resize
         class Chrome < Widget
@@ -410,14 +385,15 @@ module CrymbleUI
                 @parent.as(WindowPanel)
             end
 
-            def measure(constraints : BoxConstraints) : Size
-                # Chrome height scales with font, width matches panel
-                Size.new(panel.width, panel.title_bar_height)
+            # The title bar the panel lays it out at (tight: the panel's width, the title bar's height) - its
+            # constraints, never the panel's geometry
+            def perform_measure(constraints : BoxConstraints) : Size
+                Size.new(constraints.max_width, constraints.max_height)
             end
 
             def perform_layout(constraints : BoxConstraints, position : Vec2)
                 # Chrome bounds = title bar area only (non-overlapping with content!)
-                @bounds = Rect.new(position, Size.new(panel.width, panel.title_bar_height))
+                @bounds = Rect.new(position, measure(constraints))
 
                 # Lay out the optional leading widget (e.g., a drag handle):
                 # square, sized to match the close button, vertically centred,
@@ -447,7 +423,6 @@ module CrymbleUI
                 # Get dynamic sizes
                 title_height = panel.title_bar_height
                 btn_size = panel.close_button_size
-                btn_padding = panel.close_button_padding
                 btn_x_padding = panel.close_button_x_padding
                 btn_x_width = panel.close_button_x_width
 
@@ -478,9 +453,7 @@ module CrymbleUI
                     draw_text(panel.title, text_position, panel.title_text_color, panel.title_font_scale)
 
                     # Draw maximize button (left of close button)
-                    max_btn_x = panel.width - (btn_size * 2) - (btn_padding * 2)
-                    max_btn_y = (title_height - btn_size) / 2.0
-                    max_btn = Rect.new(max_btn_x, max_btn_y, btn_size, btn_size)
+                    max_btn = panel.title_button_rect(2, Vec2.zero)
 
                     # Button background
                     btn_bg = active_color * CLOSE_BUTTON_BRIGHTNESS
@@ -510,9 +483,7 @@ module CrymbleUI
                     # Draw close button if closeable
                     if panel.closeable
                         # Close button rect (relative to chrome bounds, which are already at panel top)
-                        close_btn_x = panel.width - btn_size - btn_padding
-                        close_btn_y = (title_height - btn_size) / 2.0
-                        close_btn = Rect.new(close_btn_x, close_btn_y, btn_size, btn_size)
+                        close_btn = panel.title_button_rect(1, Vec2.zero)
 
                         # Button background
                         fill_rect(close_btn, btn_bg)
@@ -559,7 +530,7 @@ module CrymbleUI
         end
 
         # Inner class: Panel content container
-        # Contains user-added widgets, uses selective rendering
+        # Contains user-added widgets; the panel's layer repaints their damage
         class Content < Widget
             def initialize(id : String? = nil)
                 super(id: id)
@@ -570,26 +541,41 @@ module CrymbleUI
                 @parent.as(WindowPanel)
             end
 
-            def measure(constraints : BoxConstraints) : Size
-                # Content fills panel minus title bar and padding. Clamp at 0 so
-                # a degenerate panel size can never produce a negative content area.
-                width = Math.max(0.0, panel.width - (CONTENT_PADDING * 2))
-                height = Math.max(0.0, panel.height - panel.title_bar_height - (CONTENT_PADDING * 2))
-                Size.new(width, height)
+            # Its area and its offset, from the panel's area it is laid out at (tight: the panel's size) less the
+            # title bar and the padding - its constraints, never the panel's geometry. Clamped at 0, so a
+            # degenerate panel can never produce a negative content area.
+            private record Plan, size : Size, offset : Vec2
+
+            kept_plans plans : Plan
+
+            def perform_measure(constraints : BoxConstraints) : Size
+                @plans.fetch(plan_key(constraints)) { plan(constraints) }.size
+            end
+
+
+            private def plan(constraints : BoxConstraints) : Plan
+                title_height = panel.title_bar_height
+                width = Math.max(0.0, constraints.max_width - (CONTENT_PADDING * 2))
+                height = Math.max(0.0, constraints.max_height - title_height - (CONTENT_PADDING * 2))
+                # With a MenuBar it starts at the title bar (no padding above the bar), else below it and the padding
+                y = split_menubar[0] ? title_height : title_height + CONTENT_PADDING
+                Plan.new(Size.new(width, height), Vec2.new(CONTENT_PADDING, y))
             end
 
             # Shared by perform_layout + min_intrinsic_height so the menubar split can't drift.
             private def split_menubar : {Widget?, Array(Widget)}
-                {@children.find { |c| c.is_a?(MenuBar) }, @children.reject { |c| c.is_a?(MenuBar) }}
+                {@children.find(&.docked_edge.top?), @children.reject(&.docked_edge.top?)}
             end
 
-            # Min content-area height: the MenuBar (full panel width, flush) + CONTENT_PADDING below it
-            # + Σ content children's min — mirroring perform_layout's stack, composing min not natural.
-            def min_intrinsic_height(width : Float64) : Float64
+            # Min content-area height: the MenuBar (full panel width - the content's and the padding either side,
+            # flush) + CONTENT_PADDING below it + Σ content children's min — mirroring perform_layout's stack,
+            # composing min not natural.
+            def perform_min_intrinsic_height(width : Float64) : Float64
+                WindowPanel.note_min_floor_recompute # the perf guard counts the floor's walks
                 menubar, content = split_menubar
                 h = 0.0
                 if mb = menubar
-                    h += mb.min_intrinsic_height(panel.width) + CONTENT_PADDING
+                    h += mb.min_intrinsic_height(width + CONTENT_PADDING * 2) + CONTENT_PADDING
                 end
                 content.each { |child| h += child.min_intrinsic_height(width) }
                 h
@@ -599,7 +585,7 @@ module CrymbleUI
             # MAX (not the Σ the height version uses); the MenuBar lays out edge-to-edge so it contributes
             # its min-width directly (no CONTENT_PADDING transpose — that was the vertical gap below it).
             # The width dual.
-            def min_intrinsic_width(height : Float64) : Float64
+            def perform_min_intrinsic_width(height : Float64) : Float64
                 menubar, content = split_menubar
                 w = 0.0
                 if mb = menubar
@@ -609,36 +595,15 @@ module CrymbleUI
                 w
             end
 
-            # Content computes its own position internally (below title bar + padding)
-            # based on panel.title_bar_height and MenuBar presence.
-            #
-            # Can't use layout skip optimization because:
-            # - WindowPanel passes Vec2.zero as position (Content ignores it)
-            # - Base layout() skip path does: @bounds = Rect.new(position, @bounds.size)
-            # - This would set Content bounds to (0,0,...) instead of (CONTENT_PADDING, title_bar_height+...)
-            # - Causing Chrome and Content to overlap, triggering sibling overlap invariant
-            #
-            # This is an architectural mismatch: base layout() assumes position from parent,
-            # but Content is a "self-positioning" widget that computes its own position.
-            protected def can_skip_layout?(constraints : BoxConstraints) : Bool
-              false
-            end
-
+            # Content places itself (below the title bar and the padding, by its plan): the panel lays it out at its
+            # own origin, and a skip keeps that place (Widget#layout moves a skipped widget by what its given position
+            # moved).
             def perform_layout(constraints : BoxConstraints, position : Vec2)
                 # Separate menubar from other content (like Window does)
                 menubar, content = split_menubar
 
-                # Content area positioning depends on whether MenuBar exists
-                content_x = CONTENT_PADDING
-                title_height = panel.title_bar_height
-                if menubar
-                    # With MenuBar: ContentArea starts at title_bar_height (no padding above MenuBar)
-                    content_y = title_height
-                else
-                    # Without MenuBar: ContentArea starts at title_bar_height + CONTENT_PADDING
-                    content_y = title_height + CONTENT_PADDING
-                end
-                @bounds = Rect.new(Vec2.new(content_x, content_y), measure(constraints))
+                size = measure(constraints)
+                @bounds = Rect.new(@plans.for_layout(plan_key(constraints)).offset, size)
 
                 # Track current Y offset for stacking widgets vertically
                 current_y = 0.0
@@ -647,8 +612,8 @@ module CrymbleUI
                 # MenuBar spans full panel width (edge-to-edge) and is flush with title bar
                 if mb = menubar
                     menubar_constraints = BoxConstraints.new(
-                        min_width: panel.width,
-                        max_width: panel.width,
+                        min_width: constraints.max_width,
+                        max_width: constraints.max_width,
                         min_height: 0.0,
                         max_height: @bounds.height
                     )
@@ -664,9 +629,11 @@ module CrymbleUI
                 content.each do |child|
                     # Each widget gets the content area as a LOOSE box (max = content width/remaining
                     # height, min 0). Loose — not tight — so a non-fill body takes its intrinsic size and
-                    # a resize grow becomes a can_skip_layout? no-op (it didn't use the slack); a fill body
-                    # (ScrollView, statusbar) still measures to the max and re-lays-out. This is what keeps
-                    # a floored panel's grow O(1) instead of re-measuring the whole content tree per frame.
+                    # a resize grow becomes a can_skip_layout? no-op (it didn't use the slack): a floored
+                    # panel's grow stays O(1) for such a body. A fill body re-lays-out on a grow, since it
+                    # grows into the new space: a ScrollView, a statusbar, and any stack holding an
+                    # Expanded child or a spacer (it fills its bounded main axis) or a column holding a
+                    # separator (it takes its bounded width).
                     child_constraints = BoxConstraints.new(
                         min_width: 0.0,
                         max_width: @bounds.width,
@@ -684,6 +651,14 @@ module CrymbleUI
             def to_primitives(bounds : Rect) : Array(DrawPrimitive)
                 [] of DrawPrimitive
             end
+
+            # The menu bar spans the panel edge to edge, past this area's padding (the border the composite draws
+            # goes over its ends): it is shown within the panel's window rect (this area's, less its offset in the
+            # panel); everything else within this area
+            def clip_in(child : Widget, own : Rect) : Rect?
+                return own unless child.docked_edge.top?
+                Rect.new(own.x - bounds.x, own.y - bounds.y, panel.width, panel.height)
+            end
         end
 
         # @internal_layer provided by LayerOwner mixin
@@ -699,7 +674,7 @@ module CrymbleUI
             width : Float64,
             height : Float64,
             z_index : Int32 = 0,
-            @closeable : Bool = true,
+            closeable : Bool = true,
             @draggable : Bool = true,
             @resizable : Bool = true,
             id : String? = nil
@@ -708,6 +683,11 @@ module CrymbleUI
             # the macro declares them uninitialized; assign the Sources here from the
             # plain ctor params).
             @title = Source(String).new(title)
+            # On the layout grid from the start, as set_geometry writes (the Sources do not exist yet)
+            x = Fixed.snap_f(x)
+            y = Fixed.snap_f(y)
+            width = Fixed.snap_f(width)
+            height = Fixed.snap_f(height)
             @x = Source(Float64).new(x)
             @y = Source(Float64).new(y)
             @width = Source(Float64).new(width)
@@ -716,9 +696,8 @@ module CrymbleUI
             @asked_width = width
             @height = Source(Float64).new(height)
             @z_index = Source(Int32).new(z_index)
+            @closeable = Source(Bool).new(closeable)
             super(id: id)
-            # Initialize layout position to match initial panel position
-            @children_layout_position = Vec2.new(x, y)
 
             # Create chrome and content widgets
             @chrome = Chrome.new("#{id}_chrome")
@@ -726,13 +705,11 @@ module CrymbleUI
 
             # Add chrome and content as internal children (not exposed to users)
             # Set parent relationship manually
-            @chrome.parent = self
-            @content.parent = self
-            @children << @chrome  # Chrome first (renders first)
-            @children << @content  # Content second
+            adopt(@chrome)   # Chrome first (renders first)
+            adopt(@content)  # Content second
 
             # The compositing layer is created LAZILY on first perform_layout (not here) so a
-            # reconcile reuses the carried @[Reconcile] layer instead of the constructor making
+            # reconcile reuses the carried layer (the own-layer rule) instead of the constructor making
             # a fresh one to be displaced+leaked every rebuild — mirroring ScrollView/VirtualMatrix.
 
             # Register in the global panel registry (qualified — see the class-var caveat above).
@@ -741,66 +718,133 @@ module CrymbleUI
 
         # layer getter provided by LayerOwner mixin
 
-        def measure(constraints : BoxConstraints) : Size
-            # Panel has fixed size
-            Size.new(width, height)
+        # THE SETTLE, the panel's own layout like every widget's: Window lays it out loose in its panel area, at the
+        # area's origin. Its measure plans its size there - the geometry asked, fitted to its content's floor and to
+        # the area - and its layout places it in the area and writes the settled geometry back (what it grew to, it
+        # keeps; a write that moved it tells the panel as any write does, and the flush settles it once more at what it
+        # wrote - the same). A maximized panel fills the area (the content clips rather than overflow); while
+        # the user resizes, the gesture owns the size (clamped by the floor it found last). Nothing is exempt: a
+        # drag, a resize, a maximize write the geometry plainly, and the panel lays itself out again once a frame.
+        #
+        # Its plan: its size, the title bar's height (the chrome's box) and the content floor it found
+        private record PanelPlan, size : Size, title_height : Float64, min_width : Float64, min_height : Float64,
+            floor_args : {Float64, Float64}
+
+        # The floor questions' arguments the last settle asked (a resize gesture's frames ask the same: answered from
+        # the content's held answers, O(1), and still held - a structural change mid-gesture settles the panel)
+        @floor_args = {0.0, 0.0}
+
+        kept_plans plans : PanelPlan
+
+        def perform_measure(constraints : BoxConstraints) : Size
+            @plans.fetch(plan_key(constraints)) { settle(constraints) }.size
         end
 
-        def perform_layout(constraints : BoxConstraints, position : Vec2)
-            # Panel is positioned absolutely at x, y
-            # (ignoring position parameter - panels float)
-            # Update internal layer (pull-based bounds reflect the live width/height)
-            # Lazily create the compositing layer on first layout; carried across reconciles.
-            layer = (@internal_layer ||= Layer.new("panel_#{id}", Rect.zero, background_color: background_color, owner_widget: self))
-            # Sync layer background color with current theme (important after theme switch)
-            layer.background_color = background_color
-
-            # Populate layer.widgets with chrome and content (NOT panel self!)
-            # Chrome first (renders first for correct background capture order)
-            layer.widgets.clear
-            layer.widgets << @chrome
-            layer.widgets << @content
-
-            # Recompute the content floors (structure may have changed — e.g. a section was expanded) and
-            # settle the panel's size BEFORE laying out the chrome or content, so BOTH are laid out at the
-            # settled size in a single pass — the Shape enlarges when you open a treenode. The size is left
-            # alone while maximized (the window owns it; content clips rather than overflow) and while
-            # interactively resizing (the resize clamp owns it then).
-            settles = !maximized && interaction_mode != InteractionMode::Resizing
-            recompute_content_min_width
-            if settles
-                if user_sized
-                    # The user's width grows to the content's floor and keeps it: chrome never clips.
-                    @width.set(panel_min_width) if width < panel_min_width
-                else
-                    # Any other width is DERIVED: the ask grown to the floor, but in the Window never wider
-                    # than the window (the window wins; the content clips then), nor below MIN_PANEL_SIZE.
-                    w = Math.max(@asked_width, panel_min_width)
-                    if window = parent.as?(Window)
-                        w = Math.min(w, Math.max(MIN_PANEL_SIZE, window.panel_area_bounds.width))
+        # In two halves, width first: the width floor depends on the content's height only, so the width settles
+        # between them and the height floor is asked at the width the content gets (wrapping content needs more
+        # height when narrowed). The floor is the panel's question to its content: its answers back this plan (a
+        # moved one settles it again). While the user resizes, the gesture owns the size and the floor is asked as the
+        # last settle asked it (Content counts its walks: min_floor_recompute_count).
+        private def settle(constraints : BoxConstraints) : PanelPlan
+            area = Size.new(constraints.max_width.finite? ? constraints.max_width : width,
+                constraints.max_height.finite? ? constraints.max_height : height)
+            title_height = title_bar_height
+            resizing = interaction_mode == InteractionMode::Resizing
+            w = width
+            h = height
+            w_arg = resizing ? @floor_args[0] : Math.max(0.0, h - title_height - CONTENT_PADDING * 2)
+            min_w = @content.min_intrinsic_width(w_arg)
+            if maximized
+                # never below the panel minimum: an absurdly narrow window must not yield a negative content area -
+                # the panel then slightly overhangs it, harmless beside corrupt geometry
+                w = Math.max(MIN_PANEL_SIZE, area.width)
+                h = Math.max(MIN_PANEL_SIZE, area.height)
+            elsif !resizing
+                floor_w = Fixed.snap_f(Math.max(MIN_PANEL_SIZE, min_w + CONTENT_PADDING * 2)) # on the grid (R1)
+                w = if user_sized
+                        # The user's width grows to the content's floor and keeps it: chrome never clips
+                        Math.max(w, floor_w)
+                    else
+                        # Any other width is DERIVED: the ask grown to the floor, but never wider than the area (the
+                        # window wins; the content clips then), nor below MIN_PANEL_SIZE
+                        Math.min(Math.max(@asked_width, floor_w), Math.max(MIN_PANEL_SIZE, area.width))
                     end
-                    @width.set(w)
-                end
             end
-            recompute_content_min_height
-            if settles
-                # Height grows to its floor and keeps it (grow-only, downward).
-                self.height = panel_min_height if height < panel_min_height
+            h_arg = resizing ? @floor_args[1] : Math.max(0.0, w - CONTENT_PADDING * 2)
+            min_h = @content.min_intrinsic_height(h_arg)
+            unless maximized || resizing
+                # Height grows to its floor and keeps it (grow-only, downward)
+                h = Math.max(h, Fixed.snap_f(Math.max(MIN_PANEL_SIZE, min_h + title_height + CONTENT_PADDING * 2)))
+            end
+            # Not capped by the area: a panel may overhang it (MIN_PANEL_SIZE in a window narrower than that, a height
+            # the user chose taller than the window - its top stays inside)
+            PanelPlan.new(Size.new(Fixed.snap_f(w), Fixed.snap_f(h)), title_height, min_w, min_h, {w_arg, h_arg})
+        end
+
+        # Placed in the area it is laid out in (its constraints, at `position`), at its settled size: chrome and content
+        # are laid out once, at that size
+        def perform_layout(constraints : BoxConstraints, position : Vec2)
+            size = measure(constraints)
+            plan = @plans.for_layout(plan_key(constraints))
+            # the floor the resize gesture clamps by
+            @content_min_width = plan.min_width
+            @content_min_height = plan.min_height
+            @floor_args = plan.floor_args
+            area = Rect.new(position, Size.new(constraints.max_width.finite? ? constraints.max_width : size.width,
+                constraints.max_height.finite? ? constraints.max_height : size.height))
+            at = maximized ? area.position : place(area, size, plan.title_height)
+            set_geometry(at.x, at.y, size.width, size.height) # not the setters: not an ask
+            # Lazily create the compositing layer on first layout; carried across reconciles. Its background is pulled
+            # (compute_background_for_layer).
+            layer = (@internal_layer ||= Layer.new("panel_#{id}", Rect.zero, background_color: background_color, owner_widget: self))
+
+            # Its widgets: chrome and content (NOT panel self!), chrome first (a pass paints them in this order)
+            widgets = layer.widgets
+            unless widgets.size == 2 && widgets[0].same?(@chrome) && widgets[1].same?(@content)
+                widgets.clear
+                widgets << @chrome << @content
             end
 
-            # Layout chrome (title bar area) — independent of content height, at the now-settled width.
-            # MUST come after the width floor-grow above: laying the title bar out at the pre-grow width
-            # left a stale background strip on the right when a panel floored wider than its built/zoomed
-            # width (the title-bar fill is sized from panel.width).
-            chrome_constraints = BoxConstraints.tight(Size.new(width, title_bar_height))
-            @chrome.layout(chrome_constraints, Vec2.zero)
-            @bounds = Rect.new(x, y, width, height)
+            # Layout chrome (title bar area) — independent of content height, at the settled width (the title-bar
+            # fill is sized from it: laid out at a pre-grow width it left a stale strip on the right).
+            @chrome.layout(BoxConstraints.tight(Size.new(size.width, plan.title_height)), Vec2.zero)
+            @bounds = Rect.new(Vec2.new(x, y), size)
 
-            # Layout content (below title bar with padding); Content positions its own children
-            @content.layout(BoxConstraints.tight(Size.new(width, height)), Vec2.zero)
+            # Layout content (below title bar with padding)
+            @content.layout(BoxConstraints.tight(size), Vec2.zero)
+        end
 
-            # Track position when layout happened (for drag offset calculation)
-            @children_layout_position = Vec2.new(x, y)
+        # A move is its layer's composite: the layer pulls its bounds (compute_bounds_for_layer) and its position_rev
+        # wakes the frame - nothing repaints (an O(1) drag). Its content is laid out relative to it, so nothing below
+        # moved but the readers of an absolute position.
+        protected def note_position_change : Nil
+            Widget::Counters.position_changes &+= 1 # instrumentation
+            if layer = @internal_layer
+                layer.bump_position_rev
+                touch_position_readers_below(layer)
+            end
+        end
+
+        # Its place within `area` at `size`. The x the user moved keeps MIN_VISIBLE_MARGIN visible, as the drag does;
+        # any other x is the ask, shifted inside the area (the left edge wins in an area narrower than the panel). The
+        # y the user moved keeps its title bar inside; any other y is the ask, shifted up inside (the top wins for a
+        # panel taller than the area - its height is not capped). No fit during a gesture: a rebuild mid-press must
+        # not move the panel under the cursor - the release lays out again; the title bar stays inside meanwhile.
+        private def place(area : Rect, size : Size, title_height : Float64) : Vec2
+            new_x = if user_moved_x
+                        # The left edge may go up to (width - MIN_VISIBLE_MARGIN) off-screen
+                        x.clamp(area.x - size.width + MIN_VISIBLE_MARGIN, area.x + area.width - MIN_VISIBLE_MARGIN)
+                    elsif interaction_mode == InteractionMode::Idle
+                        Math.max(area.x, Math.min(@asked_x, area.x + area.width - size.width))
+                    else
+                        x
+                    end
+            new_y = if user_moved_y || interaction_mode != InteractionMode::Idle
+                        y.clamp(area.y, area.bottom - title_height)
+                    else
+                        Math.max(area.y, Math.min(@asked_y, area.bottom - size.height))
+                    end
+            Vec2.new(new_x, new_y)
         end
 
         # Override add_child to redirect user children to content widget
@@ -812,78 +856,6 @@ module CrymbleUI
         # Polymorphic rendering control - skip rendering if closed
         def skip_render? : Bool
             closed
-        end
-
-        # Keep the panel within its window - called by Window#perform_layout on every layout, after the panel's
-        # own (which derived its width and grew its height). A maximized panel fills the window. The x the user
-        # moved keeps MIN_VISIBLE_MARGIN visible, as the drag does; any other x is the ask, shifted inside the
-        # window (the left edge wins in a window narrower than the panel). The y the user moved keeps its title
-        # bar inside; any other y is the ask, shifted up inside (the top wins for a panel taller than the window -
-        # its height is not capped). No fit during a gesture: a rebuild mid-press must not move the panel under
-        # the cursor - the release lays out again; the title bar stays inside meanwhile.
-        def constrain_to_window_bounds(window_bounds : Rect)
-            # If maximized, fill the new window bounds — but never below the
-            # panel minimum (an absurdly narrow window must not yield a negative
-            # content area). The panel may then slightly overhang a sub-minimum
-            # window; that is harmless and far better than corrupt geometry.
-            if maximized
-                fit_w = Math.max(MIN_PANEL_SIZE, window_bounds.width)
-                fit_h = Math.max(MIN_PANEL_SIZE, window_bounds.height)
-                if x != window_bounds.x || y != window_bounds.y ||
-                   width != fit_w || height != fit_h
-                    @x.set(window_bounds.x)       # .set, not the setter: not an ask
-                    @y.set(window_bounds.y)       # .set, not the setter: not an ask
-                    @width.set(fit_w)             # .set, not the setter: not an ask
-                    self.height = fit_h           # write → setter
-                    @bounds = Rect.new(x, y, width, height)
-                    # Re-flow children NOW. Window.perform_layout already
-                    # called panel.layout earlier in this pass, using the
-                    # pre-resize width/height — so the chrome and the
-                    # content widgets are still positioned for the old
-                    # size. mark_needs_layout alone defers the fix to
-                    # whichever future pass picks it up, leaving stale
-                    # content in the meantime (visible as a maximized
-                    # panel-border with old-size content inside).
-                    perform_layout(
-                        BoxConstraints.tight(Size.new(width, height)),
-                        Vec2.new(x, y)
-                    )
-                end
-                return
-            end
-
-            new_x = if user_moved_x
-                        # The left edge may go up to (width - MIN_VISIBLE_MARGIN) off-screen
-                        x.clamp(window_bounds.x - width + MIN_VISIBLE_MARGIN,
-                            window_bounds.x + window_bounds.width - MIN_VISIBLE_MARGIN)
-                    elsif interaction_mode == InteractionMode::Idle
-                        Math.max(window_bounds.x, Math.min(@asked_x, window_bounds.x + window_bounds.width - width))
-                    else
-                        x
-                    end
-            new_y = if user_moved_y || interaction_mode != InteractionMode::Idle
-                        y.clamp(window_bounds.y, window_bounds.bottom - title_bar_height)
-                    else
-                        Math.max(window_bounds.y, Math.min(@asked_y, window_bounds.bottom - height))
-                    end
-
-            # Only update if position changed
-            if new_x != x || new_y != y
-                @x.set(new_x)       # .set, not the setter: not an ask
-                @y.set(new_y)       # .set, not the setter: not an ask
-                @bounds = Rect.new(x, y, width, height)
-                # Pull-based: layer.bounds will auto-update from compute_bounds_for_layer
-            end
-        end
-
-        # Get the content area rect for clipping
-        def content_area : Rect
-            Rect.new(
-                x,
-                y + title_bar_height,
-                width,
-                height - title_bar_height
-            )
         end
 
         # Generate primitives for rendering
@@ -903,13 +875,13 @@ module CrymbleUI
             @last_hit_point = point
 
             # Check if close button was clicked
-            if @closeable && close_button_rect.contains_point(point)
+            if closeable && close_button_rect.contains_point(point)
                 return self  # Return self so on_click gets called for close button
             end
 
             # Check if we're over a resize edge/corner - intercept before children
             # Skip when maximized (no resize allowed, let window handle edge events)
-            if @resizable && !maximized && get_resize_edge(point) != ResizeEdge::None
+            if resizable && !maximized && get_resize_edge(point) != ResizeEdge::None
                 return self  # Return self so on_mouse_down gets called for resize
             end
 
@@ -924,6 +896,18 @@ module CrymbleUI
             self
         end
 
+        # The resize cursor over a handle - hit_test hands the handles to the panel, before its children - else none
+        def preferred_cursor(point : Vec2) : CursorType?
+            return nil if maximized # a maximized panel does not resize (get_resize_edge: nor a fixed one)
+            case get_resize_edge(point)
+            when ResizeEdge::None                            then nil
+            when ResizeEdge::TopLeft, ResizeEdge::BottomRight then CursorType::SizeNWSE
+            when ResizeEdge::TopRight, ResizeEdge::BottomLeft then CursorType::SizeNESW
+            when ResizeEdge::Left, ResizeEdge::Right         then CursorType::SizeHorizontal
+            else                                                  CursorType::SizeVertical
+            end
+        end
+
         # Handle clicks on panel (close button or bring to front)
         def on_click
             if @last_hit_point
@@ -934,7 +918,7 @@ module CrymbleUI
                     return
                 end
                 # Check if close button was clicked
-                if @closeable && close_button_rect.contains_point(hit_point)
+                if closeable && close_button_rect.contains_point(hit_point)
                     close
                     return
                 end
@@ -943,37 +927,31 @@ module CrymbleUI
         end
 
         # Mouse down - start drag or resize
+        # A press starts a gesture: its mode (the settle reads it) and its plain state (no layout reads it)
         def on_mouse_down(point : Vec2, button : MouseButton = MouseButton::Left)
             return if closed
 
             # Bring this panel to front
             bring_to_front
 
-            # Title-bar right-click → dedicated handler. Routed here
-            # rather than via the generic `on_right_click_handler`
-            # bubble (super below) so application code can attach to
-            # title-bar gestures without coordinate-gating body
-            # right-clicks that inner widgets (VirtualMatrix etc.)
-            # should claim.
-            if button == MouseButton::Right
-                if (h = @on_title_bar_right_click_handler) &&
-                   Rect.new(x, y, width, title_bar_height).contains_point(point)
-                    h.call(point)
-                    return
-                end
-            end
-
             # Also call super to handle any parent panel (nested panels)
             super(point, button)
 
+            # What the press makes this panel do - resize, maximize, move - is its act, through the gate: a disabled
+            # panel is raised (above) and does none of it
+            act { press_frame(point) } if button.left? # the frame moves, resizes and maximizes by the Left button
+        end
+
+        # A press on this panel's frame: a resize from its edge, or on its title bar a double-click's maximize or a move
+        private def press_frame(point : Vec2) : Nil
             # Check for resize edge/corner first (blocked when maximized)
-            if @resizable && !maximized
+            if resizable && !maximized
                 edge = get_resize_edge(point)
                 if edge != ResizeEdge::None
-                    self.interaction_mode = InteractionMode::Resizing  # write → setter
-                    self.resize_edge = edge                            # write → setter
-                    self.resize_start_pos = point                      # write → setter
-                    self.press_start_bounds = Rect.new(x, y, width, height)   # write → setter
+                    self.interaction_mode = InteractionMode::Resizing
+                    self.resize_edge = edge
+                    self.resize_start_pos = point
+                    self.press_start_bounds = Rect.new(x, y, width, height)
                     return
                 end
             end
@@ -982,7 +960,7 @@ module CrymbleUI
             title_bar = Rect.new(x, y, width, title_bar_height)
             if title_bar.contains_point(point)
                 # Don't process if clicking close button
-                if @closeable && close_button_rect.contains_point(point)
+                if closeable && close_button_rect.contains_point(point)
                     return
                 end
 
@@ -991,24 +969,20 @@ module CrymbleUI
                     return
                 end
 
-                # Check for double-click to toggle maximize
-                now = Time.instant
-                diff = @last_title_click_point - point
-                distance = Math.sqrt(diff.x * diff.x + diff.y * diff.y)
-                if (now - @last_title_click_time).total_milliseconds < DOUBLE_CLICK_THRESHOLD_MS &&
-                   distance < 10.0
+                # A double-click toggles maximize
+                second = @first_title_click.press(point, DOUBLE_CLICK_THRESHOLD_MS.milliseconds) do |first, now|
+                    first.distance_to(now) < DOUBLE_CLICK_DISTANCE
+                end
+                if second
                     toggle_maximize
-                    @last_title_click_time = Time.instant  # Reset to prevent triple-click
                     return
                 end
-                @last_title_click_time = now
-                @last_title_click_point = point
 
                 # Start dragging (blocked when maximized)
-                if @draggable && !maximized
-                    self.interaction_mode = InteractionMode::Dragging      # write → setter
-                    self.drag_offset = Vec2.new(point.x - x, point.y - y)  # write → setter
-                    self.press_start_bounds = Rect.new(x, y, width, height) # write → setter
+                if draggable && !maximized
+                    self.interaction_mode = InteractionMode::Dragging
+                    self.drag_offset = Vec2.new(point.x - x, point.y - y)
+                    self.press_start_bounds = Rect.new(x, y, width, height)
 
                     # Trigger render to remove panel from main cache
                     mark_needs_render
@@ -1016,8 +990,16 @@ module CrymbleUI
             end
         end
 
-        # Mouse move - update position if dragging, or size if resizing
+        # Mouse move - update position if dragging, or size if resizing. The gesture goes on as the panel's act, through
+        # the gate: a panel disabled mid-drag (a rebuild carries the gesture) moves no further; its release still ends it.
+        # The gesture writes the geometry plainly: the panel lays itself out once a frame however many moves came (the
+        # flush coalesces) - a move at the same size takes its children's skip path and composites its layer elsewhere
+        # (note_position_change), a resize lays its content out at the new size.
         def on_mouse_move(point : Vec2)
+            act { follow_press(point) }
+        end
+
+        private def follow_press(point : Vec2) : Nil
             if interaction_mode == InteractionMode::Dragging
                 # Update position
                 new_x = point.x - drag_offset.x
@@ -1035,122 +1017,52 @@ module CrymbleUI
                     min_y = area.y
                     max_y = area.y + area.height - title_bar_height
 
-                    @x.set(new_x.clamp(min_x, max_x))  # in-place: hot drag loop
-                    @y.set(new_y.clamp(min_y, max_y))  # in-place: hot drag loop
-                else
-                    @x.set(new_x)  # in-place: hot drag loop
-                    @y.set(new_y)  # in-place: hot drag loop
+                    new_x = new_x.clamp(min_x, max_x)
+                    new_y = new_y.clamp(min_y, max_y)
                 end
+                set_geometry(new_x, new_y, width, height)
                 self.user_moved_x = true if !user_moved_x && x != press_start_bounds.x
                 self.user_moved_y = true if !user_moved_y && y != press_start_bounds.y
-
-                # Calculate drag delta
-                drag_delta = Vec2.new(x - @bounds.x, y - @bounds.y)
-
-                # Update bounds
-                @bounds = Rect.new(x, y, width, height)
-
-                # NOTE: No layout_children needed during drag!
-                # Children absolute positions will be updated in on_mouse_up
-                # During drag, hit testing is not needed (mouse is held down)
-
-                # NOTE: No mark_needs_render needed during drag!
-                # Pull-based: layer.bounds auto-updates from compute_bounds_for_layer
-                # This achieves O(1) drag performance - zero re-renders!
-                # But the COMPOSITE position changed: bump the layer's position_rev so the version-keyed
-                # pull trigger (frame_aggregate_rev) sees the move and re-composites — still O(1), no
-                # widget re-render. Without this the pull path is blind and only the event-loop push repaints.
-                @internal_layer.try(&.bump_position_rev)
             elsif interaction_mode == InteractionMode::Resizing
-                # Calculate deltas
-                dx = point.x - resize_start_pos.x
-                dy = point.y - resize_start_pos.y
-
-                # Update size/position based on resize edge
-                # (writes use in-place .set: hot resize loop)
+                # Each axis on its own (resize_axis), then one write. A resize floor is `{x, min}.max`: unbounded above.
                 rsb = press_start_bounds
                 min_h = panel_min_height # cached content floor (recomputed only on structural relayout)
                 min_w = panel_min_width  # the width dual (cached; the resize fast-path reads it)
-                case resize_edge
-                when ResizeEdge::Right
-                    @width.set((rsb.width + dx).clamp(min_w, Float64::MAX))
-                when ResizeEdge::Bottom
-                    @height.set((rsb.height + dy).clamp(min_h, Float64::MAX))
-                when ResizeEdge::Left
-                    new_width = (rsb.width - dx).clamp(min_w, Float64::MAX)
-                    @x.set(rsb.x + (rsb.width - new_width))
-                    @width.set(new_width)
-                when ResizeEdge::Top
-                    new_height = (rsb.height - dy).clamp(min_h, Float64::MAX)
-                    @y.set(rsb.y + (rsb.height - new_height))
-                    @height.set(new_height)
-                when ResizeEdge::BottomRight
-                    @width.set((rsb.width + dx).clamp(min_w, Float64::MAX))
-                    @height.set((rsb.height + dy).clamp(min_h, Float64::MAX))
-                when ResizeEdge::BottomLeft
-                    new_width = (rsb.width - dx).clamp(min_w, Float64::MAX)
-                    @x.set(rsb.x + (rsb.width - new_width))
-                    @width.set(new_width)
-                    @height.set((rsb.height + dy).clamp(min_h, Float64::MAX))
-                when ResizeEdge::TopRight
-                    @width.set((rsb.width + dx).clamp(min_w, Float64::MAX))
-                    new_height = (rsb.height - dy).clamp(min_h, Float64::MAX)
-                    @y.set(rsb.y + (rsb.height - new_height))
-                    @height.set(new_height)
-                when ResizeEdge::TopLeft
-                    new_width = (rsb.width - dx).clamp(min_w, Float64::MAX)
-                    new_height = (rsb.height - dy).clamp(min_h, Float64::MAX)
-                    @x.set(rsb.x + (rsb.width - new_width))
-                    @y.set(rsb.y + (rsb.height - new_height))
-                    @width.set(new_width)
-                    @height.set(new_height)
-                end
+                edge = resize_edge
+                new_x, new_width = resize_axis(edge.left?, edge.right?, rsb.x, rsb.width, point.x - resize_start_pos.x, min_w, x, width)
+                new_y, new_height = resize_axis(edge.top?, edge.bottom?, rsb.y, rsb.height, point.y - resize_start_pos.y, min_h, y, height)
+                # On the layout grid BY EDGES: a left or top resize keeps the opposite edge exactly where it was
+                left = Fixed.snap_f(new_x)
+                top = Fixed.snap_f(new_y)
+                set_geometry(left, top, Fixed.snap_f(new_x + new_width) - left, Fixed.snap_f(new_y + new_height) - top)
 
                 self.user_sized = true if !user_sized && width != rsb.width
                 self.user_moved_x = true if !user_moved_x && x != rsb.x # the left edge moves the panel
                 self.user_moved_y = true if !user_moved_y && y != rsb.y # so does the top
+            end
+        end
 
-                # Update bounds
-                @bounds = Rect.new(x, y, width, height)
-                # Pull-based: layer.bounds auto-updates from compute_bounds_for_layer
-
-                # Coalesce the re-layout to ONCE PER FRAME, and keep the render SELECTIVE. The event
-                # loop drains every pending mouse-move then renders once, so laying out per event ran
-                # the full content layout dozens of times per frame (measures exploded, drag jerky).
-                # And mark_needs_layout would force the panel layer to NeedsLayout → a FULL render that
-                # re-composites every cached widget each frame (the 400-button re-blit cost). Instead:
-                # flag the panel + mark_needs_render; pre_render_flush runs layout_children ONCE per
-                # frame, before the layer collects its dirty widgets. layout_children marks only the
-                # children whose bounds actually changed (the revealed/reflowed ones), so the layer
-                # renders SELECTIVELY — not a full re-blit.
-                @resize_relayout_pending = true
-                mark_needs_render
+        # One axis of a resize by `delta` from the press (`start`, `extent`: the axis of the bounds at the press): the
+        # near side (left, top) changes the size and moves the origin by as much, so the far edge stays; the far side
+        # changes the size only; neither leaves the axis as it is (`pos`, `size`). Answers {origin, size}.
+        private def resize_axis(near : Bool, far : Bool, start : Float64, extent : Float64, delta : Float64,
+                                floor : Float64, pos : Float64, size : Float64) : {Float64, Float64}
+            if near
+                size = {extent - delta, floor}.max
+                {start + (extent - size), size}
+            elsif far
+                {pos, {extent + delta, floor}.max}
+            else
+                {pos, size}
             end
         end
 
         # Mouse up - stop dragging or resizing
         def on_mouse_up(point : Vec2, button : MouseButton = MouseButton::Left)
-            was_dragging = interaction_mode == InteractionMode::Dragging
-            was_resizing = interaction_mode == InteractionMode::Resizing
-
-            # Update children positions/sizes after drag or resize
-            if was_dragging || was_resizing
-                @resize_relayout_pending = false # the layout below + the on-release full layout cover it
-                layout_children
-            end
-
-            self.interaction_mode = InteractionMode::Idle  # write → setter
-            self.resize_edge = ResizeEdge::None            # write → setter
-
-            # After interaction ends, trigger FULL layout to rebuild panel cache
-            # (mark_needs_layout instead of mark_needs_render to force cache rebuild)
-            if was_dragging || was_resizing
-                mark_needs_layout
-            end
-
-            # Note: No special handling needed after resize - selective rendering
-            # with drag_offset_since_layout (in layer_renderer.cr) handles ghost pixels
-            # during resize without triggering full layout or performance issues
+            # The settle reads the mode: the release settles the panel (its own layout, this frame). The layer's damage
+            # repaint clears where widgets moved or left, so a resize leaves no ghost pixels.
+            self.interaction_mode = InteractionMode::Idle
+            self.resize_edge = ResizeEdge::None
         end
 
         # Set callback invoked when panel is closed
@@ -1163,8 +1075,7 @@ module CrymbleUI
             if callback = @on_closed_callback
                 callback.call
             else
-                self.closed = true  # write → setter
-                mark_needs_layout
+                self.closed = true  # write → setter: what the panel paints, never its size (nothing to lay out)
                 # Trigger app rebuild to update dynamic content (e.g., panel counts)
                 Widget.app?.try(&.request_rebuild)
             end
@@ -1173,7 +1084,6 @@ module CrymbleUI
         # Open/show this panel
         def open
             self.closed = false  # write → setter
-            mark_needs_layout
             # Trigger app rebuild to update dynamic content (e.g., panel counts)
             Widget.app?.try(&.request_rebuild)
         end
@@ -1181,7 +1091,6 @@ module CrymbleUI
         # Toggle panel open/closed
         def toggle
             self.closed = !closed  # write → setter (RHS read via getter)
-            mark_needs_layout
             # Trigger app rebuild to update dynamic content (e.g., panel counts)
             Widget.app?.try(&.request_rebuild)
         end
@@ -1194,30 +1103,18 @@ module CrymbleUI
             self.pre_maximize_bounds = Rect.new(x, y, width, height)  # write → setter
 
             # Set to window bounds
-            @x.set(window_bounds.x)           # .set, not the setter: not an ask
-            @y.set(window_bounds.y)           # .set, not the setter: not an ask
-            @width.set(window_bounds.width)   # .set, not the setter: not an ask
-            self.height = window_bounds.height # write → setter
-            self.maximized = true             # write → setter
-
-            # Update bounds and trigger layout
-            @bounds = Rect.new(x, y, width, height)
-            mark_needs_layout
+            set_geometry(window_bounds.x, window_bounds.y, window_bounds.width, window_bounds.height) # not an ask
+            self.maximized = true
         end
 
         # Restore panel to pre-maximize bounds
         def restore
             return unless maximized
 
-            @x.set(pre_maximize_bounds.x)           # .set: not an ask (an unmoved panel re-derives it)
-            @y.set(pre_maximize_bounds.y)           # .set: not an ask (an unmoved panel re-derives it)
-            @width.set(pre_maximize_bounds.width)   # .set: not an ask (an unsized panel re-derives it)
-            self.height = pre_maximize_bounds.height # write → setter
-            self.maximized = false                  # write → setter
-
-            # Update bounds and trigger layout
-            @bounds = Rect.new(x, y, width, height)
-            mark_needs_layout
+            # not the setters: not an ask (an unmoved or unsized panel re-derives it)
+            pmb = pre_maximize_bounds
+            set_geometry(pmb.x, pmb.y, pmb.width, pmb.height)
+            self.maximized = false
         end
 
         # Toggle maximize/restore state
@@ -1281,7 +1178,7 @@ module CrymbleUI
 
         # Override mark_needs_render to also mark Chrome child
         # This ensures titlebar color updates immediately when z-order changes
-        def mark_needs_render
+        def mark_needs_render : Nil
             super  # Mark self for render
             @chrome.mark_needs_render if @chrome  # Also mark Chrome (titlebar) for re-render
         end
@@ -1289,67 +1186,51 @@ module CrymbleUI
         # The close button, in the panel's parent space (where x and y are). Public: Chrome hit-tests it and the
         # test Driver presses it.
         def close_button_rect : Rect
-            # Position close button in top-right corner of title bar
-            btn_size = close_button_size
-            btn_padding = close_button_padding
-            btn_x = x + width - btn_size - btn_padding
-            btn_y = y + (title_bar_height - btn_size) / 2.0
-            Rect.new(btn_x, btn_y, btn_size, btn_size)
+            title_button_rect(1, Vec2.new(x, y))
         end
 
         # The maximize button, left of the close button, in the same space.
         def maximize_button_rect : Rect
+            title_button_rect(2, Vec2.new(x, y))
+        end
+
+        # The title bar's `slot`-th button from the right (1: close, 2: maximize), vertically centred, its x and y
+        # counted from `origin` (the panel's own: the parent space; the chrome's: zero)
+        protected def title_button_rect(slot : Int32, origin : Vec2) : Rect
             btn_size = close_button_size
             btn_padding = close_button_padding
-            btn_x = x + width - (btn_size * 2) - (btn_padding * 2)
-            btn_y = y + (title_bar_height - btn_size) / 2.0
-            Rect.new(btn_x, btn_y, btn_size, btn_size)
+            btn_x = origin.x + width - (btn_size * slot) - (btn_padding * slot)
+            Rect.new(btn_x, origin.y + (title_bar_height - btn_size) / 2.0, btn_size, btn_size)
         end
 
         # Detect which resize edge/corner is at the given point
         def get_resize_edge(point : Vec2) : ResizeEdge
-            return ResizeEdge::None unless @resizable
+            return ResizeEdge::None unless resizable
 
-            # Check if point is inside panel area (using x, y, width, height)
-            return ResizeEdge::None if point.x < x || point.x > x + width
-            return ResizeEdge::None if point.y < y || point.y > y + height
+            # Inside the panel: half-open, as every point test (Rect#contains_point)
+            return ResizeEdge::None unless Rect.new(x, y, width, height).contains_point(point)
 
-            # Check if point is near panel edges (inside the panel)
-            # Distance from each edge (positive values mean inside the panel)
-            dist_left = point.x - x
-            dist_right = (x + width) - point.x
-            dist_top = point.y - y
-            dist_bottom = (y + height) - point.y
+            # The handle is the RESIZE_HANDLE_SIZE units inside each edge: [x, x+8) on the left, [x+w-8, x+w) on the
+            # right - at whole-pixel edges the columns x .. x+7 and x+w-8 .. x+w-1, the last the panel paints. A corner
+            # is both its edges.
+            handle_side(point.y, y, height, ResizeEdge::Top, ResizeEdge::Bottom) |
+                handle_side(point.x, x, width, ResizeEdge::Left, ResizeEdge::Right)
+        end
 
-            near_left = dist_left < RESIZE_HANDLE_SIZE && dist_left >= 0
-            near_right = dist_right < RESIZE_HANDLE_SIZE && dist_right >= 0
-            near_top = dist_top < RESIZE_HANDLE_SIZE && dist_top >= 0
-            near_bottom = dist_bottom < RESIZE_HANDLE_SIZE && dist_bottom >= 0
-
-            # Check corners first (priority over edges)
-            return ResizeEdge::TopLeft if near_top && near_left
-            return ResizeEdge::TopRight if near_top && near_right
-            return ResizeEdge::BottomLeft if near_bottom && near_left
-            return ResizeEdge::BottomRight if near_bottom && near_right
-
-            # Check edges
-            return ResizeEdge::Top if near_top
-            return ResizeEdge::Bottom if near_bottom
-            return ResizeEdge::Left if near_left
-            return ResizeEdge::Right if near_right
-
-            ResizeEdge::None
+        # The handle on one axis at `pos`: the near side's (`start` + RESIZE_HANDLE_SIZE, open), the far side's (the
+        # last RESIZE_HANDLE_SIZE units to `start + extent`), or None. Where the two overlap (a panel under 16 units)
+        # the near side wins: top over bottom, left over right.
+        private def handle_side(pos : Float64, start : Float64, extent : Float64, near : ResizeEdge, far : ResizeEdge) : ResizeEdge
+            return near if pos - start < RESIZE_HANDLE_SIZE
+            (start + extent) - pos <= RESIZE_HANDLE_SIZE ? far : ResizeEdge::None
         end
 
         # Programmatic movement API (for testing and animation)
-        # Moves panel to absolute position and updates child positions. An app move: through the x and y
-        # setters, so the new position is the panel's ask (kept inside the window like the build's x:/y:)
+        # Moves panel to absolute position. An app move: through the x and y setters, so the new position is the
+        # panel's ask (kept inside the window like the build's x:/y:) - the panel lays itself out there
         def move_to(new_x : Float64, new_y : Float64)
-            self.x = new_x  # write → setter
-            self.y = new_y  # write → setter
-            @bounds = Rect.new(x, y, width, height)
-            layout_children
-            mark_needs_render
+            self.x = new_x
+            self.y = new_y
         end
 
         # Moves panel by relative offset and updates child positions
@@ -1357,47 +1238,9 @@ module CrymbleUI
             move_to(x + dx, y + dy)
         end
 
-        # Set by on_mouse_move during a resize drag; consumed once per frame by pre_render_flush.
-        @resize_relayout_pending : Bool = false
-
-        # Once-per-frame coalescing hook (called by the renderer before the layer collects its
-        # dirty widgets). A fast resize drag fires many mouse-moves between frames; each only flags
-        # this, so the full content layout runs exactly ONCE per frame here — and because
-        # layout_children marks only changed children needs_render, the layer renders selectively.
-        def pre_render_flush
-            if @resize_relayout_pending
-                @resize_relayout_pending = false
-                layout_children
-            end
-        end
-
-        # Re-layout children within the panel (must match perform_layout logic)
-        private def layout_children
-            # Layout chrome (title bar area)
-            chrome_constraints = BoxConstraints.tight(Size.new(width, title_bar_height))
-            @chrome.layout(chrome_constraints, Vec2.zero)
-
-            # Layout content (Content computes its own position based on menubar presence)
-            content_constraints = BoxConstraints.tight(Size.new(width, height))
-            @content.layout(content_constraints, Vec2.zero)
-
-            # Track position when layout happened
-            @children_layout_position = Vec2.new(x, y)
-        end
-
-        # Get drag offset since last layout (for selective rendering during drag)
-        def drag_offset_since_layout : Vec2
-            Vec2.new(x - @children_layout_position.x, y - @children_layout_position.y)
-        end
-
         # Check if panel is being dragged
         def dragging? : Bool
             interaction_mode == InteractionMode::Dragging
-        end
-
-        # Check if panel is being resized
-        def resizing? : Bool
-            interaction_mode == InteractionMode::Resizing
         end
 
         # Debug getters for resize state (to diagnose reconciliation issues) are now

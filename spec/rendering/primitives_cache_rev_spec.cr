@@ -13,7 +13,7 @@ require "../../src/testing/test_renderer"
 # Reads the theme LIVE (no construction-time snapshot). Default cache_policy
 # is Dynamic, so this exercises the exact `needs_render? || nil` branch the re-keying targets.
 private class LiveThemeWidget < CrymbleUI::Widget
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(50.0, 20.0)
   end
 

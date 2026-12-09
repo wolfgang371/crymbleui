@@ -13,15 +13,17 @@ module CrymbleUI
   # that didn't even hold the data we assumed it did.)
   module RenderDebug
     # Dump all active layers under `root` to `dir` (PNG per layer + report.txt). Returns the report.
-    # Cheap and on-demand — wire it to a dev keybind, never to a per-frame path.
-    def self.dump(root : Widget, dir : String = "/tmp/render_dump") : String
+    # Cheap and on-demand, never on a per-frame path. Opt-in: no chord is built in - an app that wants one registers
+    # it, e.g. `register_shortcut("Ctrl+Shift+D") { puts RenderDebug.dump(root.not_nil!) }` in its build. It writes
+    # files, so it raises on the web flavour.
+    def self.dump(root : Widget, dir : String = File.join(Dir.tempdir, "render_dump")) : String
       Dir.mkdir_p(dir)
       report = String.build do |s|
         layers = Layer.composite_order(root) # what the compositor draws, back to front
         s << "=== render dump (#{layers.size} layers, composite order) ===\n"
         layers.each do |layer|
           b = layer.backend
-          buf = (b && b.responds_to?(:width)) ? "#{b.width}x#{b.height}" : "none"
+          buf = b ? "#{b.width}x#{b.height}" : "none"
           s << "\nLAYER #{layer.id}  z=#{layer.z_index}  bounds=#{layer.bounds}  scroll=#{layer.scroll_offset}" \
                "  buffer_origin=#{layer.buffer_origin}  viewport_cache=#{layer.viewport_cache}" \
                "  backend=#{buf}  needs_render=#{layer.needs_render?}  widgets=#{layer.widgets.size}\n"

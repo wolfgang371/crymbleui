@@ -9,8 +9,9 @@ require "./popup_host"
 module CrymbleUI
   # MultiComboBox widget — multi-select dropdown via `selected : Set(Int32)`.
   #
-  # The Set overload of `combo_box(items, selected: Set{...})` in the DSL
-  # builds this widget.  The single-select `ComboBox` is entirely untouched.
+  # The Set overload of `combo_box(items, selected: Set{...})` in the DSL builds this widget. Its closed box is the
+  # ComboBox's (PopupHost: the keys, the type-ahead, the measure and paint, the open and the carry of its list); what
+  # differs is data - the selection (a Set), the shown summary, the list's checkable mode.
   #
   # ## Interaction contract
   # - Clicking a row's ✓ gutter TOGGLES membership and KEEPS the popup open.
@@ -29,13 +30,14 @@ module CrymbleUI
   #   actually changed the Set (build value changed) vs when the widget just mutated its
   #   own copy (build value unchanged → preserve widget state via the identity-carried Source).
   #
+  # ## The selection is a set of INDICES (by contract)
+  # It is the value the app holds - indices into `items`. A rebuild that gives the box other items remaps nothing: the
+  # same indices now name the items at those places (an app that wants the items kept maps them itself). A list open
+  # across that rebuild stays open and shows the new items in place (ComboBoxPopup#relist).
+  #
   class MultiComboBox < Widget
     include PrimitiveBuilder
     include PopupHost
-
-    BORDER_WIDTH = 1.0
-    PADDING      = 4.0
-    FONT_SCALE   =   0
 
     @items : Array(String)
 
@@ -58,40 +60,20 @@ module CrymbleUI
       @selection.set(value)
     end
 
-    reconcile_property popup_open : Bool = false
-
     # per-item background colors for the popup rows — mirrors ComboBox's
     # `text_background_colors`. The shared ComboBoxPopup applies `colors[original_index]`;
     # embrace uses it to highlight the pinned branch and mute the non-mergeable ones.
     reactive_property text_background_colors : Array(Color)?
 
-    @explicit_width : Float64?
+    # The closed box's background override (nil: the theme's combo background) - e.g. to tint a highlighted cell
+    reactive_property background_color : Color?
+
     @summary : (Set(Int32) -> String)?
     # The host callback: handed the COMPLETE new selection after any change (gutter
     # toggle, select-all, or a body-click select-one). The app just stores it — no
     # per-item deltas to re-apply (which an app with default-seeding can't round-trip).
     @on_change : Proc(Set(Int32), Nil)?
 
-    @current_popup : ComboBoxPopup?
-    @expanding : Bool = false
-    @was_proxy_focused : Bool = false
-
-    def popup_open? : Bool
-      @popup_open
-    end
-
-    def current_popup : ComboBoxPopup?
-      @current_popup
-    end
-
-    def collapsed? : Bool
-      !@popup_open
-    end
-
-    def focusable? : Bool
-      true
-    end
-
     def initialize(
       items : Array(String),
       selected : Set(Int32),
@@ -99,21 +81,14 @@ module CrymbleUI
       id : String? = nil,
       summary : (Set(Int32) -> String)? = nil,
       text_background_colors : Array(Color)? = nil,
+      background_color : Color? = nil,
       &block : Set(Int32) -> Nil
     )
-      super(id: id)
-      @items = items
-      # Two independent dupes: the Source's live value + the reconcile build-shadow.
-      # Neither references the app's Set (the widget never mutates the app's Set).
-      @selection = Source(Set(Int32)).new(selected.dup)
-      @_build_selected = selected.dup
-      @explicit_width = width
-      @summary = summary
-      @text_background_colors = Source(Array(Color)?).new(text_background_colors)
+      initialize(items, selected, width, id, summary, text_background_colors, background_color)
       @on_change = block
     end
 
-    # No-block twin
+    # Without a callback (the block form above forwards to it)
     def initialize(
       items : Array(String),
       selected : Set(Int32),
@@ -121,7 +96,9 @@ module CrymbleUI
       id : String? = nil,
       summary : (Set(Int32) -> String)? = nil,
       text_background_colors : Array(Color)? = nil,
+      background_color : Color? = nil,
     )
+      @background_color = Source(Color?).new(background_color)
       super(id: id)
       @items = items
       @selection = Source(Set(Int32)).new(selected.dup)
@@ -129,7 +106,6 @@ module CrymbleUI
       @explicit_width = width
       @summary = summary
       @text_background_colors = Source(Array(Color)?).new(text_background_colors)
-      @on_change = nil
     end
 
     def label : String?
@@ -138,11 +114,20 @@ module CrymbleUI
 
     # ========== SUMMARY ==========
 
+    # The summary the closed box shows (without its "»"), fitted to `text_width` - the box's text width; the "»" is
+    # measured off it here. Asked with no width (measure, content_width): the summary without the name list -
+    # "(none)", the one name, or "N of M".
+    def shown_value(text_width : Float64? = nil) : String
+      summary_text(text_width.try { |w| w - Widget.measure_text("»", FontSizing.calculate_size(FONT_SCALE)).width })
+    end
+
     # The collapsed-cell label. A custom `summary` proc wins; otherwise the default
     # makes good use of the cell width: nothing → "(none)"; one → just its name; many →
     # "N of M (name, name, …)" with the name list filling `max_width` px (truncated with
-    # an ellipsis). `max_width` is the pixel budget for the text (nil in measure, where
-    # only the height matters).
+    # an ellipsis). The brackets are shown only when at least one character of the list fits
+    # beside its ellipsis: brackets around a bare ellipsis are not, the box shows "N of M".
+    # `max_width` is the pixel budget for the text (nil in measure, where only the height
+    # matters).
     private def summary_text(max_width : Float64? = nil) : String
       if fn = @summary
         return fn.call(selected)
@@ -156,9 +141,11 @@ module CrymbleUI
       end
       base = "#{sel.size} of #{@items.size}"
       return base unless max_width
-      budget = max_width - Widget.measure_text("#{base} ()", font).width
-      return base if budget <= 0
-      "#{base} (#{fit_text(sel.map { |i| name_of(i) }.join(", "), budget, font)})"
+      room = max_width - Widget.measure_text("#{base} ()", font).width
+      # The shortcut of the rule below: in less room than the ellipsis alone, fit_text could only return "…"
+      return base if room < Widget.measure_text("…", font).width
+      names = fit_text(sel.map { |i| name_of(i) }.join(", "), room, font)
+      names == "…" ? base : "#{base} (#{names})" # "…" alone: not one character of the list (2+ names) was kept
     end
 
     private def name_of(i : Int32) : String
@@ -175,113 +162,19 @@ module CrymbleUI
       "#{s}…"
     end
 
-    # ========== MEASURE / LAYOUT ==========
+    # ========== THE LIST ==========
 
-    def measure(constraints : BoxConstraints) : Size
-      display_text = "»#{summary_text}"
-      font_size = FontSizing.calculate_size(FONT_SCALE)
-      text_size = Widget.measure_text(display_text, font_size)
-
-      natural_height = text_size.height + (PADDING + BORDER_WIDTH) * 2
-      height = natural_height
-      max_reasonable = natural_height * 2
-      if constraints.min_height == constraints.max_height && constraints.max_height.finite?
-        height = Math.min(constraints.max_height, max_reasonable)
-      elsif constraints.max_height.finite?
-        height = Math.min(height, constraints.max_height)
-      end
-
-      width = @explicit_width || constraints.max_width
-      width = Math.min(width, constraints.max_width) if constraints.max_width.finite?
-      width = 200.0 if !width.finite?
-
-      Size.new(width, height)
+    # The list an open shows (PopupHost#open_list), in checkable mode: its rows PULL their checked state from
+    # @selection and a gutter toggle mutates it; the list signals "changed" and the box hands the host the new full
+    # set. No push / refresh - the captured rows re-render when @selection changes.
+    private def build_list : ComboBoxPopup
+      ComboBoxPopup.new(items: @items, selected_index: list_highlight, max_height: LIST_MAX_HEIGHT,
+        text_background_colors: text_background_colors).tap(&.enable_checkable(@selection))
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      @bounds = Rect.new(position, size)
-
-      if @popup_open && (popup = @current_popup)
-        # Re-anchor with the SAME flip-above logic as the initial open, so a rebuild
-        # (e.g. a gutter toggle that keeps the popup open) doesn't snap it back below.
-        popup.bounds = Rect.new(popup_position(viewport_bounds, popup.bounds.height), popup.bounds.size)
-      end
-    end
-
-    # ========== PRIMITIVES ==========
-
-    def to_primitives(bounds : Rect) : Array(DrawPrimitive)
-      font_size = FontSizing.calculate_size(FONT_SCALE)
-      # Pixel budget for the summary text: cell width minus padding and the "»" prefix.
-      avail = bounds.width - PADDING * 2 - Widget.measure_text("»", font_size).width
-      display_text = "»#{summary_text(avail)}"
-      local_bounds = Rect.new(0.0, 0.0, bounds.width, bounds.height)
-
-      primitives do
-        fill_background(bounds, Theme.current.combo_background)
-        draw_rect(local_bounds, Theme.current.combo_border)
-        content_y = BORDER_WIDTH + PADDING
-        content_height = bounds.height - (BORDER_WIDTH + PADDING) * 2
-        text_y = vcentered_text_y(content_height, FONT_SCALE, content_y)
-        text_pos = Vec2.new(PADDING, text_y)
-        draw_text(display_text, text_pos, Theme.current.combo_text, FONT_SCALE)
-      end
-    end
-
-    # ========== EVENT HANDLERS ==========
-
-    def on_mouse_up(point : Vec2, button : MouseButton = MouseButton::Left)
-      expand if collapsed? && button == MouseButton::Left
-    end
-
-    def on_blur
-      collapse if @popup_open && !@expanding
-    end
-
-    def deactivate_proxy_focus
-      collapse if @popup_open && !@expanding
-      super
-    end
-
-    def on_key_down(key : SF::Keyboard::Key, control : Bool, shift : Bool, alt : Bool = false) : Bool
-      if collapsed? && (key.return? || key.enter?)
-        expand
-        return true
-      end
-      if @popup_open && key == SF::Keyboard::Key::Escape
-        collapse
-        return true
-      end
-      false
-    end
-
-    # ========== EXPAND / COLLAPSE ==========
-
-    def expand
-      return if @popup_open
-
-      popup = ComboBoxPopup.new(
-        items: @items,
-        selected_index: selected.first? || 0,
-        max_height: 200.0,
-        text_background_colors: text_background_colors
-      )
-
-      # Checkable mode: items PULL their checked state from @selection and mutate it on a
-      # gutter toggle; the popup signals "changed" and we hand the host the new full set.
-      # No push / refresh — the captured rows re-render automatically when @selection changes.
-      popup.enable_checkable(@selection, -> { notify_change })
-
-      # Body click selects ONLY that item, then closes.
-      popup.on_select = ->(idx : Int32, _val : String) { select_one(idx); collapse }
-      popup.on_cancel = -> { collapse }
-      popup.on_click_outside_callback = -> { collapse }
-      wire_popup_tab_callback(popup)
-
-      mount_popup(popup)
-
-      mark_needs_render
+    # The list's highlight starts on the lowest selected row (as a ComboBox's on its selection), else the first
+    private def list_highlight : Int32
+      selected.min? || 0
     end
 
     # Hand the host the COMPLETE new selection (a defensive dup so it can't alias @selection).
@@ -296,19 +189,12 @@ module CrymbleUI
       notify_change
     end
 
-    def collapse
-      return if collapsed?
-
-      unmount_popup
-    end
-
     # ========== RECONCILE ==========
 
     def copy_state_from(old_widget : Widget)
       # Carry the @selection Source OBJECT by identity (the @[Reconcile] ivar has no
-      # matching @_build_selection shadow → auto_copy copies it unconditionally) +
-      # popup_open + background_backend (super).
-      auto_copy_reconcile_properties(old_widget)
+      # matching @_build_selection shadow → auto_copy copies it unconditionally: PopupHost's
+      # copy_state_from), and the base widget state.
       super
 
       return unless old_widget.is_a?(MultiComboBox)
@@ -320,17 +206,16 @@ module CrymbleUI
       if @_build_selected != old.@_build_selected
         @selection.set(@_build_selected.dup)
       end
+    end
 
-      # Carry the open popup and re-point ONLY the notify/close callbacks to self.
-      # Items pull the identity-stable @selection Source — nothing else to re-wire.
-      if @popup_open && (popup = old.@current_popup)
-        @current_popup = popup
-        popup.on_change = -> { notify_change }
-        popup.on_select = ->(idx : Int32, _val : String) { select_one(idx); collapse }
-        popup.on_cancel = -> { collapse }
-        popup.on_click_outside_callback = -> { collapse }
-        wire_popup_tab_callback(popup)
-      end
+    # Point every callback of the list at THIS box - at the open, and on the box a rebuild carries the open list to
+    # (PopupHost#popup_carried; a closure left on the old box acts on a discarded tree): the shared lines
+    # (wire_list_shared: closing, the filter, the keys); a change of the selection is told; a click on a row's text
+    # selects ONLY that item, then the list closes.
+    private def wire_popup(popup : ComboBoxPopup) : Nil
+      wire_list_shared(popup)
+      popup.on_change = -> { notify_change }
+      popup.on_select = ->(idx : Int32, _val : String) { select_one(idx); collapse }
     end
   end
 end

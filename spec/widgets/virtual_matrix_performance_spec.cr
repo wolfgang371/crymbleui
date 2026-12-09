@@ -4,7 +4,7 @@ require "../../src/testing/test_renderer"
 require "../../src/rendering/layer_renderer"
 require "../../src/testing/configurable_matrix_adapter"
 
-# Adapter with sticky headers for blit-plan performance tests
+# Adapter with sticky headers (a sticky row and column) for the sticky-band performance tests
 class StickyBlitTestAdapter
   include CrymbleUI::Widgets::VirtualMatrix::MatrixAdapter
 
@@ -21,6 +21,45 @@ class StickyBlitTestAdapter
     TestVisibleCell.new("R#{row}C#{col}")
   end
 end
+
+# The cells standing on the matrix's sticky BAND layers (its chrome ScrollView's sticky row / column / corner layers)
+private def vmp_band_cells(matrix : CrymbleUI::VirtualMatrix) : Hash({Int32, Int32}, CrymbleUI::Widget)
+  matrix.active_cells.select { |_key, w| w.render_layer.try(&.id.starts_with?("sticky_")) || false }
+end
+
+# What a whole repaint of the bands draws: every widget on the sticky layers (cells and rulers), its primitives
+private def vmp_whole_band_primitives(matrix : CrymbleUI::VirtualMatrix) : Int32
+  sv = matrix.content_scroll_view.not_nil!
+  {sv.sticky_row_layer, sv.sticky_col_layer, sv.sticky_corner_layer}.sum do |layer|
+    layer ? layer.widgets.sum { |w| w.get_primitives(w.bounds).size } : 0
+  end
+end
+
+# How many window pixels differ from a fresh render of a new matrix (`make`) at the same scroll and size: scrolled
+# there, settled, then every layer the matrix shows cleared and rendered whole (a scroll's own frame is not the
+# oracle - it takes the path under test)
+private def vmp_fresh_diff(renderer : CrymbleUI::Testing::TestRenderer, matrix : CrymbleUI::VirtualMatrix,
+                           & : -> CrymbleUI::VirtualMatrix) : Int32
+  w, h = renderer.backend.width, renderer.backend.height
+  fresh_renderer = CrymbleUI::Testing::TestRenderer.new(w, h)
+  app = TestApp.new
+  fresh = yield
+  app.root_widget = fresh
+  app.build_tree
+  fresh.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(w.to_f, h.to_f)), CrymbleUI::Vec2.zero)
+  fresh_renderer.settle_rendering(app)
+  fresh.scroll_offset = matrix.scroll_offset
+  fresh_renderer.settle_rendering(app)
+  fresh.scroll_offset.should eq(matrix.scroll_offset) # instrument: the fresh render shows the same scroll
+  sv = fresh.content_scroll_view.not_nil!
+  {fresh.content_layer, fresh.cursor_overlay_layer, fresh.drag_overlay_layer, sv.content_layer, sv.scrollbar_layer,
+   sv.sticky_row_layer, sv.sticky_col_layer, sv.sticky_corner_layer}.each { |l| l.try(&.mark_needs_clear_and_render) }
+  fresh_renderer.settle_rendering(app)
+  a = renderer.backend.capture_region_pixels(0, 0, w, h)
+  b = fresh_renderer.backend.capture_region_pixels(0, 0, w, h)
+  a.zip(b).count { |(x, y)| x != y }
+end
+
 
 # Performance tests for VirtualMatrix
 # Verifies O(visible) behavior, not O(total grid size)
@@ -86,11 +125,16 @@ describe "VirtualMatrix performance" do
       constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
       matrix_100.layout(constraints, CrymbleUI::Vec2.zero)
 
+      # Primitives drawn into the layers (TestRenderer#primitive_count): the cells a damage layer draws into the layer
+      # included
+      drawn = ->{ renderer.primitive_count }
       renderer.settle_rendering(app_100)
       renderer.reset_counters
+      CrymbleUI::GpuWork.reset
       matrix_100.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), CrymbleUI::Vec2.new(200.0, 150.0))
       renderer.render_frame(app_100)
-      prims_100 = renderer.primitive_count
+      prims_100 = drawn.call
+      prims_100.should be > 0 # positive control: the step drew (a ratio of 0 to 0 says nothing)
 
       # Test with 1000 rows (10x more)
       app_1000 = TestApp.new
@@ -101,9 +145,10 @@ describe "VirtualMatrix performance" do
 
       renderer.settle_rendering(app_1000)
       renderer.reset_counters
+      CrymbleUI::GpuWork.reset
       matrix_1000.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), CrymbleUI::Vec2.new(200.0, 150.0))
       renderer.render_frame(app_1000)
-      prims_1000 = renderer.primitive_count
+      prims_1000 = drawn.call
 
       # O(visible) means primitive count should be similar (not 10x)
       # Allow 3x variance for edge effects, but definitely not 10x
@@ -125,7 +170,9 @@ describe "VirtualMatrix performance" do
       CrymbleUI::LayerRenderer.reset_frame_counters
       matrix_100.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), CrymbleUI::Vec2.new(200.0, 150.0))
       renderer.render_frame(app_100)
-      iter_100 = CrymbleUI::LayerRenderer.frame_widgets_iterated
+      # Visits: the record diff's walk of a damage layer's tree
+      iter_100 = CrymbleUI::LayerRenderer::FrameCounters.frame_damage_diff_visits
+      iter_100.should be > 0 # positive control: the step's frame visited the cells (a ratio of 0 to 0 says nothing)
 
       # Test with 1000 rows (10x more)
       app_1000 = TestApp.new
@@ -138,7 +185,7 @@ describe "VirtualMatrix performance" do
       CrymbleUI::LayerRenderer.reset_frame_counters
       matrix_1000.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), CrymbleUI::Vec2.new(200.0, 150.0))
       renderer.render_frame(app_1000)
-      iter_1000 = CrymbleUI::LayerRenderer.frame_widgets_iterated
+      iter_1000 = CrymbleUI::LayerRenderer::FrameCounters.frame_damage_diff_visits
 
       # O(visible) means iteration count should be similar (not 10x)
       # Allow 3x variance, but definitely not 10x
@@ -175,15 +222,16 @@ describe "VirtualMatrix performance" do
     end
   end
 
-  describe "sticky layer blit-plan optimization" do
-    # Adapter with sticky headers (row 0, col 0 are sticky)
-    # Required for sticky layer tests - non-compound cells
-    it "sticky layers use blit-plan on scroll, not full re-render" do
+  describe "sticky layers on a scroll step" do
+    # A scroll step does not re-render the sticky bands whole. A band repaints damage and slides its pixels, so the
+    # frame draws fewer primitives than a whole repaint of the bands would (measured 13 on the texture path, since
+    # removed, 12 on a damage band, of 26), and the bands show what a fresh render at the same scroll shows.
+    it "sticky layers are not re-rendered whole on a scroll step" do
       renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
       app = TestApp.new
 
       adapter = StickyBlitTestAdapter.new(50, 10)
-      matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "blit_plan_test")
+      matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "band_step_test")
       matrix.show_rulers = false
 
       app.root_widget = matrix
@@ -192,18 +240,28 @@ describe "VirtualMatrix performance" do
       constraints = CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0))
       matrix.layout(constraints, CrymbleUI::Vec2.zero)
       renderer.settle_rendering(app)
-
-      # Reset counters after initial render is settled
+      before = matrix.active_cells.dup
+      renderer.reset_counters
       CrymbleUI::LayerRenderer.reset_frame_counters
+      CrymbleUI::GpuWork.reset
 
-      # Scroll one step (within same visible indices = early-exit path)
+      # Scroll one step
       center = CrymbleUI::Vec2.new(200.0, 150.0)
       matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
       renderer.render_frame(app)
 
-      # Sticky layers should have used blit-plan fast path (not full re-render)
-      CrymbleUI::LayerRenderer.frame_blit_plan_count.should be >= 1,
-        "Expected at least 1 blit-plan execution for sticky layers, got #{CrymbleUI::LayerRenderer.frame_blit_plan_count}"
+      matrix.scroll_offset.y.should be > 0.0 # instrument: the step scrolled
+      band = vmp_band_cells(matrix)
+      band.size.should be > 0 # instrument: the bands hold cells (measured 26)
+      # instrument: the step changed what the sticky column shows - a row header entered it (measured 2)
+      band.count { |k, w| !before[k]?.same?(w) }.should be > 0
+      drawn = renderer.primitive_count
+      drawn.should be > 0 # positive control: the step drew (the cells it brought in)
+      whole = vmp_whole_band_primitives(matrix)
+      drawn.should be < whole, "the step drew #{drawn} primitives, a whole repaint of the bands draws #{whole}"
+      vmp_fresh_diff(renderer, matrix) do
+        CrymbleUI::VirtualMatrix.new(StickyBlitTestAdapter.new(50, 10), id: "band_step_test").tap(&.show_rulers=(false))
+      end.should eq(0)
     end
 
     it "does not re-render sticky cell primitives on scroll" do
@@ -236,14 +294,16 @@ describe "VirtualMatrix performance" do
       matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
       renderer.render_frame(app)
 
-      # Primitive count should be low — sticky cells should NOT have re-rendered their primitives
+      # Primitive count should be low — sticky cells should NOT have re-rendered their primitives. (The layers'
+      # primitive_count: on a content layer that repaints damage the entering cells draw into the layer and are in it;
+      # the bound held on the texture path, since removed, too, measured.)
       # Only newly-visible content cells at the edge should contribute primitives
-      # With blit-plan, sticky cells are blitted (0 primitives each), so total should be
+      # The sticky cells keep their primitives (a band's pixels slid), so the total is
       # much less than if all sticky cells fully re-rendered
       max_expected_primitives = sticky_cell_count * 2  # Allow headroom for edge content cells
       renderer.primitive_count.should be <= max_expected_primitives,
         "Too many primitives on scroll: #{renderer.primitive_count} (sticky_cells=#{sticky_cell_count}, " \
-        "expected <= #{max_expected_primitives} with blit-plan)"
+        "expected <= #{max_expected_primitives}: the sticky cells keep their primitives)"
     end
 
     it "sticky row cells appear at correct positions after vertical scroll" do
@@ -292,8 +352,9 @@ describe "VirtualMatrix performance" do
   end
 
   # Regression tests: compound cells + rulers ON = the real-world demo setup.
-  # The existing blit-plan tests use non-compound cells and/or show_rulers=false,
-  # which masks the performance regression that occurs with compound headers.
+  # The sticky-step tests above use non-compound cells and show_rulers=false, which masks the regression that
+  # occurs with compound headers: the bands re-rendered whole every frame (via mark_needs_layout) once rulers were
+  # on.
   describe "compound cells + rulers hscroll performance" do
     it "hscroll with compound headers and rulers has bounded render cost" do
       renderer = CrymbleUI::Testing::TestRenderer.new(800, 400)
@@ -317,35 +378,34 @@ describe "VirtualMatrix performance" do
         key[0] < sticky_rows || key[1] < sticky_cols
       }
       sticky_cell_count.should be > 0, "Expected sticky cells to exist for compound header test"
+      matrix.col_ruler_widget.should_not be_nil # instrument: the rulers are on
 
       renderer.reset_counters
       CrymbleUI::LayerRenderer.reset_frame_counters
+      CrymbleUI::GpuWork.reset
 
       # 5 horizontal scroll steps (shift+wheel = hscroll)
       center = CrymbleUI::Vec2.new(400.0, 200.0)
+      x0 = matrix.scroll_offset.x
       5.times do
         matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center, shift: true)
         renderer.render_frame(app)
       end
+      (matrix.scroll_offset.x > x0).should be_true # instrument: the steps scrolled sideways
 
-      # Key assertion: blit-plan should be used for sticky layers.
-      # Bug: blit-plan was disabled when show_rulers=true (default), forcing full
-      # re-render of ALL sticky cells every frame via mark_needs_layout.
-      # Fix: blit-plan now works with rulers via blit_plan_render_widgets.
-      CrymbleUI::LayerRenderer.frame_blit_plan_count.should be >= 1,
-        "Expected blit-plan to fire for sticky layers with rulers+compound cells, " \
-        "got #{CrymbleUI::LayerRenderer.frame_blit_plan_count}. " \
-        "This suggests sticky layers are still using full re-render path."
-
-      # Also verify: primitive count is bounded per frame.
-      # With all-compound sticky cells + rulers, each frame renders at most
-      # (compound_count + ruler_count) × ~2 primitives. Over 5 scroll steps,
-      # this should be much less than a full re-render (which renders ALL layer widgets).
-      ruler_count = 4  # col_ruler, row_ruler, corner_ruler, corner_row_strip
-      max_per_frame = (sticky_cell_count + ruler_count) * 3  # ~3 primitives per widget
-      renderer.primitive_count.should be <= max_per_frame * 5,
-        "Too many primitives during hscroll: #{renderer.primitive_count} " \
-        "(expected <= #{max_per_frame * 5} for #{sticky_cell_count} compound cells + #{ruler_count} rulers × 5 frames)"
+      # The cost bound, on what was drawn (the GPU ledger's draws less clears: a damage band's cells draw into the band
+      # - the ledger sees them). The bug re-rendered every widget of the bands every frame; five frames of that draw at
+      # least five whole repaints of the bands (118 primitives each here). Measured: 509 drawn on the texture path,
+      # since removed (which also counted each re-rendered widget's clear of its own surface), 350 on a damage band.
+      drawn = renderer.primitive_count
+      drawn.should be > 0 # positive control: the steps drew (the ruler's moved labels, the entered columns)
+      whole = vmp_whole_band_primitives(matrix)
+      drawn.should be < whole * 5,
+        "Too many primitives during hscroll: #{drawn} drawn over 5 steps, a whole repaint of the bands draws #{whole} " \
+        "(#{sticky_cell_count} sticky cells + the rulers)"
+      vmp_fresh_diff(renderer, matrix) do
+        CrymbleUI::VirtualMatrix.new(adapter: ConfigurableMatrixAdapter.new(2, 2, 3, 3, 10, 10), id: "perf_compound_rulers")
+      end.should eq(0)
     end
   end
 

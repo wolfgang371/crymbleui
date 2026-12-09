@@ -15,7 +15,7 @@ require "../../src/testing/test_renderer"
   class OverlappingStack < CrymbleUI::Widget
     property collapse = false
 
-    def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
       CrymbleUI::Size.new(80.0, 48.0)
     end
 
@@ -25,6 +25,18 @@ require "../../src/testing/test_renderer"
         y = collapse ? 0.0 : (i * 24.0)
         child.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(80.0, 24.0)), CrymbleUI::Vec2.new(0.0, y))
       end
+    end
+  end
+
+  # A widget with a size that paints nothing (an empty stack collapses to zero size, and a rect of no size overlaps
+  # nothing)
+  class OverlapBlank < CrymbleUI::Widget
+    def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+      CrymbleUI::Size.new(80.0, 24.0)
+    end
+
+    def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+      @bounds = CrymbleUI::Rect.new(position, measure(constraints))
     end
   end
 
@@ -44,17 +56,42 @@ require "../../src/testing/test_renderer"
       renderer.settle_rendering(app)
 
       # A re-layout that keeps the children apart must not report anything.
-      CrymbleUI::Widget.reset_sibling_overlap_warnings
+      CrymbleUI::Widget::Counters.sibling_overlap_warnings = 0
       stack.mark_needs_layout
       renderer.render_frame(app)
-      CrymbleUI::Widget.sibling_overlap_warnings.should eq(0)
+      CrymbleUI::Widget::Counters.sibling_overlap_warnings.should eq(0)
 
       # …and one that stacks them must.
-      CrymbleUI::Widget.reset_sibling_overlap_warnings
+      CrymbleUI::Widget::Counters.sibling_overlap_warnings = 0
       stack.collapse = true
       stack.mark_needs_layout
       renderer.render_frame(app)
-      CrymbleUI::Widget.sibling_overlap_warnings.should be > 0
+      CrymbleUI::Widget::Counters.sibling_overlap_warnings.should be > 0
+    end
+
+    # A widget that paints nothing moved onto a painting sibling: no painting widget moved, so a
+    # pass that only compares the painting widgets' spans would stay silent
+    it "reports a non-painting widget moved onto a painting sibling by a re-layout" do
+      window = CrymbleUI::Window.new("T", 200, 120)
+      box = CrymbleUI::LayerBox.new(x: 10.0, y: 10.0, width: 80.0, height: 48.0, z_index: 10, id: "box")
+      stack = OverlappingStack.new(id: "stack")
+      stack.add_child(CrymbleUI::Button.new("A") { })
+      stack.add_child(OverlapBlank.new(id: "blank")) # paints nothing
+      box.add_child(stack)
+      window.add_child(box)
+      renderer = CrymbleUI::Testing::TestRenderer.new(200, 120)
+      app = TestApp.new
+      app.root_widget = window
+      app.build_tree
+      renderer.settle_rendering(app)
+      app.find("blank").not_nil!.bounds.y.should eq(24.0) # instrument: laid out apart
+
+      CrymbleUI::Widget::Counters.sibling_overlap_warnings = 0
+      stack.collapse = true
+      stack.mark_needs_layout
+      renderer.render_frame(app)
+      app.find("blank").not_nil!.bounds.y.should eq(0.0) # instrument: moved onto the button
+      CrymbleUI::Widget::Counters.sibling_overlap_warnings.should be > 0
     end
   end
 {% end %}

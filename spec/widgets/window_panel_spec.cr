@@ -1,5 +1,11 @@
 require "../spec_helper"
 
+# Lays `widget` out as Window lays a self-positioning child out (Widget#layout_layered: a panel settles in `area`,
+# then is laid out at its geometry).
+private def lay_out_in(widget : CrymbleUI::Widget, area : CrymbleUI::Rect) : Nil
+    widget.layout_layered(area)
+end
+
 describe CrymbleUI::WindowPanel do
     describe "#initialize" do
         it "creates panel with basic properties" do
@@ -92,6 +98,7 @@ describe CrymbleUI::WindowPanel do
             # Move mouse
             new_point = CrymbleUI::Vec2.new(200.0, 165.0)
             panel.on_mouse_move(new_point)
+            panel.layout(CrymbleUI::BoxConstraints.loose(CrymbleUI::Size.new(1000.0, 1000.0)), CrymbleUI::Vec2.zero) # the panel lays itself out where it was moved
 
             # Panel should have moved
             panel.x.should be_close(150.0, 0.1)
@@ -125,6 +132,7 @@ describe CrymbleUI::WindowPanel do
             new_point = CrymbleUI::Vec2.new(200.0, 165.0)
             panel.on_mouse_move(new_point)
             panel.on_mouse_up(new_point)
+            window.layout(constraints, CrymbleUI::Vec2.new(0.0, 0.0)) # the frame's layout: the panel lays itself out where it was moved
 
             # Panel moved by ~50, ~50
             panel.x.should be_close(150.0, 0.1)
@@ -335,6 +343,25 @@ describe CrymbleUI::WindowPanel do
             panel1.z_index.should be > panel2.z_index
         end
 
+        # The panel raised is the NEAREST one around the press. Mutation: the outermost (a panel inside a panel would
+        # not come in front of its own siblings).
+        it "brings the nearest panel to front when panels nest" do
+            window = CrymbleUI::Window.new("Test", 800, 600)
+            outer = CrymbleUI::WindowPanel.new("Outer", 0.0, 0.0, 760.0, 560.0, z_index: 1)
+            inner_a = CrymbleUI::WindowPanel.new("A", 20.0, 40.0, 200.0, 150.0, z_index: 1)
+            inner_b = CrymbleUI::WindowPanel.new("B", 300.0, 40.0, 200.0, 150.0, z_index: 2)
+            button = CrymbleUI::Button.new("Button in A") { }
+            inner_a.add_child(button)
+            outer.add_child(inner_a)
+            outer.add_child(inner_b)
+            window.add_child(outer)
+            window.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(800.0, 600.0)), CrymbleUI::Vec2.new(0.0, 0.0))
+
+            button.on_mouse_down(button.absolute_bounds.center)
+
+            inner_a.z_index.should be > inner_b.z_index
+        end
+
         it "increments z_index even if already highest" do
             window = CrymbleUI::Window.new("Test", 800, 600)
             panel1 = CrymbleUI::WindowPanel.new("Panel 1", 100.0, 100.0, 200.0, 150.0, z_index: 5)
@@ -477,13 +504,13 @@ describe CrymbleUI::WindowPanel do
         # Obsolete: "regenerates when background color changes" - background now managed by layer.background_color
     end
 
-    describe "#constrain_to_window_bounds" do
+    describe "laid out in an area (as Window lays it out)" do
         it "moves a panel the app placed past the bottom up inside" do
             panel = CrymbleUI::WindowPanel.new("Test", 500.0, 500.0, 200.0, 150.0)
             window_bounds = CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0)
 
             # Its bottom (650) would leave the window: lifted to 600 - 150; x fits as it is
-            panel.constrain_to_window_bounds(window_bounds)
+            lay_out_in(panel, window_bounds)
             panel.x.should eq(500.0)
             panel.y.should eq(450.0)
         end
@@ -494,7 +521,7 @@ describe CrymbleUI::WindowPanel do
             window_bounds = CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0)
 
             # Panel would be mostly off-screen to the right
-            panel.constrain_to_window_bounds(window_bounds)
+            lay_out_in(panel, window_bounds)
 
             # Should be constrained to keep MIN_VISIBLE_MARGIN visible
             expected_max_x = 800.0 - CrymbleUI::WindowPanel::MIN_VISIBLE_MARGIN
@@ -507,7 +534,7 @@ describe CrymbleUI::WindowPanel do
             window_bounds = CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0)
 
             # Panel would be mostly off-screen to the left
-            panel.constrain_to_window_bounds(window_bounds)
+            lay_out_in(panel, window_bounds)
 
             # Should be constrained to keep MIN_VISIBLE_MARGIN visible
             expected_min_x = 0.0 - 200.0 + CrymbleUI::WindowPanel::MIN_VISIBLE_MARGIN
@@ -516,19 +543,19 @@ describe CrymbleUI::WindowPanel do
 
         it "moves a panel the app placed past the right edge fully inside" do
             panel = CrymbleUI::WindowPanel.new("Test", 1000.0, 100.0, 200.0, 150.0)
-            panel.constrain_to_window_bounds(CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0))
+            lay_out_in(panel, CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0))
             panel.x.should eq(600.0)
         end
 
         it "moves a panel the app placed past the left edge to the left edge" do
             panel = CrymbleUI::WindowPanel.new("Test", -300.0, 100.0, 200.0, 150.0)
-            panel.constrain_to_window_bounds(CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0))
+            lay_out_in(panel, CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0))
             panel.x.should eq(0.0)
         end
 
         it "measures from the window's left edge, wherever it is" do
             panel = CrymbleUI::WindowPanel.new("Test", 0.0, 100.0, 200.0, 150.0)
-            panel.constrain_to_window_bounds(CrymbleUI::Rect.new(50.0, 0.0, 800.0, 600.0))
+            lay_out_in(panel, CrymbleUI::Rect.new(50.0, 0.0, 800.0, 600.0))
             panel.x.should eq(50.0)
         end
 
@@ -537,7 +564,7 @@ describe CrymbleUI::WindowPanel do
             window_bounds = CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0)
 
             # Panel would be above window
-            panel.constrain_to_window_bounds(window_bounds)
+            lay_out_in(panel, window_bounds)
 
             # Should be constrained to window top
             panel.y.should eq(0.0)
@@ -548,7 +575,7 @@ describe CrymbleUI::WindowPanel do
             panel = CrymbleUI::WindowPanel.new("Test", 100.0, 700.0, 200.0, 150.0)
             window_bounds = CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0)
 
-            panel.constrain_to_window_bounds(window_bounds)
+            lay_out_in(panel, window_bounds)
 
             panel.y.should eq(600.0 - 150.0)
         end
@@ -558,7 +585,7 @@ describe CrymbleUI::WindowPanel do
             panel = CrymbleUI::WindowPanel.new("Test", 1000.0, 100.0, 200.0, 150.0)
             window_bounds = CrymbleUI::Rect.new(0.0, 0.0, 800.0, 600.0)
 
-            panel.constrain_to_window_bounds(window_bounds)
+            lay_out_in(panel, window_bounds)
 
             # Bounds should be updated to match new position
             panel.bounds.x.should eq(panel.x)

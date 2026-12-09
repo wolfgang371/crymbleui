@@ -48,10 +48,23 @@ targets() {
 field() { awk -v k="$1" '$1 == k":" {print $2; exit}' shard.yml; }
 
 # What a tree is, for the page: its release tag when HEAD carries one (a release's page names the public tag, not a
-# commit of a private history), else the short commit.
+# commit of a private history), else the short commit. A shards checkout (lib/<shard>) has no git of its own - git
+# would answer for the enclosing repository, the app's - so its revision is what shards installed: lib/.shards.info's
+# version, a release (v<version>) or a commit (<version>+git.commit.<sha>).
 revision() {
-  git -C "$1" describe --tags --exact-match HEAD 2> /dev/null || git -C "$1" rev-parse --short HEAD 2> /dev/null ||
-    echo unknown
+  local dir=$1 shard=${2:-}
+  if [ "$(git -C "$dir" rev-parse --show-toplevel 2> /dev/null)" = "$(cd "$dir" && pwd -P)" ]; then
+    git -C "$dir" describe --tags --exact-match HEAD 2> /dev/null || git -C "$dir" rev-parse --short HEAD
+    return
+  fi
+  local installed
+  installed=$(awk -v s="  $shard:" '$0 == s {f=1; next} f && /^  [^ ]/ {exit} f && $1 == "version:" {print $2; exit}' \
+    lib/.shards.info 2> /dev/null || true)
+  case "$installed" in
+    "") echo unknown ;;
+    *+git.commit.*) echo "${installed##*+git.commit.}" | cut -c1-7 ;;
+    *) echo "v$installed" ;;
+  esac
 }
 
 # The shards the app depends on: shard.lock's (transitive ones included), or what lib/ holds without a lock.
@@ -160,7 +173,7 @@ build_target() {
   name=$(field name); version=$(field version); repo=$(field repository)
   commit=$(revision .)
   cui_version=$(awk '$1 == "version:" {print $2; exit}' "$CUI/shard.yml")
-  cui_commit=$(revision "$CUI")
+  cui_commit=$(revision "$CUI" crymble-ui)
   built=$(date -u +%Y-%m-%d)
   [ -n "$trial" ] && banner="$trial build - not for publication"
   # the app and the crymble-ui it was built with (just one when the app is crymble-ui's own example)

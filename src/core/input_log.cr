@@ -51,7 +51,7 @@ module CrymbleUI
     end
 
     def self.next_in_batch : Int32
-      @@batch_index += 1
+      @@batch_index &+= 1
     end
 
     # Every rendered frame, so a burst can be correlated with the frame that preceded it. The first
@@ -75,7 +75,7 @@ module CrymbleUI
         @@last_write_at = nil
         lag = (Time.instant - wrote_at).total_milliseconds
         @@lag_max = lag if lag > @@lag_max
-        @@lag_slow += 1 if lag > 400.0
+        @@lag_slow &+= 1 if lag > 400.0
         @@buffer << ["%.1f" % (Time.instant - @@t0).total_milliseconds, "REPAINT", "matrix",
                      lag > 400.0 ? "SLOW" : "ok", "lag=#{lag.round(1)}ms",
                      "frame=#{total_ms.round(1)}ms", "-", "-"].join('\t')
@@ -100,11 +100,11 @@ module CrymbleUI
       # but they report no outcome, and counting them as NO_FOCUS would corrupt the one number the
       # whole trace exists to produce.
       if kind == "text"
-        @@received += 1
+        @@received &+= 1
         case outcome
-        when true  then @@accepted += 1
-        when false then @@refused += 1
-        else            @@no_focus += 1
+        when true  then @@accepted &+= 1
+        when false then @@refused &+= 1
+        else            @@no_focus &+= 1
         end
       end
 
@@ -156,35 +156,10 @@ module CrymbleUI
       expected = @@pending_writes.delete({row, col})
       return if expected.nil?
       ok = value == expected
-      ok ? (@@paint_match += 1) : (@@paint_stale += 1)
+      ok ? (@@paint_match &+= 1) : (@@paint_stale &+= 1)
       @@buffer << ["%.1f" % (Time.instant - @@t0).total_milliseconds, "PAINT", "#{row},#{col}",
                    ok ? "match" : "STALE", "wrote=#{escape_trace(expected)}",
                    "painted=#{escape_trace(value)}", "-", "-"].join('\t')
-      flush if @@buffer.size >= 64
-    end
-
-    # --- PIXEL WATCH ----------------------------------------------------------------------------
-    # Everything measured so far stops one link short of the screen: input arrives, the write lands,
-    # the adapter serves fresh data when asked to build the cell widget. Whether those pixels ever
-    # reach the matrix's layer buffer has never been observed — and that is the only remaining gap
-    # the symptom can live in. This samples the buffer itself, once per rendered frame, and logs the
-    # frames where its content actually CHANGES. Correlated with the WRITE lines it answers: after a
-    # commit, when (if ever) did the pixels move?
-    #
-    # get_pixels is a GPU->CPU readback, so this samples a sparse grid rather than the whole surface
-    # and only runs when the trace is enabled.
-    @@pixel_sig = {} of String => UInt64
-    @@pixel_changes = 0
-
-    def self.record_pixels(layer_id : String, sig : UInt64) : Nil
-      return if @@path.nil?
-      previous = @@pixel_sig[layer_id]?
-      return if previous == sig # unchanged: say nothing, or the file drowns
-      @@pixel_sig[layer_id] = sig
-      return if previous.nil?   # first sight is not a change
-      @@pixel_changes += 1
-      @@buffer << ["%.1f" % (Time.instant - @@t0).total_milliseconds, "PIXELS", "changed", "-",
-                   layer_id, "-", "-", "-"].join('\t')
       flush if @@buffer.size >= 64
     end
 
@@ -207,7 +182,6 @@ module CrymbleUI
         io.puts "# received=#{@@received} accepted=#{@@accepted} REFUSED=#{@@refused} NO_FOCUS=#{@@no_focus}"
         io.puts "# paints after a commit: match=#{@@paint_match} STALE=#{@@paint_stale} " \
                 "never_repainted=#{@@pending_writes.size}"
-        io.puts "# pixel changes observed in matrix content buffers: #{@@pixel_changes}"
         io.puts "# commit -> matrix repaint lag: max=#{@@lag_max.round(1)} ms, over 400 ms: #{@@lag_slow}"
         io.puts "# each SLOW line is a commit whose cell went unredrawn that long — the lag, located."
         io.puts "# STALE>0 => the repaint drew pre-commit data. never_repainted>0 => the cell was " \

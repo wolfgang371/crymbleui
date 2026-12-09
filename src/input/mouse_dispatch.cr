@@ -7,24 +7,30 @@ module CrymbleUI
   # press's focus is App#handle_mouse_down's, so every path to a press gets it.) The cursor SHAPE is not
   # here: it needs the window, so each renderer updates it where `cursor_point` says.
   class MouseDispatch
+    # FocusLost is the mouse's too (as the keyboard's: KeyboardDispatch): a button held then is released where the
+    # app never hears it
     def mouse_event?(event : LibCSFML::Event) : Bool
-      event.type.mouse_button_pressed? || event.type.mouse_button_released? || event.type.mouse_moved?
+      event.type.mouse_button_pressed? || event.type.mouse_button_released? || event.type.mouse_moved? ||
+        event.type.focus_lost?
     end
 
-    # Returns true if the event itself asks for a redraw (a hover change); button events leave that to
-    # the caller, as the run loop always redraws after them.
+    # Returns true if the event itself asks for a redraw (a hover change, a hover derivation owed at a gesture's end by
+    # focus loss); button events leave that to the caller, as the run loop always redraws after them.
     def handle(event : LibCSFML::Event, app : App) : Bool
       case event.type
       when .mouse_button_pressed?
-        press(app, point(event.mouse_button.position), button(event.mouse_button.button))
+        button(event.mouse_button.button).try { |pressed| press(app, point(event.mouse_button.position), pressed) }
         false
       when .mouse_button_released?
-        release(app, point(event.mouse_button.position), button(event.mouse_button.button))
+        button(event.mouse_button.button).try { |released| release(app, point(event.mouse_button.position), released) }
         false
       when .mouse_moved?
         move(app, point(event.mouse_move.position))
+      when .focus_lost?
+        app.end_gesture # the gesture in progress ends: no drop, no click
+        app.hover_owed? # what fell due during it is derived by the next frame (App#follow_pointer_hover)
       else
-        raise ArgumentError.new("MouseDispatch takes mouse button and move events, got #{event.type}")
+        raise ArgumentError.new("MouseDispatch takes mouse button, move and focus-lost events, got #{event.type}")
       end
     end
 
@@ -60,11 +66,12 @@ module CrymbleUI
       Vec2.new(position.x.to_f64, position.y.to_f64)
     end
 
-    private def button(button : LibCSFML::MouseButton) : MouseButton
+    # The library's button, or nil for one it does not map (Extra1, Extra2): its press and release are ignored
+    private def button(button : LibCSFML::MouseButton) : MouseButton?
       case button
+      when LibCSFML::MouseButton::Left   then MouseButton::Left
       when LibCSFML::MouseButton::Right  then MouseButton::Right
       when LibCSFML::MouseButton::Middle then MouseButton::Middle
-      else                                    MouseButton::Left
       end
     end
   end

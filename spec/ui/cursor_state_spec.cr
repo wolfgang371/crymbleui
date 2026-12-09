@@ -23,7 +23,7 @@ describe "Cursor State Management" do
     renderer.render_frame(app)
 
     # Step 1: Hover over right edge - cursor becomes SizeHorizontal
-    panel_right_edge = 100.0 + 200.0  # Panel at x=100, width=200
+    panel_right_edge = 100.0 + 200.0 - 1.0 # the panel's last column: it paints 100 .. 100 + width - 1
     renderer.mouse_move(panel_right_edge, 150.0)
     renderer.current_cursor.should eq(CrymbleUI::CursorType::SizeHorizontal)
 
@@ -72,7 +72,7 @@ describe "Cursor State Management" do
     renderer.render_frame(app)
 
     # Mouse move over right edge (should set SizeHorizontal cursor)
-    panel_right_edge = 100.0 + 200.0
+    panel_right_edge = 100.0 + 200.0 - 1.0 # the panel's last column: it paints 100 .. 100 + width - 1
     renderer.mouse_move(panel_right_edge, 150.0)
 
     # Cursor should be SizeHorizontal when hovering over right edge

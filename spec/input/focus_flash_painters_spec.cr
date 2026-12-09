@@ -27,19 +27,32 @@ end
 # EveryFocusableApp - except a subclass that inherits focusable? without defining it, which this scan cannot see.
 private def focusable_classes_in_source : Set(String)
   found = Set(String).new
+  includes = [] of {String, String} # {class, module it includes}
   src_glob("src/widgets/**/*.cr").each do |file|
-    current = nil
+    # the open class/module scopes, innermost last: {indent, name, is a class}. The source is indented by its
+    # nesting, so a scope closes at the `end` of its own indent.
+    scopes = [] of {Int32, String, Bool}
     lines = File.read_lines(file)
     lines.each_with_index do |line, i|
-      if m = line.match(/^\s*(?:private\s+|abstract\s+)*class (\w+)/)
-        current = m[1]
-      elsif current && (line.includes?("@focusable = true") ||
-                        (line =~ /def focusable\? : Bool/ && lines[i + 1]?.try(&.strip) != "false"))
-        found << current
+      indent = line.size - line.lstrip.size
+      if m = line.match(/^\s*(?:private\s+|abstract\s+)*(class|module) (\w+)/)
+        scopes << {indent, m[2], m[1] == "class"} unless line =~ /;\s*end\s*$/
+      elsif line =~ /^\s*end\b/
+        scopes.pop if (top = scopes.last?) && top[0] == indent
+      elsif (current = scopes.last?) && (m = line.match(/^\s*include (\w+)\s*$/))
+        includes << {current[1], m[1]}
+      elsif line.includes?("@focusable = true") ||
+            (line =~ /def focusable\? : Bool/ && lines[i + 1]?.try(&.strip) != "false")
+        # a declaration belongs to the enclosing CLASS, not to a module nested in it (VirtualMatrix::Counters)
+        owner = scopes.reverse.find(&.[2]) || scopes.last?
+        found << owner[1] if owner
       end
     end
   end
-  found
+  # a module that says it (PopupHost) says it for every class that includes it; the module itself is no widget
+  modules = includes.map(&.[1]).to_set & found
+  includes.each { |cls, mod| found << cls if modules.includes?(mod) }
+  found - modules
 end
 
 private def lr
@@ -73,12 +86,11 @@ describe "the focus flash" do
     CrymbleUI::Widget.focus_manager.focus(grid)
     renderer.settle_rendering(app)
 
-    now = Time.instant
     content_renders = 0
     frames = 0
     20.times do # 2 s in 100 ms steps
-      now += 100.milliseconds
-      renderer.scheduler.run_expired_timers(now)
+      CrymbleUI::Clock.advance(100.milliseconds)
+      renderer.scheduler.run_expired_timers
       lr.reset_frame_counters
       renderer.render_frame(app)
       ids = lr.rendered_layer_ids

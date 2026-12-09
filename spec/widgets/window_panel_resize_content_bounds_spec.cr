@@ -65,7 +65,7 @@ describe "WindowPanel resize content bounds" do
     renderer.render_frame(app)
 
     # Verify panel is in resize mode
-    panel.resizing?.should be_true
+    panel.interaction_mode.resizing?.should be_true
 
     # Drag to EXPAND panel by 100px in both directions
     # This triggers layout_children which may cause rebuild
@@ -172,7 +172,7 @@ describe "WindowPanel resize content bounds" do
     renderer.render_frame(app)
 
     # Verify panel is in resize mode
-    panel.resizing?.should be_true
+    panel.interaction_mode.resizing?.should be_true
 
     # Drag to EXPAND panel by 100px in both directions
     new_resize_x = resize_x + 100.0
@@ -332,19 +332,13 @@ describe "WindowPanel resize content bounds" do
     renderer.mouse_move(resize_x + 100.0, resize_y + 100.0)
     renderer.render_frame(app)
 
-    # Layer bounds should match widget absolute_bounds
-    if content_layer = scroll.content_layer
-      layer_bounds = content_layer.bounds
-      widget_abs = scroll.absolute_bounds
-
-      # Layer bounds should be approximately equal to widget absolute bounds
-      # (small tolerance for rounding)
-      layer_bounds.x.should be_close(widget_abs.x, 5.0),
-        "Layer x (#{layer_bounds.x}) doesn't match widget absolute x (#{widget_abs.x})"
-
-      layer_bounds.y.should be_close(widget_abs.y, 5.0),
-        "Layer y (#{layer_bounds.y}) doesn't match widget absolute y (#{widget_abs.y})"
-    end
+    # Layer bounds should match widget absolute_bounds (small tolerance for rounding)
+    layer_bounds = scroll.content_layer.should_not(be_nil).bounds
+    widget_abs = scroll.absolute_bounds
+    layer_bounds.x.should be_close(widget_abs.x, 5.0),
+      "Layer x (#{layer_bounds.x}) doesn't match widget absolute x (#{widget_abs.x})"
+    layer_bounds.y.should be_close(widget_abs.y, 5.0),
+      "Layer y (#{layer_bounds.y}) doesn't match widget absolute y (#{widget_abs.y})"
 
     renderer.mouse_up(resize_x + 100.0, resize_y + 100.0)
   end

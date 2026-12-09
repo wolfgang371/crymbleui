@@ -12,9 +12,9 @@ require "../../src/dsl/builder"
 # CONCLUSION OF THIS INVESTIGATION (2026-05-29):
 #   The bug does NOT reproduce in the headless renderer. The earlier memory hypothesis
 #   ("the scrollbar read-back path never forwards the offset into content_layer.scroll_offset")
-#   is DISPROVEN: the real drag path (ScrollView#on_mouse_move → update_visibility_on_scroll →
-#   on_scroll_changed → VirtualMatrix#sync_from_scroll_view) updates BOTH @scroll_offset AND
-#   @content_layer.scroll_offset and marks the rulers dirty. The column ruler reads
+#   is DISPROVEN: the real drag path (ScrollView#on_mouse_move writes the chrome view's offset, which IS
+#   the matrix's scroll - one value; the matrix serves it in pre_render_flush, apply_scroll) moves
+#   @content_layer.scroll_offset and the rulers' axis Sources together. The column ruler reads
 #   matrix.scroll_offset.x (ruler_widget.cr:97/107); the data composites from
 #   content_layer.scroll_offset — and both stay coherent.
 #
@@ -40,7 +40,7 @@ class HScrollColorCell < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width.finite? ? constraints.max_width : 100.0,
       constraints.max_height.finite? ? constraints.max_height : 20.0)
   end

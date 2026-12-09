@@ -128,11 +128,11 @@ describe "VirtualMatrix Tab/Shift+Tab round-robin" do
   it "Tab commits a pending cell edit before advancing the cursor" do
     adapter = EditableTabAdapter.new(3, 3)
     app, matrix, _sibling = build_matrix_with_sibling(3, 3, adapter)
-    CrymbleUI::Widget.focus_manager.focus(matrix) # on_focus -> proxy focus on {0,0}, captures value_on_focus
+    CrymbleUI::Widget.focus_manager.focus(matrix) # on_focus -> proxy focus on {0,0}, the grid records "R0C0" as the cell's commit baseline
     matrix.cursor_rc = {0, 0}
 
     cell = matrix.active_cells[{0, 0}]?.as(CrymbleUI::TextInput)
-    cell.value = "EDITED" # pending edit, differs from value_on_focus "R0C0"
+    cell.value = "EDITED" # pending edit, differs from the commit baseline "R0C0"
 
     press_tab(app)
 

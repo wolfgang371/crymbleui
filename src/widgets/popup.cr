@@ -4,12 +4,9 @@ require "../core/layer"
 require "../core/layer_owner"
 require "../core/overlay"
 require "../dsl/primitive_builder"
+require "./popup_placement"
 
 module CrymbleUI
-    # Forward declaration for Menu reference
-    class Menu < Widget
-    end
-
     # Popup widget - A floating container without chrome
     #
     # Similar to WindowPanel but simpler:
@@ -29,7 +26,6 @@ module CrymbleUI
     class Popup < Widget
         include PrimitiveBuilder
         include LayerOwner
-        include OverlaySurface  # a click inside a popup is not a dismiss gesture
 
         # Global registry of all Popup instances — mirrors Layer.@@all_layers (layer.cr) and
         # WindowPanel.@@all_panels (window_panel.cr). Turns find_all_popups from an O(total-widget)
@@ -54,7 +50,7 @@ module CrymbleUI
         # O(#popups), not O(content)).
         def self.all_in_tree(root : Widget) : Array(Popup)
             @@all_popups.select do |popup|
-                Widget.increment_popup_walk_visits
+                Widget::Counters.popup_walk_visits &+= 1
                 popup.widget_in_tree?(root)
             end
         end
@@ -71,27 +67,38 @@ module CrymbleUI
             @@all_popups.clear
         end
 
-        # Current registry size (debugging/metrics/lifecycle specs).
-        def self.registry_size : Int32
-            @@all_popups.size
-        end
-
         # Layout constants
         MIN_AUTO_WIDTH = 120.0       # Minimum width when auto-sizing with no children
         BORDER_MARGIN = 1.0          # Margin for border stroke rendering
-        MAX_CHILD_HEIGHT = 400.0     # Max height for child measurement
 
-        reactive_property width : Float64? = nil, layout: true   # nil = auto-size to content
-        reactive_property height : Float64? = nil, layout: true  # nil = auto-size to content
+        reactive_property width : Float64? = nil  # nil = auto-size to content
+        reactive_property height : Float64? = nil # nil = auto-size to content
 
-        # Position properties (for DSL-created popups)
-        property target_x : Float64 = 0.0
-        property target_y : Float64 = 0.0
+        # Where the popup was asked to open (window space; the DSL's x:, y:, a context menu's point), or
+        # nil: then it goes where it is laid out. Set by coordinate; 0, 0 is a target like any other. Its layout
+        # places by it: a new target re-lays it out.
+        reactive_property target : Vec2? = nil
+
+        def target_x : Float64
+            target.try(&.x) || 0.0
+        end
+
+        def target_y : Float64
+            target.try(&.y) || 0.0
+        end
+
+        def target_x=(value : Float64)
+            self.target = Vec2.new(value, target_y)
+        end
+
+        def target_y=(value : Float64)
+            self.target = Vec2.new(target_x, value)
+        end
 
         # Visual properties
         theme_property background_color, popup_background
         theme_property border_color, popup_border
-        reactive_property padding : Float64 = 0.0, layout: true
+        reactive_property padding : Float64 = 0.0
 
         # Z-ordering among the overlays (higher = on top)
         getter z_index : Int32
@@ -112,8 +119,42 @@ module CrymbleUI
 
         # @internal_layer provided by LayerOwner mixin
 
-        # Optional reference to owner Menu (for menu dropdowns)
-        property owner : Menu?
+        # The widget this popup drops from - a combo's box, a menu's label - or nil: a targeted popup (`target`) or
+        # one laid out where its parent puts it. An anchored popup is one of its window's overlays (refused in the
+        # tree: placed_position); it places itself from its anchor on every layout and follows it when it moves
+        # (follow_anchor); it lives while its anchor is in its window, acts and is in view (Window#follow_anchors), and
+        # however it closes its anchor is told (Widget#popup_closing). A reader that needs the host asks for it by type
+        # (`anchor.as?(Menu)`). It is this popup's next link (acts_within): never inside the popup.
+        getter anchor : Widget?
+
+        def anchor=(anchor : Widget?) : Nil
+            return if anchor.same?(@anchor)
+            # no link closes a chain (Widget#refuse_cycle): its next link (the anchor, else its parent) is not inside it
+            if (next_link = anchor || parent) && next_link.within?(self)
+                raise ArgumentError.new("#{one_list_name} cannot drop from #{next_link.one_list_name}: " \
+                                        "it is inside it (a cycle)")
+            end
+            anchor.try &.note_linked_to
+            was_live = live_moves? && in_live_tree?
+            @anchor = anchor
+            chain_moved # its chain is another one now (acts?)
+            return unless live_moves?
+            # what it shows comes into the live tree with it, or goes (an anchor is a way in and out, as an add is)
+            live = in_live_tree?
+            join_live_tree if live && !was_live
+            leave_live_tree if was_live && !live
+        end
+
+        # A popup's acts are its anchor's (a combo list's picks are its box's, a dropdown's items its menu's): the
+        # anchor is its chain's next link (Widget#acts?), else its parent - the window it lies in
+        def acts_within : Widget?
+            @anchor || parent
+        end
+
+        # Its next act link under `parent` (Widget#refuse_cycle): its anchor, else that parent - as acts_within
+        protected def act_link_under(parent : Widget) : Widget?
+            @anchor || parent
+        end
 
         # Callback for click-outside-to-close behavior
         property on_click_outside_callback : Proc(Nil)?
@@ -139,9 +180,16 @@ module CrymbleUI
             @border_color = border_color
             super(id: id)
             # The compositing layer is created LAZILY on first perform_layout (not here) so a
-            # reconcile reuses the carried @[Reconcile] layer — mirroring ScrollView/VirtualMatrix.
+            # reconcile reuses the carried layer (the own-layer rule) — mirroring ScrollView/VirtualMatrix.
             # Register in the global popup registry (qualified — see the class-var caveat above).
             Popup.register(self)
+        end
+
+        # A popup that leaves for good (its overlay closed - remove_overlay disposes it -, a rebuild left it out, its
+        # root was replaced) leaves the registry with it: a menu makes a new Popup at every open, and a closed one kept
+        # here would stay alive and lengthen every find_all_popups walk, several a frame, until the next rebuild
+        def leaving_for_good : Nil
+            Popup.unregister(self)
         end
 
         # layer getter provided by LayerOwner mixin
@@ -175,86 +223,64 @@ module CrymbleUI
             "popup"
         end
 
-        # Measure popup size - auto-size to children if width/height not specified
-        def measure(constraints : BoxConstraints) : Size
+        # The walk's plan: the popup's size, the children's width, each child's height at it, the padding read.
+        # ONE computation: measure keeps it (KeptPlans) and perform_layout stacks the children by the plan measure
+        # kept - what it reads is read in measure.
+        private record PopupPlan, size : Size, inner : Float64, heights : Array(Float64), padding : Float64
+
+        kept_plans plans : PopupPlan
+
+        # Its size - auto-sized to its children where width/height is not specified. A popup is not limited by
+        # the area it is offered: measure is the size perform_layout gives whatever the constraints.
+        def perform_measure(constraints : BoxConstraints) : Size
+            @plans.fetch(plan_key(constraints)) { popup_plan }.size
+        end
+
+        # The ONE walk of measure and layout. The children are stacked at the width layout gives them - the
+        # explicit width less the padding, else the widest natural width (each asked unbounded) - and each is as
+        # tall as it measures at that width, TIGHT across, unbounded down (no cap: a child taller than the window
+        # gets its height; a long list scrolls in a scroll_view with a height).
+        private def popup_plan : PopupPlan
             w = width
             h = height
-            if w && h
-                return Size.new(w, h)
-            end
-
-            # Start with 0 for auto-sizing
-            max_width = 0.0
+            pad = padding
+            pad2 = pad * 2
+            heights = [] of Float64
+            inner = if w
+                        {w - pad2, 0.0}.max
+                    else
+                        widest = 0.0
+                        @children.each { |child| widest = {widest, child.measure(BoxConstraints.new).width}.max }
+                        widest == 0.0 ? MIN_AUTO_WIDTH : widest # nothing to size to: a minimum width
+                    end
             total_height = 0.0
-
-            # Measure children if we need to auto-size any dimension
-            if !w || !h
-                @children.each do |child|
-                    # Give children unconstrained loose constraints to get their natural size
-                    child_constraints = BoxConstraints.loose(Size.new(Float64::INFINITY, Float64::INFINITY))
-                    child_size = child.measure(child_constraints)
-                    max_width = [max_width, child_size.width].max if !w
-                    total_height += child_size.height if !h
-                end
+            at_width = BoxConstraints.new(min_width: inner, max_width: inner, min_height: 0.0, max_height: Float64::INFINITY)
+            @children.each do |child|
+                child_height = child.measure(at_width).height
+                heights << child_height
+                total_height += child_height
             end
-
-            # Apply minimum width only if no children and width not specified
-            if !w && max_width == 0.0
-                max_width = MIN_AUTO_WIDTH
-            end
-
-            final_width = w || (max_width + padding * 2)
-            final_height = h || (total_height + padding * 2)
-
-            Size.new(final_width, final_height)
+            PopupPlan.new(Size.new(w || inner + pad2, h || total_height + pad2), inner, heights, pad)
         end
 
         # Layout popup and children
         def perform_layout(constraints : BoxConstraints, position : Vec2)
             size = measure(constraints)
-
-            # A popup places itself in WINDOW space: nothing above it shifts it (enclosing_scroll stops at it), so
-            # its absolute position is where it is drawn. A target (target_x/target_y, window space) is clamped
-            # into where the parent is DRAWN (viewport_bounds - a context menu opened near the right edge was
-            # having its right column clipped), then made parent-relative against the parent's CONTENT origin. An
-            # untargeted popup goes where it is laid out, as painted: its position minus the parent's own shift.
-            parent = @parent
-            actual_position = if @target_x != 0.0 || @target_y != 0.0
-                tx = @target_x
-                ty = @target_y
-                if drawn = parent.try(&.viewport_bounds)
-                    overflow_x = (tx + size.width) - drawn.right
-                    overflow_y = (ty + size.height) - drawn.bottom
-                    tx -= overflow_x if overflow_x > 0
-                    ty -= overflow_y if overflow_y > 0
-                    # Don't push past the parent's top/left either.
-                    tx = drawn.x if tx < drawn.x
-                    ty = drawn.y if ty < drawn.y
-                end
-                origin = parent.try(&.absolute_bounds.position) || Vec2.zero
-                Vec2.new(tx - origin.x, ty - origin.y)
-            else
-                shift = parent.try(&.enclosing_scroll) || Vec2.zero
-                Vec2.new(position.x - shift.x, position.y - shift.y)
-            end
-
-            @bounds = Rect.new(actual_position, size)
+            plan = @plans.for_layout(plan_key(constraints))
+            inner = plan.inner
+            heights = plan.heights
+            @bounds = Rect.new(placed_position(size, position), size)
 
             layer = ensure_layer
             # Populate layer.widgets (popup first for background, then children)
             layer.widgets.clear
             layer.widgets << self  # Popup renders background first
 
-            # Layout children vertically inside popup
-            # Use relative coordinates (relative to popup, not window)
-            child_x = padding
-            child_y = padding
-            available_width = @bounds.width - (padding * 2)
-
-            @children.each do |child|
-                child_size = child.measure(BoxConstraints.loose(Size.new(available_width, MAX_CHILD_HEIGHT)))
-                child_constraints = BoxConstraints.tight(Size.new(available_width, child_size.height))
-                child.layout(child_constraints, Vec2.new(child_x, child_y))
+            # The children stacked inside the popup (relative to it, not the window), each laid out at the width and
+            # the height the walk measured it at
+            child_y = plan.padding
+            @children.each_with_index do |child, i|
+                child.layout(BoxConstraints.tight(Size.new(inner, heights[i])), Vec2.new(plan.padding, child_y))
                 child_y += child.bounds.height
             end
 
@@ -263,15 +289,54 @@ module CrymbleUI
             # Adding them here causes double-rendering (visible as "bold" text)
         end
 
+        # Where this popup goes at `size`, relative to its parent's content origin - inside its window whenever it fits
+        # there, else clamped into it (PopupPlacement). Every popup lies in a window: a window's overlay, or a child in
+        # its tree (asserted - a popup laid out in no window, or in an app whose root is no Window, has nowhere to lie);
+        # an anchored one is an overlay (asserted: the window's close rule walks its overlays).
+        # A popup is drawn where it is laid out - nothing above it shifts it (enclosing_scroll stops at it) - so its
+        # window-space place less its parent's origin is its position. Anchored: dropped from its anchor
+        # (PopupPlacement.place), which is in its window. Targeted (`target`, window space): at its target,
+        # clamped into where its parent is DRAWN (a context menu opened near the right edge was having its right column
+        # clipped), then into its window - last, so the window wins over a parent narrower than the popup. Neither:
+        # where it is laid out, as painted (its position less its parent's own shift), clamped into its window.
+        protected def placed_position(size : Size, position : Vec2, anchor_rect : Rect? = nil) : Vec2
+            window = find_window.not_nil!("#{self.class.name} laid out in no window: a popup lies in a window (an overlay, or in its tree)")
+            area = PopupPlacement.area(window)
+            parent = @parent.not_nil! # in a window: an overlay's parent is the window, an in-tree popup's its container
+            origin = parent.absolute_bounds.position
+            place = if anchor = @anchor
+                assert(parent.same?(window), "#{one_list_name} is anchored but lies in #{parent.one_list_name}: an anchored popup lies in a window's overlays (Window#add_overlay)")
+                assert(anchor.widget_in_tree?(window), "popup anchored to #{anchor.class.name}, which left its window")
+                PopupPlacement.place(anchor_rect || PopupPlacement.anchor_rect(anchor), size, area)
+            elsif target = self.target
+                PopupPlacement.clamp_into(PopupPlacement.clamp_into(target, size, parent.viewport_bounds), size, area)
+            else
+                shift = parent.enclosing_scroll
+                PopupPlacement.clamp_into(Vec2.new(origin.x + position.x - shift.x, origin.y + position.y - shift.y), size, area)
+            end
+            Vec2.new(place.x - origin.x, place.y - origin.y)
+        end
+
+        # Re-place this popup from its anchor, at its size, when the anchor may have moved without this popup being
+        # laid out: a scroll moved it (Window#follow_anchors, every frame) or its host was laid out outside the
+        # window's pass (a grid's cell in the grid's flush: the host's perform_layout calls this). A move only. The
+        # popup owns its layer and its children paint there, so the move is its layer's composite position - the
+        # layer's position_rev tells the render trigger, as a panel drag does.
+        # `anchor_rect`: the anchor's rect when the caller read it already (Window#follow_anchors), else read here.
+        def follow_anchor(anchor_rect : Rect? = nil) : Nil
+            return unless @anchor
+            to = placed_position(@bounds.size, @bounds.position, anchor_rect)
+            return if to == @bounds.position
+            @bounds = Rect.new(to, @bounds.size)
+            @internal_layer.try(&.bump_position_rev)
+        end
+
         # Generate primitives for rendering
         # Primitives are in widget-local coordinates (0,0 origin)
         # Renderer will add widget.bounds offset when drawing
         # The popup paints NOTHING under its children. Its background comes
-        # solely from the LAYER CLEAR (compute_background_for_layer → background_color),
-        # so the popup is a PURE CONTAINER: a self-mark / selective re-render skips it
-        # entirely (layer_renderer pure-container skip) and therefore CANNOT blit its
-        # full backend over its clean direct children's regions — the "(select all)
-        # vanishes" footgun is structurally impossible, not merely avoided per-caller.
+        # solely from the LAYER CLEAR (compute_background_for_layer → background_color):
+        # every damage rect is cleared to it before the children repaint there.
         # The border is drawn as a FOREGROUND (after children, at the edges only), so it
         # never overlaps the interior where children live.
         def to_primitives(bounds : Rect) : Array(DrawPrimitive)
@@ -289,20 +354,5 @@ module CrymbleUI
             end
         end
 
-        # Popup content area (for clipping)
-        def content_area : Rect
-            abs = absolute_bounds
-            Rect.new(
-                abs.x + padding,
-                abs.y + padding,
-                @bounds.width - (padding * 2),
-                @bounds.height - (padding * 2)
-            )
-        end
-
-        # Override clip_children to clip to content area
-        def clip_children : Rect?
-            content_area
-        end
     end
 end

@@ -122,20 +122,20 @@ describe "VirtualMatrix edit-mode lifecycle (reported gaps)" do
 
   it "Escape undoes the value AND clears the selection together (changed-value path)" do
     app, matrix = build_editable_matrix(3, 3)
-    CrymbleUI::Widget.focus_manager.focus(matrix) # captures value_on_focus == "R0C0"
+    CrymbleUI::Widget.focus_manager.focus(matrix) # proxy focus on {0,0}, showing "R0C0"
     matrix.cursor_rc = {0, 0}
 
     cell = matrix.active_cells[{0, 0}]?.as(CrymbleUI::TextInput)
     cell.enter_edit_mode
-    cell.value = "R0C0X"                                                  # edit the value
+    matrix.on_text_input('X')                                             # the user edits the value
     2.times { matrix.on_key_down(SF::Keyboard::Key::Left, false, true) }  # Shift+Left ×2: select "0X"
     cell.has_selection?.should be_true                                    # precondition
     cell.value.should eq("R0C0X")                                         # precondition: value changed
 
     matrix.on_key_down(SF::Keyboard::Key::Escape, false, false)
 
-    cell.value.should eq("R0C0")        # value undone to value_on_focus
-    cell.has_selection?.should be_false # AND the selection dropped (the was_quick_entry branch)
+    cell.value.should eq("R0C0")        # value undone to the one before the edit
+    cell.has_selection?.should be_false # AND the selection dropped
   end
 
   it "Escape after typing in a QuickEntry cell returns to clean cell-nav (no stuck caret)" do

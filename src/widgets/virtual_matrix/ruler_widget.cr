@@ -29,23 +29,22 @@ module CrymbleUI
         super(id: id)
       end
 
-      # Dynamic (was Never) so the primitives node AUTO-CAPTURES matrix.scroll_offset
-      # (a Source, read in to_primitives) — a scroll then enqueues this ruler SELECTIVELY via the node's
-      # on_dirty callback, instead of the old per-scroll-site mark_ruler_widgets_dirty. (Size changes
-      # aren't Sources, so the resize path still marks explicitly — see mark_ruler_widgets_dirty.)
+      # Dynamic (was Never) so the primitives node AUTO-CAPTURES what a ruler is drawn from, each its own AXIS:
+      # the matrix's painted scroll on that axis (ruler_scroll_x / _y) and that axis's line sizes and counts
+      # (row_dims_rev / col_dims_rev) - all Sources, read in to_primitives - so a scroll or a resize re-derives
+      # exactly the rulers whose labels move, and the node's on_dirty enqueues each SELECTIVELY. What is no Source
+      # (the viewport's extent, draw_labels' band_hi) is marked where it changes (VirtualMatrix#perform_layout).
       def cache_policy : CachePolicy
         CachePolicy::Dynamic
       end
 
-      def measure(constraints : BoxConstraints) : Size
+      def perform_measure(constraints : BoxConstraints) : Size
         width = constraints.max_width.finite? ? constraints.max_width : 100.0
         height = constraints.max_height.finite? ? constraints.max_height : 100.0
         Size.new(width, height)
       end
 
-      def perform_layout(constraints : BoxConstraints, position : Vec2)
-        @bounds = Rect.new(position, measure(constraints))
-      end
+      include LeafLayout
 
       # WHERE A LABEL SITS: the same rule as the cell beside it, which is why the two cannot
       # disagree about the line they both name (docs/PLACEMENT_CASES.md UC-2, field report #45).
@@ -57,7 +56,7 @@ module CrymbleUI
       #
       # What it must still supply itself is the EXTENT: pitch MINUS the gutter, which is how every
       # box in this grid is sized (virtual_matrix.cr:486). Centring in the full pitch instead put
-      # every ruler number exactly half a gutter (1.5px at GRID_SPACING 3) below the cells of its
+      # every ruler number exactly half a gutter (1.5px at a 3px gutter) below the cells of its
       # own line, at every scroll position -- 12402 of 12402 comparisons, measured by I9. And the
       # `hold`: one default line on this ruler's axis (VirtualMatrix#line_extent, #column_extent),
       # the hold the cells get, so a one-line row's number is cut with it rather than slid (UC-5).
@@ -138,10 +137,11 @@ module CrymbleUI
       end
 
       def to_primitives(bounds : Rect) : Array(DrawPrimitive)
+        @matrix.col_dims_rev # tracked: the column lines
         col_sizes = @matrix.@cached_col_sizes
         return [] of DrawPrimitive unless col_sizes
 
-        scroll_x = @matrix.painted_scroll.x # the whole scroll the cells are painted with
+        scroll_x = @matrix.ruler_scroll_x # the whole scroll the cells are painted with, its own axis (tracked)
         sticky_cols = @matrix.sticky_col_count
         acc_x = @matrix.ruler_col_width_pixels + @matrix.sticky_col_width_pixels
 
@@ -166,10 +166,11 @@ module CrymbleUI
       end
 
       def to_primitives(bounds : Rect) : Array(DrawPrimitive)
+        @matrix.row_dims_rev # tracked: the row lines
         row_sizes = @matrix.@cached_row_sizes
         return [] of DrawPrimitive unless row_sizes
 
-        scroll_y = @matrix.painted_scroll.y # the whole scroll the cells are painted with
+        scroll_y = @matrix.ruler_scroll_y # the whole scroll the cells are painted with, its own axis (tracked)
         sticky_rows = @matrix.sticky_row_count
         acc_y = @matrix.ruler_row_height_pixels + @matrix.sticky_row_height_pixels
 
@@ -194,6 +195,7 @@ module CrymbleUI
       end
 
       def to_primitives(bounds : Rect) : Array(DrawPrimitive)
+        @matrix.col_dims_rev # tracked: the (sticky) column lines it labels
         col_sizes = @matrix.@cached_col_sizes
         ruler_w = @matrix.ruler_col_width_pixels
         sticky_cols = @matrix.sticky_col_count
@@ -216,6 +218,7 @@ module CrymbleUI
       end
 
       def to_primitives(bounds : Rect) : Array(DrawPrimitive)
+        @matrix.row_dims_rev # tracked: the (sticky) row lines it labels
         row_sizes = @matrix.@cached_row_sizes
         sticky_rows = @matrix.sticky_row_count
 

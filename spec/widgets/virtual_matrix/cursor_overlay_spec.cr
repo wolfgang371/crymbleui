@@ -101,20 +101,44 @@ describe CrymbleUI::VirtualMatrix do
       overlay.widgets.size.should be >= 1
     end
 
-    it "overlay widget generates fill_rect primitives for cursor bands" do
-      matrix, _, _ = setup_overlay_matrix
-      matrix.cursor_rc = {2, 3}  # Set cursor to a visible cell
+    it "emits a full-width row band and a full-height column band at the clicked cursor cell" do
+      renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      matrix, app, _ = setup_overlay_matrix(rows: 15)
+      renderer.settle_rendering(app)
+
+      # Layout arithmetic, independent of the overlay: rulers 20px (top) and 40px (left),
+      # rows 23px (3 + 1.0*20), columns 103px (3 + 5.0*20); no sticky lines, no scroll.
+      row_h = 23.0
+      col_w = 103.0
+      row2_y = 20.0 + 2 * row_h # 66
+      col3_x = 40.0 + 3 * col_w # 349
+      # The content overflows both ways (10 columns: 40 + 10*103 = 1070 > 400; 15 rows: 20 + 15*23 = 365 > 300),
+      # so both scrollbars show (16px each, ScrollView::SCROLLBAR_WIDTH) and the overlay's area ends 16px
+      # short of the 400x300 viewport on each axis.
+      area_w = 400.0 - 16.0 # 384
+      area_h = 300.0 - 16.0 # 284
+
+      # Select cell (2,3) the way a user does: click it.
+      click_at(app, col3_x + 10.0, row2_y + 10.0)
+      matrix.cursor_rc.should eq({2, 3})
+      renderer.settle_rendering(app)
 
       overlay = matrix.cursor_overlay_layer.not_nil!
-      overlay.widgets.size.should be >= 1
       overlay_widget = overlay.widgets.first
+      fill_rects = overlay_widget.get_primitives(overlay_widget.bounds)
+        .select(CrymbleUI::FillRect).map(&.as(CrymbleUI::FillRect))
 
-      # Get primitives - should include fill_rects for row band and col band
-      prims = overlay_widget.to_primitives(overlay_widget.bounds)
-      fill_rects = prims.select(&.is_a?(CrymbleUI::FillRect))
+      # The ROW band: the cursor row's strip, from the left edge across the grid, far wider than one column.
+      row_band = fill_rects.find { |fr| fr.bounds.y == row2_y && fr.bounds.height == row_h && fr.bounds.width > 2 * col_w }
+      row_band.should_not be_nil, "no row band at y=#{row2_y} h=#{row_h}: #{fill_rects.map(&.bounds)}"
+      row_band.not_nil!.bounds.x.should eq 0.0
+      row_band.not_nil!.bounds.width.should eq area_w # to the area's right edge
 
-      # At least 2 fill_rects: row band + col band (intersection may be separate)
-      fill_rects.size.should be >= 2
+      # The COLUMN band: the cursor column's strip, from the top edge down the grid.
+      col_band = fill_rects.find { |fr| fr.bounds.x == col3_x && fr.bounds.width == col_w && fr.bounds.height > 2 * row_h }
+      col_band.should_not be_nil, "no column band at x=#{col3_x} w=#{col_w}: #{fill_rects.map(&.bounds)}"
+      col_band.not_nil!.bounds.y.should eq 0.0
+      col_band.not_nil!.bounds.height.should eq area_h # to the area's bottom edge
     end
 
     it "row band spans full viewport width at cursor row position" do
@@ -132,7 +156,7 @@ describe CrymbleUI::VirtualMatrix do
       row_band.should_not be_nil
 
       # Row band y should match cursor row's viewport position (including ruler offset)
-      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
+      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
       ruler_y = CrymbleUI::VirtualMatrix::RULER_ROW_HEIGHT * 20.0
       expected_y = ruler_y + 2 * row_h  # Row 2's position (no scroll), shifted by ruler
       row_band.not_nil!.bounds.y.should eq(expected_y)
@@ -153,7 +177,7 @@ describe CrymbleUI::VirtualMatrix do
       col_band.should_not be_nil
 
       # Col band x should match cursor col's viewport position (including ruler offset)
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       ruler_x = CrymbleUI::VirtualMatrix::RULER_COL_WIDTH * 20.0
       expected_x = ruler_x + 3 * col_w  # Col 3's position (no scroll), shifted by ruler
       col_band.not_nil!.bounds.x.should eq(expected_x)
@@ -164,8 +188,8 @@ describe CrymbleUI::VirtualMatrix do
       matrix.cursor_rc = {5, 4}
 
       # Scroll by 2 rows / 1 column
-      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       ruler_x = CrymbleUI::VirtualMatrix::RULER_COL_WIDTH * 20.0
       ruler_y = CrymbleUI::VirtualMatrix::RULER_ROW_HEIGHT * 20.0
       scroll_x = col_w * 1.0
@@ -197,7 +221,7 @@ describe CrymbleUI::VirtualMatrix do
 
   describe "Cursor Overlay Out-of-Viewport (multi-frame ghost detection)" do
     # Ghost bug: after rendering cursor bands, scrolling cursor out of viewport
-    # leaves ghost bands due to stale background capture in selective render.
+    # left ghost bands due to stale background capture in selective render (the texture path, since removed).
     # These tests are MULTI-FRAME: first render with cursor visible, then scroll
     # out and re-render. Checks overlay layer backend for stale pixels.
 
@@ -294,13 +318,12 @@ describe CrymbleUI::VirtualMatrix do
     end
 
     it "move_cursor marks overlay layer for re-render" do
-      matrix, _, _ = setup_overlay_matrix
+      matrix, app, _ = setup_overlay_matrix
       matrix.cursor_rc = {2, 3}
+      CrymbleUI::Testing::TestRenderer.new(400, 300).settle_rendering(app) # the overlay painted once: clean
 
       overlay = matrix.cursor_overlay_layer.not_nil!
-
-      # Reset layer state to clean
-      overlay.state = CrymbleUI::WidgetState::Clean
+      overlay.needs_render?.should be_false # instrument: settled
 
       # Move cursor - should mark overlay layer for re-render
       matrix.move_cursor(:right)
@@ -313,8 +336,7 @@ describe CrymbleUI::VirtualMatrix do
       matrix = CrymbleUI::VirtualMatrix.new(rows: 10, cols: 10, id: "offset_test")
 
       parent_widget = CrymbleUI::VStack.new(id: "parent")
-      parent_widget.children << matrix
-      matrix.parent = parent_widget
+      parent_widget.add_child(matrix)
 
       app = TestApp.new
       app.root_widget = parent_widget
@@ -357,7 +379,7 @@ describe CrymbleUI::VirtualMatrix do
 
       # Row band: the wide rect at cursor row's y position (including ruler offset)
       # It should start at x=0 to highlight the sticky col label
-      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
+      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
       ruler_y = CrymbleUI::VirtualMatrix::RULER_ROW_HEIGHT * 20.0
       expected_y = ruler_y + 2 * row_h  # Row 2's viewport position (no scroll), shifted by ruler
       row_band = fill_rects.find { |fr| fr.bounds.y.round(1) == expected_y.round(1) && fr.bounds.height.round(1) == row_h.round(1) }
@@ -379,7 +401,7 @@ describe CrymbleUI::VirtualMatrix do
 
       # Col band: the tall rect at cursor col's x position (including ruler offset)
       # It should start at y=0 to highlight the sticky row header
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       ruler_x = CrymbleUI::VirtualMatrix::RULER_COL_WIDTH * 20.0
       expected_x = ruler_x + 2 * col_w  # Col 2's viewport position (no scroll), shifted by ruler
       col_band = fill_rects.find { |fr| fr.bounds.x.round(1) == expected_x.round(1) && fr.bounds.width.round(1) == col_w.round(1) }
@@ -420,7 +442,7 @@ describe CrymbleUI::VirtualMatrix do
 
       # Row band for sticky row 0: cursor is on sticky row, so row band
       # should NOT extend into sticky col area (avoid header-highlighting-header)
-      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
+      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
       viewport_w = overlay_widget.bounds.width
       row_band = fill_rects.find { |fr| fr.bounds.width > viewport_w / 2 && fr.bounds.height.round(1) == row_h.round(1) }
       row_band.should_not be_nil
@@ -441,35 +463,42 @@ describe CrymbleUI::VirtualMatrix do
       # Col band for sticky col 0: cursor is on sticky col, so col band
       # should NOT extend into sticky row area (avoid header-highlighting-header)
       viewport_h = overlay_widget.bounds.height
-      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
+      col_w = CrymbleUI::VirtualMatrix::GRID_SPACING_BASE.to_i + CrymbleUI::VirtualMatrix::DEFAULT_COLUMN_WIDTH * 20.0
       col_band = fill_rects.find { |fr| fr.bounds.height > viewport_h / 2 && fr.bounds.width.round(1) == col_w.round(1) }
       col_band.should_not be_nil
       col_band.not_nil!.bounds.y.should be >= sticky_h
     end
 
     it "bands clamp to sticky boundary when cursor approaches it" do
-      matrix, _, constraints = setup_sticky_overlay_matrix(rows: 20)
-      sticky_h = matrix.sticky_row_height_pixels  # 23.0 (row 0)
+      renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
+      matrix, app, _ = setup_sticky_overlay_matrix(rows: 20)
+      renderer.settle_rendering(app)
 
-      # Scroll so that row 1 (y=23 content space) is at the sticky boundary
-      # band_y = cursor_y - scroll.y = 23.0 - 10.0 = 13.0 < sticky_h
-      # The band should be clamped to start at sticky_h
-      matrix.cursor_rc = {1, 2}
-      matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, 10.0)
-      matrix.layout(constraints, CrymbleUI::Vec2.zero)
+      # Layout arithmetic: rulers 20px (top) and 40px (left); sticky row 0 is [20, 43), sticky col 0 [40, 143);
+      # rows 23px, columns 103px. Row 1 starts at y=43 unscrolled; column 2 at x=246.
+      row_h = 23.0
+      sticky_bottom = 20.0 + row_h # 43: the sticky band ends here (ruler + sticky row 0)
+
+      # Select cell (1,2) by clicking it, then wheel the grid 10px down: row 1 now starts at 33,
+      # 10px under the sticky row.
+      click_at(app, 246.0 + 50.0, 43.0 + 10.0)
+      matrix.cursor_rc.should eq({1, 2})
+      wheel_by_px(app, renderer, CrymbleUI::Vec2.new(250.0, 150.0), dy: 10.0)
+      matrix.scroll_offset.y.should be_close(10.0, 0.5)
 
       overlay = matrix.cursor_overlay_layer.not_nil!
       overlay_widget = overlay.widgets.first
-      prims = overlay_widget.to_primitives(overlay_widget.bounds)
-      fill_rects = prims.select(&.is_a?(CrymbleUI::FillRect)).map(&.as(CrymbleUI::FillRect))
+      fill_rects = overlay_widget.get_primitives(overlay_widget.bounds)
+        .select(CrymbleUI::FillRect).map(&.as(CrymbleUI::FillRect))
 
-      # All fill_rects for non-sticky cursor should have y >= sticky_h (for row band)
-      # and x >= sticky_w (for col band start)
-      row_h = CrymbleUI::VirtualMatrix::GRID_SPACING + CrymbleUI::VirtualMatrix::DEFAULT_ROW_HEIGHT * 20.0
-      row_band = fill_rects.find { |fr| fr.bounds.height <= row_h && fr.bounds.width > row_h }
-      if row_band
-        row_band.bounds.y.should be >= sticky_h
-      end
+      # The row band is the wide strip (wider than two columns) no taller than a row.
+      row_band = fill_rects.find { |fr| fr.bounds.height <= row_h && fr.bounds.width > 2 * 103.0 }
+      row_band.should_not be_nil, "no row band: #{fill_rects.map(&.bounds)}"
+      band = row_band.not_nil!.bounds
+      # Clamped: it starts at the sticky boundary, not 10px above it over the sticky header row ...
+      band.y.should eq sticky_bottom
+      # ... and still ends where row 1 ends on screen (43 + 23 - 10 = 56).
+      (band.y + band.height).should be_close(sticky_bottom + row_h - 10.0, 0.5)
     end
   end
 end

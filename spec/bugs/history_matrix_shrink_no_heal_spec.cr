@@ -51,7 +51,7 @@ class CrymbleUI::VirtualMatrix
   end
 
   def test_col_pixel_widths : Array(Float64)
-    (0...@cols).map { |c| col_width_pixels(c) }
+    (0...@cols.get).map { |c| col_width_pixels(c) }
   end
 
   def test_max_scroll_x : Float64
@@ -223,7 +223,7 @@ describe "History Selection matrix: shrink_to_content destructive measure" do
 
     # X: a free-floating panel now FLOORS at its content width, so the matrix can be forced
     # narrower than its content only at the WINDOW boundary — maximize into a window narrower than the
-    # content (constrain_to_window_bounds is below the floor by design). The clip-not-scale behaviour is
+    # content (the maximized panel fills the area, below the floor by design). The clip-not-scale behaviour is
     # what we verify there.
     panel = app.find("panel").as(CrymbleUI::WindowPanel)
     panel.toggle_maximize

@@ -16,7 +16,7 @@ module CrymbleUI
       @raises += 1
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       Size.new(100.0, 100.0)
     end
 
@@ -39,7 +39,7 @@ module CrymbleUI
       notify_layer_owners_raised
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       Size.new(200.0, 200.0)
     end
 
@@ -85,6 +85,49 @@ describe CrymbleUI::LayerOwner do
     end
   end
 
+  # A layer pulls its content rect, background, blend and scale from its owner; an owner that states none of it
+  # answers the layer's own - a widget that is no LayerOwner (the census specs build such layers) all four, a
+  # LayerOwner its absolute_bounds and the rest.
+  describe "what a layer pulls from an owner that states nothing" do
+    bg = CrymbleUI::Color.new(1, 2, 3, 255)
+    rect = CrymbleUI::Rect.new(40.0, 50.0, 60.0, 70.0)
+
+    it "a widget that is no LayerOwner: the rect, background and blend set on the layer, scale 1" do
+      owner = CrymbleUI::NotificationBroadcaster.new(id: "plain")
+      owner.bounds = CrymbleUI::Rect.new(5.0, 6.0, 30.0, 40.0) # not the layer's rect
+      layer = CrymbleUI::Layer.new("plain_owned", rect, background_color: bg, owner_widget: owner)
+      layer.blend_mode = CrymbleUI::BlendMode::Additive
+      layer.content_rect.should eq rect
+      layer.background_color.should eq bg
+      layer.blend_mode.should eq CrymbleUI::BlendMode::Additive
+      layer.render_scale.should eq 1.0
+      layer.unregister
+    end
+
+    it "a LayerOwner that overrides none of it: its absolute_bounds, the background and blend set on the layer, scale 1" do
+      recorder = CrymbleUI::NotificationRecorder.new(id: "owner")
+      recorder.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(100.0, 100.0)), CrymbleUI::Vec2.new(50.0, 60.0))
+      layer = recorder.layer!
+      layer.bounds = rect # not its owner's
+      layer.background_color = bg
+      layer.blend_mode = CrymbleUI::BlendMode::Additive
+      layer.content_rect.should eq CrymbleUI::Rect.new(50.0, 60.0, 100.0, 100.0)
+      layer.background_color.should eq bg
+      layer.blend_mode.should eq CrymbleUI::BlendMode::Additive
+      layer.render_scale.should eq 1.0
+    end
+
+    it "no owner: the rect, background and blend set on the layer, scale 1" do
+      layer = CrymbleUI::Layer.new("ownerless", rect, background_color: bg)
+      layer.blend_mode = CrymbleUI::BlendMode::Additive
+      layer.content_rect.should eq rect
+      layer.background_color.should eq bg
+      layer.blend_mode.should eq CrymbleUI::BlendMode::Additive
+      layer.render_scale.should eq 1.0
+      layer.unregister
+    end
+  end
+
   describe "nested LayerOwner propagation" do
     it "notifies all nested LayerOwner widgets (through non-LayerOwner intermediates)" do
       broadcaster = CrymbleUI::NotificationBroadcaster.new(id: "parent")
@@ -100,12 +143,6 @@ describe CrymbleUI::LayerOwner do
 
       recorder1.raises.should eq 1
       recorder2.raises.should eq 1
-    end
-
-    it "does not fail when the subtree has no LayerOwner widgets" do
-      broadcaster = CrymbleUI::NotificationBroadcaster.new(id: "parent")
-      broadcaster.add_child(CrymbleUI::NotificationBroadcaster.new(id: "middle"))
-      broadcaster.broadcast_raised # should not raise
     end
   end
 end

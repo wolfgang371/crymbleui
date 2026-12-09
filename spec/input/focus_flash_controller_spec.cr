@@ -1,6 +1,13 @@
 require "../spec_helper"
 require "../../src/input/focus_flash_controller"
 
+# The controller's timer, read by this spec alone
+class CrymbleUI::FocusFlashController
+  def timer_running? : Bool
+    !@timer_id.nil?
+  end
+end
+
 # Helper to create a focusable test widget
 class FlashTestWidget < CrymbleUI::Widget
   property render_called : Int32 = 0
@@ -14,7 +21,7 @@ class FlashTestWidget < CrymbleUI::Widget
     true
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100.0, 30.0)
   end
 

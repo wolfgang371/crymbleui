@@ -34,7 +34,7 @@ class SweepRow < CrymbleUI::Widget
     @dropped = true
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(300.0, 40.0)
   end
 
@@ -55,7 +55,7 @@ end
 class SweepFgBox < CrymbleUI::DecoratedContainer
   MARK = CrymbleUI::Color.new(255, 0, 255, 255)
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(300.0, 40.0)
   end
 
@@ -75,12 +75,28 @@ class SweepFiller < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(300.0, 40.0)
   end
 
   def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
     @bounds = CrymbleUI::Rect.new(position, CrymbleUI::Size.new(300.0, 40.0))
+  end
+
+  def to_primitives(b : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
+    [] of CrymbleUI::DrawPrimitive
+  end
+end
+
+# A blank 80px gap left of the combo: the combo sits at content x 80..200, so every case's
+# horizontal scroll (<= 80) keeps it whole in the 200px view and focusing it scrolls nothing.
+private class SweepGap < CrymbleUI::Widget
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    CrymbleUI::Size.new(80.0, 24.0)
+  end
+
+  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+    @bounds = CrymbleUI::Rect.new(position, CrymbleUI::Size.new(80.0, 24.0))
   end
 
   def to_primitives(b : CrymbleUI::Rect) : Array(CrymbleUI::DrawPrimitive)
@@ -101,6 +117,9 @@ private def build_sweep(direction : CrymbleUI::ScrollDirection, scroll : Crymble
   fg_box = SweepFgBox.new
   fg_box.add_child(SweepFiller.new)
   combo = CrymbleUI::ComboBox.new(items: ["A", "B", "C"], selected: 0, width: 120.0, id: "combo")
+  combo_row = CrymbleUI::HStack.new(spacing: 0.0)
+  combo_row.add_child(SweepGap.new)
+  combo_row.add_child(combo)
   inner = CrymbleUI::ScrollView.new(direction: CrymbleUI::ScrollDirection::Vertical, max_height: 60.0, id: "inner")
   inner_content = CrymbleUI::VStack.new(spacing: 0.0)
   3.times { inner_content.add_child(SweepFiller.new) }
@@ -111,7 +130,7 @@ private def build_sweep(direction : CrymbleUI::ScrollDirection, scroll : Crymble
     when 1 then drag_row.as(CrymbleUI::Widget)
     when 2 then drop_row.as(CrymbleUI::Widget)
     when 3 then fg_box.as(CrymbleUI::Widget)
-    when 4 then combo.as(CrymbleUI::Widget)
+    when 4 then combo_row.as(CrymbleUI::Widget)
     when 5 then inner.as(CrymbleUI::Widget)
     else SweepFiller.new
     end)
@@ -130,7 +149,7 @@ private def build_sweep(direction : CrymbleUI::ScrollDirection, scroll : Crymble
   window.add_child(root)
   app.root_widget = window
   renderer.render_frame(app)
-  sv.set_scroll_offset_for_test(scroll)
+  sv.scroll_offset = scroll
   renderer.render_frame(app)
 
   {renderer: renderer, app: app, window: window, sv: sv, drag_row: drag_row, drop_row: drop_row,
@@ -152,26 +171,38 @@ private def sweep_focus(f, subject : CrymbleUI::Widget, direction : CrymbleUI::S
   vertical = direction.vertical? || direction.both?
   y = vertical ? {subject.absolute_bounds.y - sv.absolute_bounds.y - 20.0, 0.0}.max : 0.0
   x = (direction.horizontal? || direction.both?) ? base.x : 0.0
-  sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(x, y))
+  sv.scroll_offset = CrymbleUI::Vec2.new(x, y)
   f[:renderer].render_frame(f[:app])
   sv.scroll_offset
 end
 
 # What is actually VISIBLE of the subject: its painted rect clipped to `v`.
 private def sweep_visible_rect(subject : CrymbleUI::Widget, v : CrymbleUI::Rect) : CrymbleUI::Rect
-  p = subject.viewport_bounds
-  left = {p.x, v.x}.max
-  right = {p.x + p.width, v.x + v.width}.min
-  top = {p.y, v.y}.max
-  bottom = {p.y + p.height, v.y + v.height}.min
-  (right - left).should be > 2.0
-  (bottom - top).should be > 2.0
-  CrymbleUI::Rect.new(left, top, right - left, bottom - top)
+  sweep_clip(subject.viewport_bounds, v)
 end
 
 # The centre of what is actually VISIBLE of the subject.
 private def sweep_visible_point(subject : CrymbleUI::Widget, sv : CrymbleUI::Widget) : CrymbleUI::Vec2
   sweep_visible_rect(subject, sv.viewport_bounds).center
+end
+
+# Independent oracles for the consumers below: the painted rect by arithmetic written HERE, the
+# laid-out rect minus the scroll the view applied (nothing else above these rows scrolls or scales).
+# Never viewport_bounds: that is the code under test, and a consumer that shares it would move with it.
+private def sweep_painted(subject : CrymbleUI::Widget, applied : CrymbleUI::Vec2) : CrymbleUI::Rect
+  a = subject.absolute_bounds
+  CrymbleUI::Rect.new(a.x - applied.x, a.y - applied.y, a.width, a.height)
+end
+
+# `r` clipped to `v`, which must leave something a user could hit.
+private def sweep_clip(r : CrymbleUI::Rect, v : CrymbleUI::Rect) : CrymbleUI::Rect
+  left = {r.x, v.x}.max
+  right = {r.x + r.width, v.x + v.width}.min
+  top = {r.y, v.y}.max
+  bottom = {r.y + r.height, v.y + v.height}.min
+  (right - left).should be > 2.0
+  (bottom - top).should be > 2.0
+  CrymbleUI::Rect.new(left, top, right - left, bottom - top)
 end
 
 SWEEP_CASES = [
@@ -211,40 +242,51 @@ describe "scroll-space sweep" do
 
       it "keeps the drag ghost under the cursor and highlights the row the cursor is over" do
         f = build_sweep(direction, scroll)
+        renderer = f[:renderer]
+        app = f[:app]
         row = f[:drag_row]
         target = f[:drop_row]
-        sweep_focus(f, row, direction, scroll)
-        grab = sweep_visible_point(row, f[:sv])
-        grab_dx = grab.x - row.viewport_bounds.x
-        grab_dy = grab.y - row.viewport_bounds.y
+        applied = sweep_focus(f, row, direction, scroll)
+        # The scroll view itself has no scrolled ancestor: its laid-out rect is where it shows.
+        view = f[:sv].absolute_bounds
+        painted = sweep_painted(row, applied)
+        grab = sweep_clip(painted, view).center
+        grab_dx = grab.x - painted.x
+        grab_dy = grab.y - painted.y
 
-        manager = CrymbleUI::DragManager.new
-        manager.begin_drag_tracking(row, grab)
-        manager.update_drag(CrymbleUI::Vec2.new(grab.x, grab.y + 8.0), f[:window])
-        ghost = manager.ghost_layer.should_not be_nil
-        ghost.bounds.y.should be_close(grab.y + 8.0 - grab_dy, 0.5)
+        # The user path: press on the row as painted, move past the drag threshold.
+        renderer.mouse_down(grab.x, grab.y)
+        renderer.mouse_move(grab.x, grab.y + 8.0)
+        ghost = app.drag_manager.ghost_layer.should_not be_nil
+        # The ghost keeps the grab offset the cursor had on the painted row.
         ghost.bounds.x.should be_close(grab.x - grab_dx, 0.5)
+        ghost.bounds.y.should be_close(grab.y + 8.0 - grab_dy, 0.5)
 
-        over = sweep_visible_point(target, f[:sv])
-        manager.update_drag(over, f[:window])
-        manager.state.current_target.should eq(target)
-        highlight = manager.highlight_layer.should_not be_nil
+        over = sweep_clip(sweep_painted(target, applied), view).center
+        renderer.mouse_move(over.x, over.y)
+        app.drag_manager.state.current_target.should eq(target)
+        highlight = app.drag_manager.highlight_layer.should_not be_nil
         # Over the part of the row that shows: the scroll may have taken part of it out of the content
         # viewport, and a scrollbar is over its end (neither is the row's to wash)
-        shown = sweep_visible_rect(target, f[:sv].layer.not_nil!.bounds)
+        shown = sweep_clip(sweep_painted(target, applied), f[:sv].layer.not_nil!.bounds)
         highlight.bounds.x.should be_close(shown.x, 0.5)
         highlight.bounds.y.should be_close(shown.y, 0.5)
         highlight.bounds.right.should be_close(shown.right, 0.5)
         highlight.bounds.bottom.should be_close(shown.bottom, 0.5)
+        renderer.mouse_up(over.x, over.y)
       end
 
       it "anchors a popup to the painted control" do
         f = build_sweep(direction, scroll)
         combo = f[:combo]
-        sweep_focus(f, combo, direction, scroll)
-        painted = combo.viewport_bounds
-        combo.expand
-        popup = combo.current_popup.not_nil!
+        applied = sweep_focus(f, combo, direction, scroll)
+        # A click where the user sees the control (its visible centre, by the arithmetic above).
+        click_at(f[:app], sweep_clip(sweep_painted(combo, applied), f[:sv].absolute_bounds).center)
+        f[:renderer].render_frame(f[:app])
+        popup = combo.current_popup.should_not be_nil
+        # Coverage: the click scrolled nothing (the control was whole in view), so the case still scrolls.
+        f[:sv].scroll_offset.should eq(applied)
+        painted = sweep_painted(combo, applied)
         popup.bounds.x.should be_close(painted.x, 0.5)
         # Below the cell, or flipped above it — but anchored to the PAINTED cell either way.
         below = (popup.bounds.y - (painted.y + painted.height)).abs <= 0.5

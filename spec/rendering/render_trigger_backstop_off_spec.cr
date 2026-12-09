@@ -117,8 +117,8 @@ describe "Render-trigger completeness — backstop OFF (aggregate alone)" do
   end
 
   # A bare Layer#mark_needs_render must move the aggregate ALONE — the completeness axis the backstop
-  # deletion assumed but that was FALSE (mark_needs_render set @state/@dirty_widgets but bumped no rev,
-  # so the pure version-keyed trigger silently dropped it — the cursor-flash bug). RED without the
+  # deletion assumed but that was FALSE (mark_needs_render set the layer's render state but bumped no
+  # rev, so the pure version-keyed trigger silently dropped it — the cursor-flash bug). RED without the
   # layer render_rev, GREEN with it.
   it "a bare Layer#mark_needs_render moves the aggregate alone" do
     matrix = CrymbleUI::VirtualMatrix.new(BOMatrixAdapter.new, id: "m")
@@ -133,7 +133,7 @@ describe "Render-trigger completeness — backstop OFF (aggregate alone)" do
     layer = matrix.content_layer.not_nil!
     widget = layer.widgets.first? || matrix
     agg = CrymbleUI::Layer.frame_aggregate_rev(root)
-    layer.mark_needs_render(widget) # sets @state + dirty_widgets; must ALSO move the aggregate now
+    layer.mark_needs_render # sets the layer's render state; must ALSO move the aggregate (render_rev)
     CrymbleUI::Layer.frame_aggregate_rev(root).should_not eq agg
   end
 

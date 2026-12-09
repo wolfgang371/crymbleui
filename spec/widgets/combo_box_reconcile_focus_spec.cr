@@ -6,12 +6,10 @@ require "../../src/testing/test_renderer"
 require "../../src/rendering/layer_renderer"
 require "../../src/input/focus_cycler"
 
-# confirm/refute (surfaced by the code-gate, Concern 2):
-# When a proxy-focused ComboBox cell WITH AN OPEN POPUP is reconciled (new instances) during a
-# VirtualMatrix rebuild, does the orphaned old cell's teardown steal FocusManager focus to the
-# DEAD old matrix (collapse -> find_window -> request_focus on the orphan), breaking proxy
-# re-establish? Orphan detector: a live-tree widget's find_window is the live Window; a stranded
-# orphan's find_window is the dead old Window (a different object).
+# A rebuild (new instances) while a proxy-focused ComboBox cell's list is open: the old matrix leaves, its cell with
+# it, and the open list with the cell (PopupHost#release_own). The keyboard was on the list's filter field: it is
+# left neither there nor on any widget of the old tree - the old grid, the focus scope the box left, is no longer
+# in the tree, so nobody holds it - and the next Tab enters the panel in front, at the live matrix.
 class T027ComboAdapter
   include CrymbleUI::Widgets::VirtualMatrix::HeaderlessMatrixAdapter
 
@@ -43,8 +41,8 @@ class T027ComboApp < CrymbleUI::App
   end
 end
 
-describe "reconcile with an open ComboBox popup keeps focus on the live tree" do
-  it "does not strand FocusManager focus on a dead/orphaned matrix after rebuild" do
+describe "a rebuild that leaves an open combo cell's box out" do
+  it "hands the keyboard to the panel in front - not the closed list's field, nor the old matrix: the live matrix" do
     renderer = CrymbleUI::Testing::TestRenderer.new(600, 400)
     app = T027ComboApp.new
     app.build_tree
@@ -70,12 +68,11 @@ describe "reconcile with an open ComboBox popup keeps focus on the live tree" do
     new_matrix = app.find("combo_matrix").not_nil!.as(CrymbleUI::VirtualMatrix)
     live_window = new_matrix.find_window.not_nil!
 
-    # REFUTED: focus is NOT stranded on the dead/orphaned old matrix. Whoever holds focus
-    # still reaches the LIVE window via its parent chain (here the popup's TextInput, migrated as
-    # an overlay). unmount_popup's request_focus targets the live focus_scope_ancestor, so the
-    # teardown path never hands focus to the orphan.
-    focused = fm.focused_widget
-    focused.should_not be_nil
-    focused.not_nil!.find_window.should be(live_window)
+    # The list closed with the old cell; the old grid it left is gone, and the grid was in a panel: the panel in front
+    # takes the keyboard (the rule for a cut chain), at the next frame - back at the live matrix
+    open_lists = live_window.overlays.compact_map(&.as?(CrymbleUI::ComboBoxPopup))
+    open_lists.should be_empty
+    renderer.render_frame(app)
+    fm.focused_widget.should be(new_matrix)
   end
 end

@@ -33,9 +33,9 @@ end
 
 private VIEWPORT_H = 300.0
 
-private def ink_matrix(tall_units : Float64 = 12.0)
-  adapter = InkBandAdapter.new(12, 3)
-  heights = Array.new(12, 1.0)
+private def ink_matrix(tall_units : Float64 = 12.0, rows : Int32 = 12)
+  adapter = InkBandAdapter.new(rows, 3)
+  heights = Array.new(rows, 1.0)
   heights[0] = tall_units # ~243px, well over the visible band
   adapter.custom_row_heights = heights
   matrix = CrymbleUI::VirtualMatrix.new(adapter, id: "ink_band")
@@ -117,20 +117,39 @@ describe "content stays inside the visible band, whatever kind of cell holds it"
   end
 
   it "still lets a SHORT row's cell ink ride with its row" do
-    # The control that must MOVE: only a straddling line is held. A row fully inside the band is
-    # centred exactly as before, so an ordinary table does not acquire sticky text.
-    renderer, app, matrix = ink_matrix
-    matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, 300.0)
-    renderer.settle_rendering(app)
-    first = cell_ink_y(matrix, {5, 0})
-    matrix.scroll_offset = CrymbleUI::Vec2.new(0.0, 312.0)
-    renderer.settle_rendering(app)
-    second = cell_ink_y(matrix, {5, 0})
-    if f = first
-      if s = second
-        (f - s).should be_close(12.0, 1.5),
-          "a fully visible row's ink must ride with its row, not be held (moved #{(f - s).round(1)}px)"
-      end
-    end
+    # The control that must MOVE: only a TALL straddling line is held. A short row is centred
+    # exactly as before, inside the band and across its edge, so an ordinary table does not
+    # acquire sticky text. Twenty rows, so the grid can scroll a short row under the edge.
+    renderer, app, matrix = ink_matrix(rows: 20)
+
+    # Layout arithmetic at frame height 20: the column ruler is 20px (the band's top edge, no sticky
+    # rows); row 0's pitch is 3 + 12*20 = 243px, every other row's 23px (box 20px). Row r >= 1 starts
+    # at content y 20 + 243 + 23*(r-1).
+    wheel_by_px(app, renderer, CrymbleUI::Vec2.new(300.0, 150.0), dy: 288.0)
+    matrix.scroll_offset.y.should be_close(288.0, 0.5)
+    # Row 5 (content 355..375) is on screen at 67..87, wholly inside the band. Row 3's box (content
+    # 309..329) is at 21..41, just below the band's top edge at 20; 6px more scroll puts it at 15..35,
+    # 5px under that edge. Its ink has 6px of slack in its 20px box, so riding moves it the full 6px,
+    # where a held label would move at half the scroll.
+    inside_before = painted_ink_y(matrix, {5, 0})
+    edge_before = painted_ink_y(matrix, {3, 0})
+    wheel_by_px(app, renderer, CrymbleUI::Vec2.new(300.0, 150.0), dy: 6.0)
+    matrix.scroll_offset.y.should be_close(294.0, 0.5)
+    inside_after = painted_ink_y(matrix, {5, 0})
+    edge_after = painted_ink_y(matrix, {3, 0})
+
+    (inside_before - inside_after).should be_close(6.0, 0.5),
+      "a fully visible short row's ink must ride with its row (moved #{(inside_before - inside_after).round(1)}px)"
+    (edge_before - edge_after).should be_close(6.0, 0.5),
+      "a short row crossing the band's edge must ride with its row, not be held (moved #{(edge_before - edge_after).round(1)}px)"
   end
+end
+
+# SCREEN y of a cell's ink as painted: the cell's own primitives through get_primitives (what the
+# render pass draws), at its box's painted place.
+private def painted_ink_y(matrix, key) : Float64
+  cell = matrix.active_cells[key]
+  text = cell.get_primitives(cell.bounds).select(CrymbleUI::DrawText).first?
+  text.should_not be_nil, "cell #{key} paints no text"
+  cell.viewport_bounds.y + text.not_nil!.position.y
 end

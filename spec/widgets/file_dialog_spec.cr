@@ -237,13 +237,14 @@ describe CrymbleUI::FileDialog do
     FileUtils.rm_rf(dir) if dir
   end
 
-  it "reads the path as a path: a '/' between the buttons, none doubled after the root" do
+  it "reads the path as a path: a '/' between the buttons, none doubled after the root, then '...'" do
     dir = fixture_dir
     ui = CrymbleUI::Testing::Driver.new(DialogApp.new(dir))
     row = ui.find("fd_path_0").parent.not_nil!
     shown = row.children.map { |w| w.is_a?(CrymbleUI::Button) ? w.text : w.as(CrymbleUI::Text).text }
     parts = Path[dir].parts # an absolute path: parts[0] is its anchor, "/" here
-    shown.should eq [parts[0], parts[1]] + parts[2..].flat_map { |p| ["/", p] } # no "/" after the anchor
+    shown.should eq [parts[0], parts[1]] + parts[2..].flat_map { |p| ["/", p] } + ["..."] # no "/" after the anchor
+    row.children.last.id.should eq("fd_goto")
   ensure
     FileUtils.rm_rf(dir) if dir
   end

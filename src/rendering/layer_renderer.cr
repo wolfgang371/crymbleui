@@ -6,6 +6,7 @@ require "../core/assert"
 require "./draw_primitive"
 require "./render_backend"
 require "./cache_validation"
+require "../platform/x87_guard"
 
 module CrymbleUI
   # Layer rendering engine - shared logic for SFML and headless rendering
@@ -21,40 +22,73 @@ module CrymbleUI
       end
     end
 
-    # Profile data collection - use module-level storage accessible from both instance and class methods
-    # Crystal class variables in modules have different scopes for instance vs class methods!
-    # Solution: use class methods for all access to ensure single storage location
-    class_property profile_data : Array(String) = [] of String
-    {% if flag?(:PROFILE) %}
-      class_property profile_enabled : Bool = true
-    {% else %}
-      class_property profile_enabled : Bool = false
-    {% end %}
+    # LAYER RENDERING INSTRUMENTATION - LayerRenderer's counters, ONE copy each (CounterSet: namespace modules, never
+    # included, so every renderer's bump reaches them - a module's class variable read from an includer's instance
+    # method is that includer's own copy). Wrapping (`&+=`). FrameCounters: this frame's work, reset at each frame's
+    # end by WindowRenderer (reset_frame_counters; TestRenderer leaves them to the spec that reads them). Counters:
+    # cumulative, never reset by a frame.
+    module FrameCounters
+      class_property frame_widget_count : Int32 = 0
+      class_property frame_layer_count : Int32 = 0
+      class_property frame_composite_count : Int32 = 0               # composite_layer_to_window calls
+      class_property frame_viewport_cache_count : Int32 = 0          # viewport_cache layers composited
+      class_property frame_layers_total : Int32 = 0                  # total layers collected
+      class_property frame_layers_occluded : Int32 = 0               # layers skipped as fully covered
+      class_property frame_layers_needing_render : Int32 = 0         # layers where needs_render?=true
+      class_property frame_damage_paint_visits : Int32 = 0          # recorded widgets a damage rect met (and drew, primitives or foreground)
+      class_property frame_damage_diff_visits : Int32 = 0           # widgets the damage record's diff walk visited
+      class_property frame_layer_recollect_count : Int32 = 0       # times the composite order was walked (an O(widgets) tree walk)
+      class_property frame_in_loop_recollect_count : Int32 = 0     # of those, re-collects after an owner's flush changed the composite set
+      # viewport-cache recenter instrumentation (comparative perf gate — measure the delta, not an absolute):
+      class_property frame_full_recenter_count : Int32 = 0          # viewport_cache recenters with NO overlap (clear + full re-render)
+      class_property frame_blit_shift_count : Int32 = 0             # viewport_cache recenters by a move (copy_within: overlap kept, strips repainted)
+      class_property frame_realloc_count : Int32 = 0               # layer backends reallocated (buffer grow — the storm we killed)
+      class_property frame_realloc_kept_count : Int32 = 0          # of those, reallocs that carried an old surface's pixels over
+      # passes of a viewport_cache layer that scrolled since its last pass while its viewport still fits its buffer (no
+      # recenter due): what a frame whose only input is a scroll inside the buffer should not run. A content change in the
+      # same frame counts too - read it on scroll-only frames.
+      class_property frame_fitting_scroll_passes : Int32 = 0
 
-    # Frame-level instrumentation counters (reset each frame)
-    class_property frame_layout_count : Int32 = 0
-    class_property frame_widget_count : Int32 = 0
-    class_property frame_primitive_count : Int32 = 0
-    class_property frame_layer_count : Int32 = 0
-    class_property frame_composite_count : Int32 = 0               # composite_layer_to_window calls
-    class_property frame_viewport_cache_count : Int32 = 0          # viewport_cache layers composited
-    class_property frame_layers_total : Int32 = 0                  # total layers collected
-    class_property frame_layers_occluded : Int32 = 0               # layers skipped as fully covered
-    class_property frame_layers_needing_render : Int32 = 0         # layers where needs_render?=true
-    class_property frame_widgets_iterated : Int32 = 0              # widgets passed to render_single_widget (before cache check)
-    class_property frame_pure_container_skips : Int32 = 0          # pure containers (VStack, HStack) skipped
-    class_property frame_empty_leaf_primitives : Int32 = 0         # leaf widgets with empty primitives (potential bug)
-    class_property frame_blit_plan_count : Int32 = 0              # sticky layers rendered via blit-plan fast path
-    class_property frame_boundary_cells_invalidated : Int32 = 0   # cells at buffer boundary invalidated after blit-shift
-    class_property frame_layer_recollect_count : Int32 = 0       # times the composite order was walked (an O(widgets) tree walk)
-    class_property frame_in_loop_recollect_count : Int32 = 0     # of those, re-collects after an owner's flush changed the composite set
-    # viewport-cache recenter instrumentation (comparative perf gate — measure the delta, not an absolute):
-    class_property frame_full_recenter_count : Int32 = 0          # viewport_cache recenters with NO overlap (clear + full re-render)
-    class_property frame_blit_shift_count : Int32 = 0             # viewport_cache recenters via blit-shift (overlap kept, edges re-rendered)
-    class_property frame_realloc_count : Int32 = 0               # layer backends reallocated (buffer grow — the storm we killed)
-    class_property frame_realloc_kept_count : Int32 = 0          # of those, reallocs that carried an old surface's pixels over
-    class_property collect_widgets_visits : Int32 = 0            # perf-audit: nodes visited by collect_all_widgets_recursive (O(total widgets) per rendered layer)
-    class_property rendered_widgets : Array(String) = [] of String # Widget names rendered this frame
+      include CounterSet
+    end
+
+    module Counters
+      # The layer-turn pair, counted only in a measuring build (Measuring.only: production reads neither; 0 there):
+      class_property whole_damage_passes : Int64 = 0                # damage passes that repainted their whole buffer; cumulative, wrapping
+      # a layer's turn in a frame that left some of its buffer as it was: nothing due (no pass), or a damage pass that
+      # repainted less than the whole buffer - what a whole repaint would add to (a covered or unshown layer with nothing
+      # due counts too, though a repaint mark would still skip it); cumulative, wrapping
+      class_property layer_turns_not_whole : Int64 = 0
+      class_property shown_rect_calls : Int32 = 0                  # shown_rect calls (occlusion, the render loop's skip path); cumulative, wrapping
+      # Every frame begun (start_frame_checks) - the scorecard's per-frame normalisation
+      class_property frames : Int64 = 0
+      # Run starts of an unpaintable subject (note_unpaintable_subject): a subject's first BAD skip in a run, not every
+      # skip - cumulative and wrapping
+      class_property frame_unpaintable_skips : Int32 = 0
+      # Every frame exception a renderer swallowed and recovered from (note_swallowed) - cumulative and wrapping; the
+      # scorecard gates it (0 in every scenario: a scenario that starts raising fails the gate)
+      class_property frame_failures_noted : Int32 = 0
+      {% if flag?(:cache_validation) %}
+        # widgets whose parent painted over them in this pass (they render again, as the repaint rule says)
+        class_property cv_repaint_exposures : Int32 = 0
+      {% end %}
+
+      include CounterSet
+    end
+
+    # Instrumentation: told, on every damage pass, the pairing key each top-level widget of the layer got
+    # (record_damage_entries) - nil records nothing
+    class_property damage_key_probe : Proc(Layer, Widget, UInt64, Nil)? = nil
+    # The widgets painted this frame, in paint order: a pass stores the widget it has (read through LayerRenderer, the
+    # one copy - a subclass's @@ is its own)
+    class_getter painted_widgets = [] of Widget
+
+    # The widgets painted this frame, in paint order, each as "Class#path_id" - built here, when read: a reader reads
+    # the names the widgets have at that moment
+    def self.rendered_widgets : Array(String)
+      LayerRenderer.painted_widgets.map { |widget| "#{widget.class.name.split("::").last}##{widget.path_id}" }
+    end
+
     class_property rendered_layer_ids : Array(String) = [] of String # Layer IDs rendered this frame
 
     # Per-phase timing (in milliseconds)
@@ -63,33 +97,27 @@ module CrymbleUI
     class_property phase_composite_ms : Float64 = 0.0
     class_property phase_display_ms : Float64 = 0.0
 
+
     def self.reset_frame_counters
-      @@frame_layout_count = 0
-      @@frame_widget_count = 0
-      @@frame_primitive_count = 0
-      @@frame_layer_count = 0
-      @@frame_composite_count = 0
-      @@frame_viewport_cache_count = 0
-      @@frame_layers_total = 0
-      @@frame_layers_occluded = 0
-      @@frame_layers_needing_render = 0
-      @@frame_widgets_iterated = 0
-      @@frame_pure_container_skips = 0
-      @@frame_empty_leaf_primitives = 0
-      @@frame_blit_plan_count = 0
-      @@frame_boundary_cells_invalidated = 0
-      @@frame_layer_recollect_count = 0
-      @@frame_in_loop_recollect_count = 0
-      @@frame_full_recenter_count = 0
-      @@frame_blit_shift_count = 0
-      @@frame_realloc_count = 0
-      @@frame_realloc_kept_count = 0
-      @@rendered_widgets.clear
+      FrameCounters.reset
+      @@painted_widgets.clear
       @@rendered_layer_ids.clear
       @@phase_layout_ms = 0.0
       @@phase_render_ms = 0.0
       @@phase_composite_ms = 0.0
       @@phase_display_ms = 0.0
+    end
+
+    # Every instrument's counters (and the ledger's switch state), as the cache validator saves them around its own
+    # render and puts them back after it: the perf counters show what the app did, not what checking it cost
+    INSTRUMENTS = {FrameCounters, Counters, Widget::Counters, GpuWork, GpuWork::Switch}
+
+    def self.instrument_snapshot : Array(Array(Int64))
+      INSTRUMENTS.map(&.counter_snapshot).to_a
+    end
+
+    def self.restore_instruments(saved : Array(Array(Int64))) : Nil
+      INSTRUMENTS.each_with_index { |set, i| set.restore_counters(saved[i]) }
     end
 
     # --- OCCLUSION CULLING -----------------------------------------------------------------------
@@ -124,14 +152,10 @@ module CrymbleUI
     # anti-aliased edge can never expose a sliver of what is behind it.
     OCCLUDER_INSET = 3.0
 
-    # The widest or tallest a single widget can be RENDERED. Not a policy — it is the driver's
-    # texture limit, and the span arithmetic below would overflow on an INFINITY/MAX bound
-    # besides. A widget larger than this is drawn truncated, so anything that CHOOSES a size
-    # (content sizing, a resize gesture) should stop here rather than ask for pixels that will
-    # never appear: past this point a cell would lose content while its cut marker, which
-    # compares text against the box it was given, still reported everything as fitting.
-    MAX_WIDGET_SPAN = 16384.0
-    MAX_TEXTURE_SPAN = MAX_WIDGET_SPAN.to_i32 # the same limit as a device span: what a SCALED span is clamped to
+    # The render limits live in core beside Rect#paintable? (a layer sizes its backend by them too); read here
+    # under their old names
+    MAX_WIDGET_SPAN  = CrymbleUI::MAX_WIDGET_SPAN
+    MAX_TEXTURE_SPAN = CrymbleUI::MAX_TEXTURE_SPAN
 
     private def covers?(occluder : Rect, target : Rect) : Bool
       ox = occluder.x + OCCLUDER_INSET
@@ -149,8 +173,9 @@ module CrymbleUI
     # bounds cut by its clip) - a rect credited with covering what its clip cut away would freeze the layer
     # behind it; a layer that shows nothing is hidden too (the one skip path).
     private def occluded_layers(layers : Array(Layer)) : Set(Layer)
-      memo = Hash(Widget, Rect?).new.compare_by_identity
-      shown = layers.map { |layer| shown_rect(layer, memo) }
+      memo = Hash(Widget, Rect?).new
+      ancestry = Hash(Widget, Bool).new
+      shown = layers.map { |layer| shown_rect(layer, memo, ancestry) }
       hidden = Set(Layer).new
       layers.each_with_index do |layer, i|
         # showing nothing is not being covered: the render loop asks that at the layer's turn, after the flushes
@@ -173,11 +198,12 @@ module CrymbleUI
 
     # Whether a layer above the one at `index` in `layers` covers it NOW (the rects after the flushes so far).
     private def covered?(layers : Array(Layer), index : Int32) : Bool
-      memo = Hash(Widget, Rect?).new.compare_by_identity
-      return false unless rect = shown_rect(layers[index], memo)
+      memo = Hash(Widget, Rect?).new
+      ancestry = Hash(Widget, Bool).new
+      return false unless rect = shown_rect(layers[index], memo, ancestry)
       ((index + 1)...layers.size).any? do |j|
         above = layers[j]
-        above.background_color.a == 255_u8 && (above_rect = shown_rect(above, memo)) && covers?(above_rect, rect)
+        above.background_color.a == 255_u8 && (above_rect = shown_rect(above, memo, ancestry)) && covers?(above_rect, rect)
       end
     end
 
@@ -185,9 +211,9 @@ module CrymbleUI
     # highlight in its target's place. Cached for the frames that follow; the generation lets the highlight's
     # painting-layer set know it is stale.
     private def collect_frame_layers(root : Widget, ghost : Layer?, highlight : Layer?) : Array(Layer)
-      LayerRenderer.frame_layer_recollect_count += 1
+      LayerRenderer::FrameCounters.frame_layer_recollect_count &+= 1
       @collect_generation &+= 1
-      collected = profile("composite_order") { Layer.composite_order(root) }
+      collected = Layer.composite_order(root)
       ghost.try { |layer| collected << layer }
       @cached_layers = collected
       @layers_need_recollect = false
@@ -195,10 +221,13 @@ module CrymbleUI
       with_drop_highlight(collected, highlight)
     end
 
-    # Gives each of `layers` a backend if it has none, and acts on its size changes from the pull-based bounds.
+    # Gives each of `layers` a backend if it has none, and acts on its size changes from the pull-based bounds. A
+    # BAD layer (layer_paintable?) is passed over in both: its extent would size a backend (a non-finite one raises,
+    # one over the span is refused by the GPU). An empty one is prepared as ever - it is not shown either way.
     private def prepare_layers(layers : Array(Layer)) : Nil
       layers.each do |layer|
         if layer.backend.nil?
+          next if bad_layer?(layer)
           # Viewport_cache layers need larger buffer (viewport + cache extent)
           width, height = if layer.viewport_cache
                             layer.calculate_buffer_size_with_cache
@@ -212,11 +241,12 @@ module CrymbleUI
       # Auto-detect size changes from pull-based bounds
       layers.each do |layer|
         if layer.size_changed?
+          next if bad_layer?(layer)
           if layer.viewport_cache
             # A viewport_cache buffer is over-allocated to viewport + 2×cache_extent. A grow that still
-            # fits the buffer keeps its backend: the margin cells are already rendered, and the per-frame
-            # recenter (handle_viewport_cache_scroll, which re-positions buffer_origin so the viewport fits)
-            # + per-slot skip fill any newly-visible cells selectively. Nil-ing on EVERY size change (the
+            # fits the buffer keeps its backend: the margin cells are already rendered, and the damage pass's
+            # recenter (damage_buffer, which re-positions buffer_origin so the viewport fits) repaints only what
+            # it uncovers. Nil-ing on EVERY size change (the
             # old behaviour) re-allocated the buffer and re-blit every visible cell each grow-frame — the
             # ScrollView resize storm. Only a viewport too BIG for the buffer needs a new one; mere
             # repositioning is the recenter's job.
@@ -224,35 +254,56 @@ module CrymbleUI
               layer.backend = nil # viewport outgrew the buffer → a bigger backend is genuinely needed
               layer.mark_needs_clear_and_render
             end
-          elsif !layer.backend_fits_bounds?
-            # Backend too small for new bounds — need clear after backend recreation
-            layer.mark_needs_clear_and_render
-          elsif layer.clear_on_grow && layer.grew?
-            # A CachePolicy::Never partial-painter (declared via clear_on_grow, e.g. a cursor
-            # highlight band) leaves stale pixels in the newly-exposed area on a grow even when the
-            # backend still fits. Clear so it repaints clean. Generic replacement for the former
-            # per-widget guard in VirtualMatrix#setup_cursor_overlay_layer.
-            layer.mark_needs_clear_and_render
-          elsif layer.grew? && layer.state != WidgetState::NeedsLayout
-            # a within-buffer grow uncovers cache-MISS content — a control the grow exposed is
-            # stationary (not dirty) and the ELSE used to do nothing, so it stayed blank until mouse-up.
-            # Service the miss SELECTIVELY (clip the cache-HIT region as before). Skipped on NeedsLayout
-            # (a full relayout/render already repaints everything — the strip included).
-            repaint_exposed_on_grow(layer)
+          else
+            # Its pass damages what the change exposed or moved, in the buffer it keeps: a realloc carries the
+            # pixels over (render_layer), and with them the record
+            layer.mark_needs_render
           end
-          # Non-viewport-cache within buffer, no growth: no action needed. Already-dirty widgets
-          # handle the visual update via selective rendering.
         end
       end
     end
 
-    # What of `layer` shows, in window space: its bounds cut by its owner's ancestor_clip - or nil when
-    # nothing does (empty, clipped away).
-    protected def shown_rect(layer : Layer, memo : Hash(Widget, Rect?)? = nil) : Rect?
+    private def bad_layer?(layer : Layer) : Bool
       bounds = layer.bounds
-      return nil if bounds.width <= 0 || bounds.height <= 0
-      clip = layer.owner_widget.try(&.ancestor_clip(memo))
-      clip ? bounds.intersection(clip) : bounds
+      !layer_paintable?(layer, bounds, "prepare_layers") && !bounds.size.empty_extent?
+    end
+
+    # What of `layer` shows, in window space: its bounds cut by its owner's ancestor_clip - or nil when
+    # nothing does (empty, unpaintable, under an unpaintable ancestor, clipped away). In that order: the layer
+    # predicate and the ancestry first (valid_layer_dimensions?), so occlusion, the render loop's one skip path
+    # and the late retry all follow it, and no NaN reaches the clip
+    # arithmetic. A clip that cannot be painted shows nothing: empty when its scrollers do not overlap (a
+    # BAD one needs a BAD ancestor, which the ancestry has already reported).
+    protected def shown_rect(layer : Layer, memo : Hash(Widget, Rect?)? = nil, ancestry : Hash(Widget, Bool)? = nil) : Rect?
+      LayerRenderer::Counters.shown_rect_calls &+= 1 # instrumentation
+      bounds = layer.bounds
+      return nil unless valid_layer_dimensions?(layer, bounds, ancestry, "shown_rect")
+      return bounds unless clip = layer.owner_widget.try(&.ancestor_clip(memo))
+      return nil unless clip.paintable?
+      bounds.intersection(clip)
+    end
+
+    # A layer's frame on the window before any clip, in whole device pixels: its position snapped, its extent covered
+    # ({x, y, width, height}). Where composite_region puts the layer, and what a chrome border frames.
+    protected def composite_frame(bounds : Rect) : {Int32, Int32, Int32, Int32}
+      {PixelSnap.snap(bounds.x).to_i, PixelSnap.snap(bounds.y).to_i, PixelSnap.cover(bounds.width),
+       PixelSnap.cover(bounds.height)}
+    end
+
+    # A layer owner's chrome border (a WindowPanel's): 1 px, drawn on the window after the layer, fresh each frame
+    # (never cached, so a resize leaves no ghost border), around the layer's composite frame. Whole pixels, so border
+    # and layer coincide by construction and no edge of the border lies exactly through a pixel centre - on the window
+    # the GL implementation decides such a tie, and drivers (and the web canvas) disagree. Asked polymorphically
+    # (responds_to? :chrome_border_color); a layer's owner_widget is the widget that owns it, so it answers for the
+    # panel's own layer and never for its children's. (Popup borders are drawn by Popup#foreground_primitives.)
+    # `bounds`: the layer's bounds, read once by the caller for the composite and its border (a read walks the
+    # owner's ancestry).
+    protected def chrome_border_of(layer : Layer, bounds : Rect) : {Rect, Color}?
+      owner = layer.owner_widget
+      if owner && owner.responds_to?(:chrome_border_color)
+        x, y, w, h = composite_frame(bounds)
+        {Rect.new(x.to_f64, y.to_f64, w.to_f64, h.to_f64), owner.chrome_border_color}
+      end
     end
 
     # Where a layer is composited, in whole device pixels: `width` x `height` from (`src_x`, `src_y`) in its
@@ -260,15 +311,13 @@ module CrymbleUI
     # not reach keeps the unclipped arithmetic (dest = snap(bounds), size = cover(extent)); a clipped left/top
     # edge moves both the destination and the sample; a clipped right/bottom edge shortens the extent. The one
     # rule for the SFML composite, the headless composite and capture_composited_frame. The viewport-cache
-    # sample is asserted unclipped, before any offset.
+    # sample is asserted unclipped, before any offset. `bounds`: the layer's bounds (Layer#bounds), as for
+    # chrome_border_of.
     record CompositeRegion, dest_x : Int32, dest_y : Int32, src_x : Int32, src_y : Int32, width : Int32, height : Int32
 
-    protected def composite_region(layer : Layer, clip : Rect?, buffer_width : Int32, buffer_height : Int32) : CompositeRegion?
-      bounds = layer.bounds
-      x0 = PixelSnap.snap(bounds.x).to_i
-      y0 = PixelSnap.snap(bounds.y).to_i
-      w0 = PixelSnap.cover(bounds.width)
-      h0 = PixelSnap.cover(bounds.height)
+    protected def composite_region(layer : Layer, bounds : Rect, clip : Rect?, buffer_width : Int32,
+                                   buffer_height : Int32) : CompositeRegion?
+      x0, y0, w0, h0 = composite_frame(bounds)
       src_x, src_y = layer.viewport_cache ? layer.viewport_sample_origin(buffer_width, buffer_height, w0, h0) : {0, 0}
       layer.assert_composite_fits!(src_x, src_y) if layer.viewport_cache
       left, top, right, bottom = x0, y0, x0 + w0, y0 + h0
@@ -283,34 +332,6 @@ module CrymbleUI
       CompositeRegion.new(left, top, src_x + left - x0, src_y + top - y0, right - left, bottom - top)
     end
 
-    # Simple profiling helper - wraps a block with timing
-    private def profile(name : String, &block)
-      if LayerRenderer.profile_enabled
-        start = Time.instant
-        result = yield
-        elapsed = Time.instant - start
-        measurement = "#{name}: #{elapsed.total_milliseconds.round(2)}ms"
-        LayerRenderer.profile_data << measurement
-        result
-      else
-        yield
-      end
-    end
-
-    # Record profile measurement (for external callers)
-    def self.record_profile(name : String, duration_ms : Float64)
-      return unless profile_enabled
-      profile_data << "#{name}: #{duration_ms.round(2)}ms"
-    end
-
-    # Flush profile data to file
-    def self.flush_profile_data
-      return unless profile_enabled
-      return if profile_data.empty?
-
-      File.write("/tmp/crymble_profile.txt", profile_data.join("\n"))
-    end
-
     # THE FAILURE RUN - consecutive frames that raised and were recovered from, counted the same way by both
     # renderers. The user is told at its first frame and once more at its FRAME_FAILURES_TO_REPEAT-th (never every
     # frame), and the window title says so while it lasts; a frame that completes ends it. A failing frame does not
@@ -319,14 +340,19 @@ module CrymbleUI
     DISPLAY_ERROR_TITLE      = " - display error"
 
     @frame_failures = 0
-    @failure_to_report : String? = nil
+    # The run's report, without its "Display error" (report_frame_failure adds it once): a qualifier ("" or "keeps
+    # recurring") and the text.
+    @failure_to_report : {String, String}? = nil
+    @frame_swallowed : Exception? = nil # this frame's recovered exception, for check_frame_swallow at its end
 
     # A frame raised `ex` and was recovered from.
     private def note_frame_failure(ex : Exception) : Nil
-      @frame_failures += 1
+      @frame_swallowed = ex
+      LayerRenderer.note_swallowed(ex)
+      @frame_failures += 1 if @frame_failures < Int32::MAX # run-length state, not a counter: saturates, never wraps
       @failure_to_report = case @frame_failures
-                           when 1                        then "Display error: #{ex.message}"
-                           when FRAME_FAILURES_TO_REPEAT then "Display error keeps recurring: #{ex.message} - please save your work"
+                           when 1                        then {"", ex.message.to_s}
+                           when FRAME_FAILURES_TO_REPEAT then {"keeps recurring", "#{ex.message} - please save your work"}
                            end
     end
 
@@ -335,12 +361,345 @@ module CrymbleUI
     end
 
     # At the frame's tail, after its stamp: what the run has to tell goes to the app now, so the marks its handler
-    # makes (embrace: the status bar text) trigger the frame that paints them.
+    # makes (embrace: the status bar text) trigger the frame that paints them. The frame's new unpaintable runs join
+    # it - at most one report a frame (the window title is not marked: a frame that skips completes).
+    #
+    # The report is "Display error" once, then its parts in order of strength - a defect of the build, a frame
+    # failure, unpaintable geometry (the cause outranks its symptom) - and carries the strongest one's kind and, for
+    # a defect, its details. The run's qualifier ("keeps recurring") joins the heading when the failure leads.
     private def report_frame_failure(app : App) : Nil
-      if message = @failure_to_report
-        @failure_to_report = nil
-        app.report_display_error(message)
+      end_unpaintable_runs(app.root)
+      failure = @failure_to_report
+      @failure_to_report = nil
+      fault = @x87_fault_pending
+      @x87_fault_pending = nil
+      fault = nil if @x87_fault_reported
+      heading = "Display error"
+      parts = [] of String
+      parts << X87_DEFECT_MESSAGE if fault
+      if failure
+        qualifier, text = failure
+        if parts.empty? && !qualifier.empty?
+          heading = "#{heading} #{qualifier}"
+          parts << text
+        else
+          parts << (qualifier.empty? ? text : "#{qualifier}: #{text}")
+        end
       end
+      unpaintable_report.try { |skipped| parts << skipped }
+      return if parts.empty?
+      kind = fault ? DisplayErrorKind::Defect : failure ? DisplayErrorKind::Frame : DisplayErrorKind::Unpaintable
+      details = fault.try { |f| x87_fault_details(f) }
+      @x87_fault_reported = true if fault
+      app.report_display_error("#{heading}: #{parts.join("; ")}", kind, details)
+    end
+
+    # THE x87 TRIPWIRE (src/platform/x87_guard.cr): on the GUI thread every frame starts with an empty x87 stack, an
+    # ABI fact that only a miscompile breaks. start_frame_checks looks; a fault is reset at once (the stack emptied,
+    # the control word kept), written to STDERR, recovered from in the same frame (every cache reset and a full
+    # re-layout, as after a frame exception: values computed after the leak are not trusted) and reported to the
+    # app ONCE PER RENDERER - the defect is in the binary, so it does not go away and repeating it adds nothing. The
+    # report waits in @x87_fault_pending until a frame's tail reaches report_frame_failure, so a frame that returns
+    # early (a WindowRenderer without a window) does not lose it. In a spec run every fault also fails its frame.
+    # Scope: the GUI thread only, and blamed on the next frame start - x87 state is per OS thread and is not saved
+    # by a fiber switch.
+    X87_DEFECT_MESSAGE = "this build has a known defect - please report it"
+
+    # Found at this frame's start; in specs this frame's finish_x87_check raises for it. Per frame: a frame that
+    # never reaches that check (WindowRenderer's early returns: no window, no root) does not raise for it, and the
+    # next frame's start overwrites it - its report survives in @x87_fault_pending, its raise does not.
+    @x87_frame_fault : X87Guard::Fault? = nil
+    @x87_fault_pending : X87Guard::Fault? = nil # found and not yet at a frame's tail: the app is told there
+    @x87_fault_reported = false                 # the app was told (once per renderer)
+    # Found and not yet recovered from. Consumed by the next frame that reaches recover_from_x87_fault: in
+    # TestRenderer every frame (before its rebuild, a root or not), in WindowRenderer a frame with a window and a root.
+    @x87_needs_recovery = false
+
+    # What a defect report's details say, for whoever fixes it: the fault (its hex, the slot count or "overflowed")
+    # and the build that made it.
+    private def x87_fault_details(fault : X87Guard::Fault) : String
+      mode = {% if flag?(:release) %} "--release" {% else %} "not --release (debug or -O1..-O3)" {% end %}
+      "#{fault} at a frame start; Crystal #{Crystal::VERSION}, LLVM #{Crystal::LLVM_VERSION}, " \
+      "#{Crystal::TARGET_TRIPLE}, build #{mode}"
+    end
+
+    # At start_frame_checks: the stack is checked after the frame's clears, and a fault is reset on the spot.
+    private def check_x87_stack : Nil
+      @x87_frame_fault = fault = X87Guard.check
+      return unless fault
+      X87Guard.repair
+      @x87_fault_pending ||= fault
+      @x87_needs_recovery = true
+      STDERR.puts "[X87_FAULT] #{x87_fault_details(fault)} - reset; a miscompile left values on the " \
+                  "x87 FPU stack (see docs/BUGFIXING.md)"
+    end
+
+    # The detecting frame recovers before its layout, in both renderers: what handle_frame_exception does, without
+    # counting a frame failure. Every fault recovers - one that recurs every frame costs a full reset per frame.
+    private def recover_from_x87_fault(app : App) : Nil
+      return unless @x87_needs_recovery
+      @x87_needs_recovery = false
+      reset_and_relayout(app)
+    end
+
+    # The recovery both renderers share, after a frame exception and after an x87 fault: every cache reset (nothing
+    # is known to be sound) and a full re-layout.
+    private def reset_and_relayout(app : App) : Nil
+      app.reset_all_caches
+      app.root.try(&.mark_needs_layout)
+    end
+
+    # In specs, this frame's x87 fault raises (LayerRenderer.raise_x87_fault) - before anything else the frame's end
+    # raises for: finish_frame_checks calls it first, and TestRenderer before its cache-validation raise too, since a
+    # divergence the leak's NaN caused is a symptom. Consumed once, so the second call does nothing.
+    private def finish_x87_check : Nil
+      fault = @x87_frame_fault || return
+      @x87_frame_fault = nil
+      LayerRenderer.raise_x87_fault(fault)
+    end
+
+    # SWALLOWED FRAME EXCEPTIONS - every frame failure either renderer recovered from, counted across the process and
+    # never reset per frame (Counters.frame_failures_noted). A spec run opts in (fail_undeclared_swallows), and a frame
+    # that swallowed one then raises at its end unless the act that caused it was declared with expect_swallowed;
+    # production leaves it off, so recovery is all a frame failure does there. Class methods throughout: a module's
+    # class variable read from an instance method is a different storage (see the counter sets above).
+    class_property fail_undeclared_swallows : Bool = false
+    @@declared : Int32? = nil # the open expect_swallowed's n
+    @@declared_messages = [] of String
+
+    def self.note_swallowed(ex : Exception) : Nil
+      Counters.frame_failures_noted &+= 1 # wrapping: an instrument must never raise inside the recovery it counts
+      @@declared_messages << "#{ex.class}: #{ex.message}" if @@declared
+    end
+
+    # The act in the block swallows exactly `n` frame exceptions - each matching `pattern` when one is given - and
+    # its value is returned. The count is checked only when the block completes, so a failure inside it keeps its
+    # own message; one swallow more than `n` raises at its frame.
+    def self.expect_swallowed(n : Int32, pattern : Regex? = nil, & : -> T) : T forall T
+      raise ArgumentError.new("expect_swallowed(#{n}): an act that swallows nothing is not declared") if n < 1
+      raise ArgumentError.new("expect_swallowed blocks do not nest") if @@declared
+      @@declared = n
+      @@declared_messages.clear # note_swallowed appends only while a declaration is open
+      begin
+        value = yield
+      ensure
+        @@declared = nil
+      end
+      seen = @@declared_messages
+      unless seen.size == n && (pattern.nil? || seen.all?(&.matches?(pattern)))
+        what = n == 1 ? "1 swallowed frame exception" : "#{n} swallowed frame exceptions"
+        what += " matching #{pattern.inspect}" if pattern
+        raise UndeclaredFrameException.new("expected #{what}, saw #{seen.empty? ? "none" : "#{seen.size}: #{seen.join("; ")}"}")
+      end
+      value
+    end
+
+    def self.raise_if_undeclared(ex : Exception) : Nil
+      return unless @@fail_undeclared_swallows
+      if n = @@declared
+        return if @@declared_messages.size <= n
+        raise UndeclaredFrameException.new("a frame swallowed #{ex.class}: #{ex.message} - one more than the #{n} " \
+                                           "its expect_swallowed declared", cause: ex)
+      end
+      raise UndeclaredFrameException.new("a frame swallowed #{ex.class}: #{ex.message}. If that is deliberate, wrap " \
+                                         "the act in LayerRenderer.expect_swallowed(n) { } - see " \
+                                         "docs/GRACEFUL_DEGRADATION.md, Testing", cause: ex)
+    end
+
+    # A frame whose start found an x87 fault fails at its end where the run opted in (fail_undeclared_swallows): every
+    # fault, never declared - a spec that makes one on purpose answers it with expect_raises. The raise answers it
+    # (X87Guard.note_answered), so the spec hooks (src/testing/x87_spec_hooks.cr) do not count it again.
+    def self.raise_x87_fault(fault : X87Guard::Fault) : Nil
+      return unless @@fail_undeclared_swallows
+      X87Guard.note_answered
+      raise X87FaultException.new("the frame started with a non-empty x87 FPU stack: #{fault}. A miscompile left " \
+                                  "values there; the frame was reset and recovered, and float values computed " \
+                                  "before it are not trusted - see docs/BUGFIXING.md")
+    end
+
+    # UNPAINTABLE SUBJECTS - widgets and layers a gate skipped for BAD geometry (non-finite, out of range, a pixel
+    # or more below zero, over the texture span; a size in (-1, 0] is empty, not bad), counted across the process
+    # like the swallows above. A gate reports a subject's first skip in a run through note_unpaintable_subject; a
+    # spec declares the act that causes it with expect_unpaintable. Class methods throughout, as above.
+    @@declared_unpaintable : Int32? = nil # the open expect_unpaintable's n
+    @@declared_unpaintable_subjects = {} of String => String # path_id => its message, first report inside the block
+
+    def self.note_unpaintable_subject(path_id : String, message : String) : Nil
+      Counters.frame_unpaintable_skips &+= 1 # wrapping: an instrument must never raise inside the frame it counts
+      if @@declared_unpaintable && !@@declared_unpaintable_subjects.has_key?(path_id)
+        @@declared_unpaintable_subjects[path_id] = message
+      end
+    end
+
+    # The act in the block makes exactly `n` distinct subjects (path_ids) be first reported unpaintable - each
+    # report matching `pattern` when one is given - and its value is returned. Visits and frames do not count, only
+    # subjects. Checked only when the block completes, so a failure inside it keeps its own message.
+    def self.expect_unpaintable(n : Int32, pattern : Regex? = nil, & : -> T) : T forall T
+      raise ArgumentError.new("expect_unpaintable(#{n}): an act that skips nothing is not declared") if n < 1
+      raise ArgumentError.new("expect_unpaintable blocks do not nest") if @@declared_unpaintable
+      @@declared_unpaintable = n
+      @@declared_unpaintable_subjects.clear # note_unpaintable_subject records only while a declaration is open
+      begin
+        value = yield
+      ensure
+        @@declared_unpaintable = nil
+      end
+      seen = @@declared_unpaintable_subjects.map { |path_id, message| "#{path_id}: #{message}" }
+      unless seen.size == n && (pattern.nil? || seen.all?(&.matches?(pattern)))
+        what = n == 1 ? "1 unpaintable subject" : "#{n} unpaintable subjects"
+        what += " matching #{pattern.inspect}" if pattern
+        raise UndeclaredFrameException.new("expected #{what}, saw #{seen.empty? ? "none" : "#{seen.size}: #{seen.join("; ")}"}")
+      end
+      value
+    end
+
+    # A subject's new run, in a declared act: one beyond `n` raises at its frame. Undeclared, any raises there -
+    # where the run opted in (fail_undeclared_swallows), like a swallow.
+    def self.raise_if_unpaintable_undeclared(path_id : String, message : String, others : Int32) : Nil
+      return unless @@fail_undeclared_swallows
+      if n = @@declared_unpaintable
+        return if @@declared_unpaintable_subjects.size <= n
+        raise UndeclaredFrameException.new("a frame skipped unpaintable #{path_id} (#{message}) - more than the #{n} " \
+                                           "subjects its expect_unpaintable declared")
+      end
+      more = others > 0 ? " (and #{others} more)" : ""
+      raise UndeclaredFrameException.new("a frame skipped unpaintable #{path_id}: #{message}#{more}. If that is " \
+                                         "deliberate, wrap the act in LayerRenderer.expect_unpaintable(n) { } - see " \
+                                         "docs/GRACEFUL_DEGRADATION.md, Testing")
+    end
+
+    # THE UNPAINTABLE RUN, per renderer like the failure run: consecutive frames in which a subject - a widget, or
+    # a layer under its owner's path_id - is skipped as BAD. Only a run's first skip reports it (the app once, merged
+    # with the frame's others, and one STDERR line); its old pixels go with that pass, whose record damages the rect
+    # the subject last painted. A run ends only when a gate that judges
+    # ABSOLUTE geometry sees the subject paintable in a frame where none skipped it, or the subject has left the
+    # tree; a frame that merely does not visit it (an idle layer) ends nothing.
+    # Keyed by path_id, so a rebuilt instance continues its predecessor's run.
+    @unpaintable_runs = {} of String => Widget? # path_id => the instance last skipped (nil: an ownerless layer)
+    @unpaintable_run_paths = Hash(Widget, String).new # the inverse: the gates' O(1) pass check
+    @unpaintable_skipped = Set(String).new # path_ids skipped as BAD this frame
+    @unpaintable_passed = Set(String).new  # path_ids in a run that a gate saw paintable this frame
+    @frame_unpaintable = [] of {String, String} # this frame's new runs: path_id, its geometry - reported, then raised
+
+    # A gate passed `widget` on its absolute geometry: a run it is in may end this frame (end_unpaintable_runs).
+    private def note_paintable(widget : Widget) : Nil
+      return if @unpaintable_run_paths.empty?
+      if path_id = @unpaintable_run_paths[widget]?
+        @unpaintable_passed << path_id
+      end
+    end
+
+    # A gate skipped `subject` (`path_id`) as BAD at `rect`, the geometry it judged. Its run goes on, or starts:
+    # then it is queued for the frame's report and its frame-end check, and the declaration hears of it. `detail`,
+    # when given, says why (a layout fault). Its old pixels need nothing here: the damage record has its old rect,
+    # and the pass that skips it repaints that rect without it.
+    private def note_unpaintable(site : String, subject : Widget?, path_id : String, rect : Rect, detail : String? = nil) : Nil
+      @unpaintable_skipped << path_id
+      if @unpaintable_runs.has_key?(path_id)
+        old = @unpaintable_runs[path_id]
+        unless old.same?(subject) # a rebuilt instance takes its predecessor's place in the run
+          old.try { |widget| @unpaintable_run_paths.delete(widget) }
+          @unpaintable_runs[path_id] = subject
+          subject.try { |widget| @unpaintable_run_paths[widget] = path_id }
+        end
+        return
+      end
+      @unpaintable_runs[path_id] = subject
+      subject.try { |widget| @unpaintable_run_paths[widget] = path_id }
+      geometry = "geometry #{rect}"
+      # A layout fault names the bad input; geometry the layout grid cannot hold (non-finite, beyond
+      # MAX_PAINT_COORD) gets the remedy too
+      if detail
+        geometry = "#{geometry}: #{detail}"
+      elsif !{rect.x, rect.y, rect.width, rect.height}.all? { |v| Fixed.convertible?(v) }
+        geometry = "#{geometry}; #{Fixed::REMEDY}"
+      end
+      @frame_unpaintable << {path_id, geometry}
+      LayerRenderer.note_unpaintable_subject(path_id, "not painted (#{geometry})")
+      STDERR.puts "[UNPAINTABLE] #{path_id} not painted (#{geometry}), skipped at #{site}"
+    end
+
+    # THE WIDGET GATE (the damage walk): may `widget` be painted at `rect`, its absolute
+    # geometry? An empty size is skipped silently. Anything else unpaintable is BAD: noted (note_unpaintable). A pass
+    # ends a run.
+    private def widget_paintable?(widget : Widget, rect : Rect, site : String) : Bool
+      # A layout fault (Widget#layout_fault: an own layout input the layout grid cannot hold) is BAD whatever the
+      # geometry - the widget was laid out at zero size - and the report names the input
+      fault = widget.layout_fault
+      unless fault
+        if rect.paintable?
+          note_paintable(widget)
+          return true
+        end
+        return false if rect.size.empty_extent?
+      end
+      note_unpaintable(site, widget, widget.path_id, rect, fault)
+      false
+    end
+
+    # THE LAYER PREDICATE: may `layer` be painted and composited - its window rect paintable and its extent within
+    # the texture span (the GPU refuses a larger texture; the backend's margin is clamped to it, the layer is not)?
+    # BAD is noted under the owner's path_id - the same subject as the owner widget - and has no ink to clear: a
+    # layer that is not composited shows nothing, and the window is composited afresh every frame.
+    # `bounds` is the layer's, read once by the decision that asks.
+    private def layer_paintable?(layer : Layer, bounds : Rect, site : String) : Bool
+      return true if bounds.paintable? && bounds.width <= MAX_TEXTURE_SPAN && bounds.height <= MAX_TEXTURE_SPAN
+      note_unpaintable_layer(layer, site, bounds) unless bounds.size.empty_extent?
+      false
+    end
+
+    private def note_unpaintable_layer(layer : Layer, site : String, rect : Rect) : Nil
+      owner = layer.owner_widget
+      note_unpaintable(site, owner, owner.try(&.path_id) || "layer #{layer.id}", rect)
+    end
+
+    # The frame's start, in both renderers: nothing a pre-empted frame left behind is answered for by this one.
+    # Then the x87 stack is checked (check_x87_stack), after the clears: a fault it finds is this frame's.
+    private def start_frame_checks : Nil
+      LayerRenderer::Counters.frames &+= 1
+      @frame_swallowed = nil
+      @frame_unpaintable.clear
+      @unpaintable_skipped.clear
+      @unpaintable_passed.clear
+      check_x87_stack
+    end
+
+    # At the frame's tail (report_frame_failure): a run whose subject no gate skipped this frame ends if one saw it
+    # paintable, or if it has left the tree (its instance no longer reaches `root`).
+    private def end_unpaintable_runs(root : Widget?) : Nil
+      return if @unpaintable_runs.empty?
+      @unpaintable_runs.reject! do |path_id, subject|
+        next false if @unpaintable_skipped.includes?(path_id)
+        ended = subject.nil? || @unpaintable_passed.includes?(path_id) || !(root && subject.widget_in_tree?(root))
+        subject.try { |widget| @unpaintable_run_paths.delete(widget) } if ended
+        ended
+      end
+    end
+
+    # The frame's new runs as ONE line for the app (embrace: the status bar), or nil.
+    private def unpaintable_report : String?
+      path_id, geometry = @frame_unpaintable.first? || return nil
+      return "#{path_id} not painted (#{geometry})" if @frame_unpaintable.size == 1
+      "#{@frame_unpaintable.size} widgets not painted, e.g. #{path_id} (#{geometry})"
+    end
+
+    # The frame's last step, in both renderers: a frame that recovered from an exception answers for it here, after
+    # its tail ran (and, headless, after its cache-validation raise) - and then for a subject whose BAD run started
+    # in it, so a swallow raises before a skip. Cleared at each frame's start too (start_frame_checks), so a frame
+    # whose tail was pre-empted by another raise cannot hand either on to the next.
+    # An x87 fault found at the frame's start raises first (finish_x87_check), before either - and, headless, already
+    # before the cache-validation raise: the cause before its symptom (a swallow it pre-empts is dropped; the next
+    # frame's start clears it).
+    private def finish_frame_checks : Nil
+      finish_x87_check
+      if ex = @frame_swallowed
+        @frame_swallowed = nil
+        LayerRenderer.raise_if_undeclared(ex)
+      end
+      path_id, geometry = @frame_unpaintable.first? || return
+      others = @frame_unpaintable.size - 1
+      @frame_unpaintable.clear
+      LayerRenderer.raise_if_unpaintable_undeclared(path_id, "not painted (#{geometry})", others)
     end
 
     # The title the window shows: the root window's, marked while a failure run lasts - the title is drawn outside
@@ -361,7 +720,9 @@ module CrymbleUI
     end
     # `clip`: the window rect the layer shows within (its owner's ancestor_clip), nil for none - see composite_region
     abstract def composite_layer_to_window(layer : Layer, clip : Rect?)
-    abstract def create_widget_backend(width : Int32, height : Int32) : RenderBackend
+    # The one offscreen factory: a surface no layer owns. The cache validator's fresh render draws into these, so a
+    # renderer that counts its backends' work (TestRenderer) does not count the check.
+    abstract def create_scratch_backend(width : Int32, height : Int32) : RenderBackend
 
     # Instrumentation hooks (optional - TestRenderer implements these)
     def increment_compositor_call_count
@@ -370,33 +731,43 @@ module CrymbleUI
 
     # === Validation Helpers (Option C: Graceful Degradation) ===
 
-    # Check if layer has valid dimensions for rendering.
-    # Also checks owner widget ancestry — when a parent (e.g. TreeNode) collapses
-    # and zeros children bounds, the layer's own bounds may be stale. Walk up the
-    # parent chain from the owner widget; if any ancestor has zero bounds, the
-    # layer is hidden and should not be composited.
-    private def valid_layer_dimensions?(layer : Layer) : Bool
-      size = layer.size
-      return false unless size.width > 0 && size.height > 0 && size.width.finite? && size.height.finite?
+    # Can `layer` be rendered and composited: the layer predicate (layer_paintable?), then its owner's ancestry -
+    # when a parent (e.g. TreeNode) collapses and zeros children bounds, or an ancestor goes BAD, the layer's own
+    # bounds may still look fine, and an overlay (a popup, a LayerBox) would composite while what holds it is
+    # skipped. A hidden ancestor (a closed panel - skip_render?) or one of zero size hides it silently; a BAD one is reported as this layer's
+    # skip. `bounds` is the layer's, read once by the decision; `ancestry` memoizes the walk across one pass over
+    # the layers.
+    private def valid_layer_dimensions?(layer : Layer, bounds : Rect, ancestry : Hash(Widget, Bool)? = nil,
+                                        site : String = "layer") : Bool
+      return false unless layer_paintable?(layer, bounds, site)
       if owner = layer.owner_widget
-        return owner.ancestry_bounds_valid?
+        unless owner.ancestry_bounds_valid?(ancestry)
+          note_unpaintable_ancestry(layer, owner, site)
+          return false
+        end
+        note_paintable(owner)
       end
       true
     end
 
-    # Check if widget has valid dimensions for rendering
-    private def valid_widget_dimensions?(widget : Widget) : Bool
-      abs = widget.absolute_bounds
-      abs.width > 0 && abs.height > 0 &&
-        abs.width.finite? && abs.height.finite?
+    # Which ancestor hid the layer: the first on the chain that is not paintable or has a layout fault. Asked only
+    # when one is not.
+    private def note_unpaintable_ancestry(layer : Layer, owner : Widget, site : String) : Nil
+      return unless culprit = owner.find_ancestor(self_too: true) { |w| !w.bounds.paintable? || !w.layout_fault.nil? }
+      rect = culprit.bounds
+      if fault = culprit.layout_fault # a faulted ancestor hides its subtree: name it and its input
+        note_unpaintable("#{site} (ancestry)", owner, owner.path_id, rect, "under #{culprit.path_id}: #{fault}")
+        return
+      end
+      return if rect.size.empty_extent?
+      note_unpaintable("#{site} (ancestry)", owner, owner.path_id, rect)
     end
 
     # Convert absolute coordinates to layer-local pixels with proper rounding
     # Convert the FINAL layer-local position (not intermediate absolute positions) —
     # one conversion at the end ensures consistent pixel placement regardless of
     # layer offset (the "round at the end" strategy, now floor via PixelSnap.origin).
-    # Public like device_pixel_span: the composition contract-pin spec asserts this
-    # stamp-side arithmetic stays equal to slot_axis (the blit-shift side) forever.
+    # Public like device_pixel_span.
     def round_to_layer_pixels(
       absolute_x : Float64,
       absolute_y : Float64,
@@ -412,20 +783,6 @@ module CrymbleUI
       {layer_local_x, layer_local_y}
     end
 
-    # THE slot-key arithmetic for viewport_cache layers, ONE owner for both sides:
-    # the render path stamps slots at origin(abs - layer_bound) - buffer_origin (see
-    # round_to_layer_pixels + the buffer rebind in render_single_widget), and the
-    # blit-shift bookkeeping re-derives the SAME key here. DIFFERENCE-FIRST:
-    # floor(coord - layer_bound), never floor(coord) - floor(layer_bound) — term-wise
-    # diverges even at positive coords (floor(10.7)-floor(0.8)=10 vs floor(9.9)=9).
-    # Blit-shift frames run with drag_offset == 0 (a panel drag is composite-only and
-    # never triggers a resize/scroll blit-shift), so callers pass raw absolute coords.
-    # buffer_origin is whole by construction (writer-guarded) — the cast is exact.
-    # Public like device_pixel_span: pinned by the composition contract spec.
-    def slot_axis(coord : Float64, layer_bound : Float64, buf_origin_axis : Float64) : Int32
-      PixelSnap.origin(coord - layer_bound) - buf_origin_axis.to_i # snap-exempt: whole-by-construction (writer-guarded)
-    end
-
     # Layer collection cache: avoids O(widget_tree) traversal on every frame.
     # Invalidated when layout runs (which may add/remove layers).
     # Exposed for the layer-discovery invariant guard (spec/rendering/layer_discovery_spec):
@@ -439,7 +796,7 @@ module CrymbleUI
     @collect_generation : Int32 = 0 # bumped per re-collect: the layer set may have changed
     # The layers painting the drop highlight's anchor, for {anchor, collect generation}
     @painting_anchor : Widget? = nil
-    @painting_generation : Int32 = -1
+    @painting_generation : Int32? = nil # nil: never painted (a -1 would be a value the wrapping @collect_generation reaches)
     @painting_layers = Set(Layer).new
 
     # Invalidate the collected-layers cache. Call after layout or when the
@@ -449,29 +806,27 @@ module CrymbleUI
     end
 
     # Renderer-agnostic response to a zoom change. measure/layout is NOT a reactive
-    # node, so bounds don't auto-update when the zoom Source changes — every cached
-    # texture must be dropped and every in-tree layer forced to re-LAYOUT so widths
+    # node, so bounds don't auto-update when the zoom Source changes — every layer
+    # buffer must be dropped and every in-tree layer forced to re-LAYOUT so widths
     # and heights re-measure at the new zoom. BOTH the SFML loop (via
     # FontSizing.on_zoom_change) and the headless TestRenderer (via a per-frame
     # zoom-epoch check) funnel here, so headless zoom faithfully mirrors SFML zoom
     # instead of silently doing nothing. Font reload is the only backend-specific
     # step (reload_font_for_zoom); headless measures from FontSizing directly.
-    def apply_zoom_change(root : Widget?)
+    def apply_zoom_change(root : Widget?) : Nil
       return unless root
       reload_font_for_zoom
       invalidate_all_rendering(root)
     end
 
-    # Drop every cached texture of the tree and re-render and re-lay-out all of it - zoom's response without the
+    # Drop every layer buffer of the tree and re-render and re-lay-out all of it - zoom's response without the
     # font reload. Also what a platform runs when its cached pixels became invalid behind the tree's back (the
     # web flavour: an image decoded after it was first drawn, a lost and restored canvas context).
     def invalidate_all_rendering(root : Widget?)
       return unless root
-      # Drop stale widget textures (incl. overlays) — they still hold old-size glyphs.
-      invalidate_all_widget_backends(root)
-      # For every in-tree layer, in ONE registry pass: drop its cached texture and
-      # force it to re-render ALL its widgets at the new size (mark_needs_layout clears
-      # the dirty-widget cull, so even unchanged-bounds widgets repaint scaled glyphs).
+      # For every in-tree layer, in ONE registry pass: drop its buffer (and with it its record) and
+      # force it to re-render ALL its widgets at the new size: a fresh buffer is whole damage, so even
+      # unchanged-bounds widgets repaint scaled glyphs.
       Layer.active_layers(root).each do |layer|
         layer.backend = nil
         layer.reset_first_render
@@ -490,21 +845,6 @@ module CrymbleUI
     # Backend-specific font reload on zoom. Default no-op (headless has no font to
     # reload); SFMLRenderer overrides it to rebuild its SF::Font wrapper.
     protected def reload_font_for_zoom
-    end
-
-    # Invalidate all widget backends to clear stale textures after a zoom change.
-    # Font reload clears the glyph cache, but widget textures still hold old-size pixels.
-    private def invalidate_all_widget_backends(widget : Widget?)
-      return unless widget
-      widget.widget_backend = nil
-      widget.background_backend = nil
-      widget.children.each { |c| invalidate_all_widget_backends(c) }
-
-      # Overlays (popups, tooltips, modals) are not in children — invalidate them too,
-      # so an OPEN dropdown re-renders (and re-measures) at the new zoom.
-      if widget.is_a?(Window)
-        widget.overlays.each { |o| invalidate_all_widget_backends(o) }
-      end
     end
 
     # Render all layers for a widget tree (called by render_frame)
@@ -542,13 +882,13 @@ module CrymbleUI
                  # size-checked, rendered (its clear-and-render mark consumed) and composited like any layer
                  with_drop_highlight(@cached_layers.not_nil!, highlight_layer)
                end
-      LayerRenderer.frame_layers_total = layers.size
+      LayerRenderer::FrameCounters.frame_layers_total = layers.size
 
       {% if flag?(:DEBUG_RENDER) %}
         puts "\n========== RENDER_ALL_LAYERS =========="
         puts "Collected #{layers.size} layers:"
         layers.each_with_index do |layer, i|
-          puts "  #{i}: #{layer.id} (z=#{layer.z_index}, widgets=#{layer.widgets.size}, dirty=#{layer.dirty_widgets.size}, needs_render=#{layer.needs_render?})"
+          puts "  #{i}: #{layer.id} (z=#{layer.z_index}, widgets=#{layer.widgets.size}, needs_render=#{layer.needs_render?})"
           layer.widgets.each_with_index do |w, wi|
             puts "    [#{wi}] #{w.class.name.split("::").last}##{w.path_id} (state=#{w.state})"
           end
@@ -560,91 +900,89 @@ module CrymbleUI
       # access layer.backend after render_frame - and act on size changes from the pull-based bounds
       prepare_layers(layers)
 
-      # Render each layer that needs it - each layer is TURNED once, in composite order. An owner's flush (in
-      # its render_layer) may change the composite set: a grid attaching cells whose subtrees own layers bumps
-      # Layer.order_version. The list is then re-collected and the walk goes on over every layer not yet
-      # visited, WHEREVER it sorts - an owner with several layers (a grid: content, cursor and drag overlays)
-      # can flush at a later layer's turn - with the new layers prepared and occlusion re-decided.
+      # Render each layer that needs it - each layer is TURNED once, in composite order. An owner flushes its deferred
+      # work (Widget#pre_render_flush) once per frame, at the turn of its FIRST layer and BEFORE that layer's gate; an
+      # owner with nothing pending returns at once, and true says it ran work. The flush's marks (a grid's held ink,
+      # deferred thumb scroll, sticky pass and fit; a WindowPanel's coalesced resize relayout) then make its layers
+      # stale before the gate is asked - no pass flushes. A flush may change the composite set: a grid attaching cells
+      # whose subtrees own layers, a relayout adding a ScrollView, bump Layer.order_version. Sampled before the flush
+      # and compared at the TAIL of every turn, whichever branch the turn took (pass, gate skip, hidden skip) - the last
+      # turn's too - a moved order re-collects the list, and the walk goes on over every layer not yet visited, WHEREVER
+      # it sorts, with the new layers prepared and occlusion re-decided. Work a LATER owner's flush queues for an owner that already flushed
+      # waits for the next frame (its marks wake it): an owner's flush moves only what comes after it.
       rendered_count = 0
-      perf_layers = ENV["CRYMBLE_PERF"]? == "1" # per-layer render-time breakdown (diagnostic; same flag as the [PERF] line)
       hidden_layers = occluded_layers(layers)
-      LayerRenderer.frame_layers_occluded = hidden_layers.size
+      LayerRenderer::FrameCounters.frame_layers_occluded = hidden_layers.size
       # -Dverify_bounds: where each rendered layer showed after its turn - a later flush moving it would composite
-      # it where its render did not look (the order argument: an owner's flush moves only what comes after it)
-      {% if flag?(:verify_bounds) %} turn_regions = Hash(Layer, Rect?).new.compare_by_identity {% end %}
+      # it where its render did not look (the order argument: an owner's flush moves only what comes after it, and it
+      # runs before its own layers' turns)
+      {% if flag?(:verify_bounds) %} turn_regions = Hash(Layer, Rect?).new {% end %}
       visited = Set(Layer).new
+      flushed = Set(Widget).new # the owners whose first layer has had its turn this frame
       skipped = [] of Layer # hidden at their turn while needing a render: re-asked once the flushes are done
       retried = Set(Layer).new
-      flushed_after_skip = false # a render (and so a flush) ran after a skip: only then can a skip be stale
+      # An owner flushed after a layer was skipped as covered: only a flush moves a layer, so only then can a skip be stale
+      flushed_after_skip = false
 
-      profile("render_layers") do
-        loop do
-          index = 0
-          while index < layers.size
-            layer = layers[index]
-            index += 1
-            next if visited.includes?(layer)
-            visited << layer
-            # A viewport_cache layer is version-keyed: it re-renders its O(visible) body only when its
-            # CONTENT changed (scroll / cell content / reflow / resize) — NOT when only its composite
-            # POSITION moved. A WindowPanel drag bumps position_rev alone, and the unconditional composite
-            # below re-blits the cached buffer at the pulled bounds, so re-running the body on a move is
-            # pure waste (it was the maximized-drag CPU spike). viewport_body_stale? KEEPS the push gate
-            # (needs_render?/needs_clear/size/resize_shift) so the resize blit-shift + recenter paths —
-            # which signal before render_layer runs them — are never skipped. Non-viewport_cache layers
-            # keep the plain push gate (their pull migration is a later stage).
-            should_render = layer.viewport_cache ? layer.viewport_body_stale? : layer.needs_render?
-            # Hidden: covered (decided before the loop, and RE-ASKED here, after the flushes of the layers before
-            # it), or showing nothing NOW - so a layer a flush reveals is painted in the frame it appears
-            if should_render && ((hidden_layers.includes?(layer) && covered?(layers, index - 1)) || shown_rect(layer).nil?)
-              # The mark survives for whenever this layer is revealed — but its per-widget dirty SET
-              # must not. @dirty_widgets is only emptied by clear_render_state, which lives inside
-              # render_layer, so a layer that never renders accumulates every widget ever marked on it
-              # and pins whole discarded generations: measured 28 -> 90 MB of heap over a few hundred
-              # rebuilds, while GPU memory fell. What the set named is not lost: the layer repaints
-              # wholesale when it comes back - a full clear and render, requested by needs_clear, which
-              # no later mark narrows (the reveal itself marks the panel's title bar, so an empty set
-              # would be read as "only that"). A viewport_cache layer never reads the set. Both writes
-              # are raw on purpose: the mark_needs_* helpers bump the revs, which would move the render
-              # trigger every frame and undo the saving.
-              layer.dirty_widgets.clear
-              layer.needs_clear = true unless layer.viewport_cache
-              skipped << layer
-              next
-            end
-            next unless should_render
-            LayerRenderer.frame_layers_needing_render += 1 # Instrumentation
-            LayerRenderer.rendered_layer_ids << layer.id
-            layer_start = Time.instant
-            version = Layer.order_version
+      loop do
+        index = 0
+        while index < layers.size
+          layer = layers[index]
+          index += 1
+          next if visited.includes?(layer)
+          visited << layer
+          version = Layer.order_version
+          if (owner = layer.owner_widget) && flushed.add?(owner) && owner.pre_render_flush
             flushed_after_skip = true unless skipped.empty?
+          end
+          # A viewport_cache layer is version-keyed: it re-renders its O(visible) body only when its
+          # CONTENT changed (scroll / cell content / reflow / resize) — NOT when only its composite
+          # POSITION moved. A WindowPanel drag bumps position_rev alone, and the unconditional composite
+          # below re-blits the cached buffer at the pulled bounds, so re-running the body on a move is
+          # pure waste (it was the maximized-drag CPU spike). viewport_body_stale? KEEPS the push gate
+          # (needs_render?/needs_clear/size/resize_shift), and a scroll inside its buffer is a composite-only
+          # reposition. Non-viewport_cache layers keep the plain push gate (their pull migration is a later stage).
+          should_render = layer.viewport_cache ? layer.viewport_body_stale? : layer.needs_render?
+          # Hidden: covered (decided before the loop, and RE-ASKED here, after the flushes of the layers before
+          # it), or showing nothing NOW - so a layer a flush reveals is painted in the frame it appears
+          if should_render && ((hidden_layers.includes?(layer) && covered?(layers, index - 1)) || shown_rect(layer).nil?)
+            # The mark survives for whenever this layer is revealed: its pass then diffs the record against
+            # every widget, so nothing marked meanwhile is lost - and a layer keeps no per-widget set that a
+            # long hide could grow (it once pinned whole discarded generations: 28 -> 90 MB of heap).
+            skipped << layer
+          elsif !should_render
+            Measuring.only { LayerRenderer::Counters.layer_turns_not_whole &+= 1 } # the scorecard's damage plant's
+            {% if flag?(:cache_validation) %} validate_skipped_body(layer) {% end %}
+          else
+            LayerRenderer::FrameCounters.frame_layers_needing_render &+= 1 # Instrumentation
+            LayerRenderer.rendered_layer_ids << layer.id
+            LayerRenderer::FrameCounters.frame_fitting_scroll_passes &+= 1 if fitting_scroll_pass?(layer) # Instrumentation
             render_layer(layer)
             {% if flag?(:verify_bounds) %} turn_regions[layer] = shown_rect(layer) {% end %}
-            layer_ms = (Time.instant - layer_start).total_milliseconds
-            STDERR.puts "  [LAYER] #{layer_ms.round(1)}ms #{layer.id}" if perf_layers && layer_ms > 0.3
             rendered_count += 1
-            next if Layer.order_version == version
-            LayerRenderer.frame_in_loop_recollect_count += 1
-            before = layers.to_set
-            layers = collect_frame_layers(root_widget, ghost_layer, highlight_layer)
-            prepare_layers(layers.reject { |collected| before.includes?(collected) })
-            hidden_layers = occluded_layers(layers)
-            index = 0 # every layer not yet visited gets its turn, wherever it sorts
           end
-          # A layer skipped as covered may have been uncovered by a flush that ran AFTER its turn (an occluder
-          # sorts after what it covers): re-asked against the final rects, it gets a turn now - once.
-          break unless flushed_after_skip
-          flushed_after_skip = false
-          late = skipped.select do |layer|
-            layers.includes?(layer) && !retried.includes?(layer) && shown_rect(layer) && !covered?(layers, layers.index!(layer))
-          end
-          break if late.empty?
-          late.each do |layer|
-            retried << layer
-            visited.delete(layer)
-          end
-          skipped.clear
+          # The turn's tail
+          next if Layer.order_version == version
+          LayerRenderer::FrameCounters.frame_in_loop_recollect_count &+= 1
+          before = layers.to_set
+          layers = collect_frame_layers(root_widget, ghost_layer, highlight_layer)
+          prepare_layers(layers.reject { |collected| before.includes?(collected) })
+          hidden_layers = occluded_layers(layers)
+          index = 0 # every layer not yet visited gets its turn, wherever it sorts
         end
+        # A layer skipped as covered may have been uncovered by a flush that ran AFTER its turn (an occluder
+        # sorts after what it covers): re-asked against the final rects, it gets a turn now - once.
+        break unless flushed_after_skip
+        flushed_after_skip = false
+        late = skipped.select do |layer|
+          layers.includes?(layer) && !retried.includes?(layer) && shown_rect(layer) && !covered?(layers, layers.index!(layer))
+        end
+        break if late.empty?
+        late.each do |layer|
+          retried << layer
+          visited.delete(layer)
+        end
+        skipped.clear
       end
 
       {% if flag?(:DEBUG_RENDER) %}
@@ -654,22 +992,22 @@ module CrymbleUI
       # Composite layers to window (renderer-specific, timed)
       # NOTE: Must run even if rendered_count == 0 because layer.bounds might have changed (drag)
       composite_start = Time.instant
-      profile("composite") do
-        increment_compositor_call_count # Instrumentation
-        clear_window_background
-        clips = Hash(Widget, Rect?).new.compare_by_identity # the composite phase's clip walk, shared
-        layers.each do |layer|
-          # Skip layers whose owner widget is hidden (e.g., closed WindowPanel)
-          next if layer.owner_widget.try(&.skip_render?)
-          next unless valid_layer_dimensions?(layer)
-          clip = layer.owner_widget.try(&.ancestor_clip(clips))
-          {% if flag?(:verify_bounds) %}
-            if turn_regions.has_key?(layer) && (now = shown_rect(layer, clips)) != (then = turn_regions[layer])
-              raise LayerSpaceError.new("layer #{layer.id} moved after its turn: rendered showing #{then}, composited showing #{now}")
-            end
-          {% end %}
-          composite_layer_to_window(layer, clip)
-        end
+      increment_compositor_call_count # Instrumentation
+      clear_window_background
+      clips = Hash(Widget, Rect?).new # the composite phase's clip walk, shared
+      ancestry = Hash(Widget, Bool).new # and its ancestry walk
+      layers.each do |layer|
+        # in shown_rect's order: the layer, its ancestry (a hidden widget - a closed WindowPanel - hides every layer
+        # under it), then its clip
+        next unless valid_layer_dimensions?(layer, layer.bounds, ancestry, "composite")
+        clip = layer.owner_widget.try(&.ancestor_clip(clips))
+        next if clip && !clip.paintable?
+        {% if flag?(:verify_bounds) %}
+          if turn_regions.has_key?(layer) && (now = shown_rect(layer, clips)) != (then = turn_regions[layer])
+            raise LayerSpaceError.new("layer #{layer.id} moved after its turn: rendered showing #{then}, composited showing #{now}")
+          end
+        {% end %}
+        composite_layer_to_window(layer, clip)
       end
       LayerRenderer.phase_composite_ms = (Time.instant - composite_start).total_milliseconds
     end
@@ -713,16 +1051,26 @@ module CrymbleUI
       @painting_layers.clear
     end
 
+    # Instrumentation (frame_fitting_scroll_passes): this viewport_cache layer scrolled since its last pass, and the
+    # viewport still fits the buffer it has
+    private def fitting_scroll_pass?(layer : Layer) : Bool
+      return false unless layer.viewport_cache && layer.scroll_rev != layer.rendered_scroll_rev
+      (backend = layer.backend) ? layer.viewport_fits_buffer?(backend.width, backend.height) : false
+    end
+
     # Render a layer to its backend buffer
     private def render_layer(layer : Layer)
-      LayerRenderer.frame_layer_count += 1 # Instrumentation
+      LayerRenderer::FrameCounters.frame_layer_count &+= 1 # Instrumentation
       # Reachable only if a fitted's refusal of a layer owner inside it failed: the viewport_cache paths
       # (buffer origin, recenter, slot keys, sampling) have no scaled form.
       assert(!(layer.viewport_cache && layer.render_scale != 1.0),
         "viewport_cache layer #{layer.id} is scaled - a layer owner got inside a fitted past its refusal")
+      # None exists (the census): an ownerless layer repaints damage, and a viewport_cache one would have no owner to
+      # scroll it
+      assert(layer.owner_widget || !layer.viewport_cache, "ownerless layer #{layer.id} is viewport_cache")
 
       # Validation (Option C): Skip layers with invalid dimensions
-      return unless valid_layer_dimensions?(layer)
+      return unless valid_layer_dimensions?(layer, layer.bounds, site: "render_layer")
       size = layer.size
 
       # Ensure layer has backend of correct size
@@ -734,351 +1082,27 @@ module CrymbleUI
                       end
 
       if layer.backend_needs_resize?(size.width, size.height)
-        LayerRenderer.frame_realloc_count += 1 # buffer realloc (kept-buffer resize should keep this ~0)
+        LayerRenderer::FrameCounters.frame_realloc_count &+= 1 # buffer realloc (kept-buffer resize should keep this ~0)
         # Create, carry the old pixels over (GPU→GPU blit), THEN assign - which releases the old surface, so it
-        # is read before it is gone. first_render is reset as for any new surface: the next render is a full one.
+        # is read before it is gone. first_render is reset as for any new surface; the record comes along with the
+        # pixels it describes, so the next pass repaints only what changed.
         new_backend = create_layer_backend(width, height)
+        kept = nil
         if old_backend = layer.backend
           new_backend.blit(old_backend, 0, 0)
-          LayerRenderer.frame_realloc_kept_count += 1
+          LayerRenderer::FrameCounters.frame_realloc_kept_count &+= 1
+          kept = layer.damage_record.try(&.copy_with(backend: new_backend)) # the pixels it describes came along
         end
         layer.backend = new_backend
+        layer.damage_record = kept
         layer.reset_first_render
       end
 
       return unless backend = layer.backend # Skip if no backend assigned
-
-      # FAST PATH: Blit-plan for sticky layers
-      # When set, skip full render pipeline — just clear and blit cached widget textures.
-      # Hybrid mode: if blit_plan_render_widgets is set, render those widgets normally
-      # after the blit (e.g., CachePolicy::Never ruler widgets that need fresh content).
-      if plan = layer.blit_plan
-        backend.clear(layer.background_color)
-        clip_rect = Rect.new(0.0, 0.0, size.width, size.height)
-        backend.push_clip(clip_rect)
-        plan.each do |entry|
-          # A plan is built when the grid scrolls and run here. Nothing between may replace a texture it names -
-          # a recenter spares the sticky cells, a detach voids the plan - so the generation it saw
-          # is the one it gets (a nil assign moves it too).
-          assert(entry.widget.backend_generation == entry.generation,
-            "blit plan of #{layer.id} names a texture of #{entry.widget.path_id} that was replaced since")
-          backend.blit(entry.widget.widget_backend.not_nil!, entry.dest_x, entry.dest_y)
-        end
-        backend.pop_clip
-
-        # Hybrid: render additional widgets (rulers) after blit-plan
-        render_widgets_count = 0
-        if render_widgets = layer.blit_plan_render_widgets
-          render_widgets_count = render_widgets.size
-          origin = layer.content_rect
-          drag_offset = Vec2.new(0.0, 0.0)
-          render_widgets.each do |widget|
-            render_single_widget(widget, backend, origin, size, layer, drag_offset)
-          end
-          layer.blit_plan_render_widgets = nil
-        end
-
-        backend.display
-        layer.blit_plan = nil # Consume (one-shot)
-        layer.needs_clear = false  # Consumed by blit-plan clear (prevents stale flag)
-        LayerRenderer.frame_blit_plan_count += 1
-
-        {% if flag?(:cache_validation) %}
-          # CV: validate blit-plan output against immediate-mode fresh render.
-          # Viewport-cache content layers only — see the note at the other validate
-          # site: the immediate path mis-positions sticky cells, so sticky blit-plan validation is a
-          # false-positive source until the immediate path replicates sticky positioning.
-          is_matrix_layer = (layer.viewport_cache && !layer.id.starts_with?("sticky_")) || layer.cv_validate
-          if CacheValidation.enabled?(:immediate_mode) && is_matrix_layer && backend.responds_to?(:capture_region_pixels)
-            validate_immediate_mode(layer, backend, layer.content_rect.x, layer.content_rect.y)
-          end
-
-          # Diagnostic: mark where blit-plan fast path actually executes.
-          # Pair with compute_sticky_blit_plans trace to see, per frame,
-          # which cells were routed to blit vs render_list vs skipped.
-          if layer.id.starts_with?("sticky_col")
-            File.open("/tmp/crymble_cv_trace.log", "a") do |f|
-              f.puts "  [blit-plan executed] frame=#{CacheValidation.frame_counter} layer=#{layer.id} entries=#{plan.size} render_widgets=#{render_widgets_count} buffer=#{backend.width}x#{backend.height}"
-            end
-          end
-        {% end %}
-
-        layer.clear_render_state
-        return
-      end
-
-      # Panel bounds are updated immediately during drag (WindowPanel line 423-428)
-      # So widget absolute_bounds are already correct - no offset needed
-      # drag_offset was previously used to correct stale bounds, but bounds are no longer stale
-      drag_offset = Vec2.new(0.0, 0.0)
-
-      # Selective rendering logic (same for SFML and test)
-      # - First render: always full render (layer buffer created)
-      # - NeedsLayout: always full render (structural change)
-      # - NeedsRender: selective render using dirty_widgets
-      # - Layer position changes don't require re-render (buffer just moves during composite)
-
-      # Use WidgetState enum to determine render mode (not heuristics)
-      # NeedsLayout = full render, NeedsRender = selective render
-      # Full render on first render or layout change (structural change)
-      # Viewport_cache is orthogonal - affects compositing, not render mode
-      full_render = layer.first_render? || layer.state == WidgetState::NeedsLayout
-
-      {% if flag?(:DEBUG_RENDER) %}
-        # DEBUG: Log render decisions
-        puts "\n=== LAYER RENDER: #{layer.id} ==="
-        puts "  bounds: (#{layer.bounds.x}, #{layer.bounds.y}) #{layer.bounds.width}x#{layer.bounds.height}"
-        puts "  state: #{layer.state}"
-        puts "  first_render: #{layer.first_render?}"
-        puts "  full_render: #{full_render}"
-        puts "  dirty_widgets: #{layer.dirty_widgets.size}"
-        if !full_render && layer.dirty_widgets.size > 0
-          layer.dirty_widgets.each { |w| puts "    - #{w.class.name.split("::").last}##{w.path_id}" }
-        end
-      {% end %}
-
-      # Clear buffer on full render (to layer background color)
-      # Viewport_cache layers DON'T clear every frame - they keep cached content
-      # and shift viewport during composite
-      if full_render
-        perform_clear(layer, backend)
-      elsif consume_needs_clear(layer, backend)
-        # Buffer clear requested without NeedsLayout (e.g., cursor overlay ghost band prevention, or a
-        # widget that MOVED and left pixels nobody else repaints). Full widget collection, but keep
-        # NeedsRender semantics (no sibling validation, viewport culling stays active).
-        full_render = true
-      elsif layer.viewport_cache
-        # Handle viewport_cache scroll: check if viewport moved beyond cache extent
-        # Returns true if buffer was recentered (needs full render of visible widgets)
-        if handle_viewport_cache_scroll(layer, backend)
-          full_render = true # Force full render after buffer recenter
-        end
-      end
-
-      # Flush deferred state before collecting widgets (e.g., VirtualMatrix defers
-      # update_visible_cells during scrollbar drag to avoid running on every mouse event)
-      if owner = layer.owner_widget
-        owner.pre_render_flush
-      end
-
-      # Widgets are painted into the buffer relative to the layer's CONTENT-space origin (the owner's space - an
-      # ancestor's scroll moves the layer, not what is in it), read after the flush that may lay the owner out
-      origin = layer.content_rect
-      layer_offset_x = origin.x
-      layer_offset_y = origin.y
-
-      # Re-ask, because the flush is where a coalesced re-layout actually happens: WindowPanel defers its
-      # resize layout to pre_render_flush, and VirtualMatrix defers cell updates there. A clear those
-      # requested would otherwise be raised AFTER the decision above and then destroyed by
-      # clear_render_state at the end of this very frame — requested, never honoured, no next-frame
-      # repair. Assigned in two steps on purpose: `full_render ||= consume_…` would SHORT-CIRCUIT and
-      # skip the clear exactly when full_render is already true (the viewport blit-shift path), leaving
-      # the flag to be wiped unconsumed.
-      cleared_after_flush = consume_needs_clear(layer, backend)
-      full_render ||= cleared_after_flush
-
-      # A resize flush (VirtualMatrix#pre_render_flush → update_visible_cells) may have requested a
-      # content-layer blit-shift: translate the buffer region past the resize boundary instead of
-      # clearing. It MUST run here — after the flush computes the new geometry (so resize_shift is set)
-      # and before widget collection — and it keeps buffer_just_cleared FALSE so viewport culling + the
-      # per-slot skip stay on, so only the resized line re-renders.
-      #
-      # A resize shift is a PURE translation (buffer_origin fixed). It must NOT stack on a buffer recenter
-      # or a full render: if `full_render` is set (NeedsLayout, or the dispatch above already recentered a
-      # scrolled-past-buffer viewport) the full render repaints the new geometry anyway, and if the
-      # viewport no longer fits the buffer a recenter is pending — either way DROP the shift and let the
-      # clear/recenter path own the frame (scroll-clamp interaction, doc/plans/resize-blit-shift.md).
-      if rs = layer.resize_shift
-        layer.resize_shift = nil
-        if !full_render && layer.viewport_fits_buffer?(backend.width, backend.height)
-          handle_content_resize_shift(layer, backend, rs)
-        end
-      end
-
-      {% if flag?(:immediate_mode_only) %}
-        # IMMEDIATE-MODE ONLY: bypass all per-widget caching, re-render from scratch every frame
-        # using painter's algorithm via to_primitives(). Slow but correct ground truth.
-        viewport_w = PixelSnap.cover(layer.size.width)
-        viewport_h = PixelSnap.cover(layer.size.height)
-        if viewport_w > 0 && viewport_h > 0
-          fresh = render_layer_immediate(layer, layer_offset_x, layer_offset_y, viewport_w, viewport_h)
-          if layer.viewport_cache
-            # Route through the one reader so the immediate blit position matches the composite.
-            viewport_x, viewport_y = layer.viewport_sample_origin(backend.width, backend.height, viewport_w, viewport_h)
-            backend.blit(fresh, viewport_x, viewport_y)
-          else
-            backend.clear(layer.background_color)
-            backend.blit(fresh, 0, 0)
-          end
-          fresh.dispose
-        end
-        backend.display
-      {% else %}
-        # Collect widgets to render (full or selective). A selective CHROME frame walks the layer once: the dirty filter,
-        # the foreground pass and the signature refresh share the walk (viewport_cache: it feeds the foreground pass
-        # only - the render list is the visible cells). A full render's list serves the foreground pass itself.
-        layer_walk = full_render ? nil : collect_layer_content(layer)
-        widgets_to_render = collect_widgets_to_render(layer, layer_walk)
-
-        # Cheap-rebuild staleness: capture what a CHROME layer full-renders, so the next rebuild can
-        # compare + skip when unchanged (assess_rebuild_staleness). Only on full_render (a selective
-        # reactive render must not pay the O(all-prims) capture: it refreshes only what it painted, see
-        # refresh_rendered_signature) and only for non-viewport_cache layers
-        # (viewport layers self-gate via viewport_body_stale?). widgets_to_render here IS the full
-        # collect_all_widgets_recursive set — the SAME basis the assessment rebuilds → no instrument drift.
-        if full_render && !layer.viewport_cache
-          sig, has_image = build_widget_signature(widgets_to_render)
-          layer.rendered_content_signature = sig
-          layer.signature_has_image = has_image
-          layer.signature_background_color = layer.background_color
-        end
-
-        {% if flag?(:cache_validation) %}
-          # CV render trace: log collected widgets for content layers
-          if layer.id.starts_with?("matrix_content") && CacheValidation.enabled?(:immediate_mode)
-            frame = CacheValidation.frame_counter
-            File.open("/tmp/cv_render_trace_f#{frame}.log", "w") do |f|
-              f.puts "=== RENDER TRACE: #{layer.id} frame=#{frame} ==="
-              f.puts "  full_render=#{full_render} buffer_just_cleared=#{layer.buffer_just_cleared}"
-              f.puts "  scroll_offset=#{layer.scroll_offset} buffer_origin=#{layer.buffer_origin}"
-              f.puts "  layer.widgets.size=#{layer.widgets.size}"
-              f.puts "  widgets_to_render.size=#{widgets_to_render.size}"
-              # Log widgets with Y near the buffer boundary (content_y 830-900)
-              # Find buffer overlap boundary (buffer_origin_y + buffer extent where blit-shift clears)
-              lo_y = layer.content_rect.y.to_i # snap-exempt: diagnostic dump
-              f.puts "--- Widgets near buffer boundary (buf_y 815..845) ---"
-              widgets_to_render.each do |w|
-                ab = w.absolute_bounds
-                buf_y = (ab.y - lo_y).to_i - layer.buffer_origin.y.to_i # snap-exempt: diagnostic dump
-                next unless buf_y >= 815 && buf_y <= 845
-                has_wb = !w.widget_backend.nil?
-                f.puts "  #{w.class.name.split("::").last}##{w.id || "?"} abs_y=#{ab.y} buf_y=#{buf_y} " \
-                       "span=[#{buf_y}..#{buf_y + ab.height.to_i}] backend=#{has_wb} dirty=#{w.needs_render?} " \
-                       "prim_cache=#{w.has_valid_primitive_cache?}"
-              end
-              f.puts "--- ALL layer.widgets near buf boundary 815..845 ---"
-              layer.widgets.each do |root_w|
-                all_w = [root_w]
-                root_w.children.each { |c| all_w << c }
-                all_w.each do |w|
-                  ab = w.absolute_bounds
-                  buf_y = (ab.y - lo_y).to_i - layer.buffer_origin.y.to_i # snap-exempt: diagnostic dump
-                  next unless buf_y >= 815 && buf_y <= 845
-                  collected = widgets_to_render.includes?(w)
-                  f.puts "  #{w.class.name.split("::").last}##{w.id || "?"} abs_y=#{ab.y} buf_y=#{buf_y} " \
-                         "span=[#{buf_y}..#{buf_y + ab.height.to_i}] COLLECTED=#{collected} backend=#{!w.widget_backend.nil?}"
-                end
-              end
-            end
-          end
-        {% end %}
-
-        # Validate that siblings don't overlap (invariant check).
-        # OPTIMIZATION: only on first_render? in release — re-validating every frame is wasted
-        # O(n²) work and scroll doesn't change structure. This raises, so the release scope stays
-        # exactly as it was.
-        if layer.first_render?
-          validate_sibling_bounds(widgets_to_render)
-        end
-        # The gap that used to be here: an overlap introduced by a LATER layout change was never
-        # re-checked, which is how a stale-skip overlap reached a beta tester. Under -Dverify_bounds
-        # every re-LAYOUT re-checks it, as a warn + counter rather than a raise (matching the
-        # constraint-satisfaction guard in Widget#layout, and leaving room for false positives to be
-        # triaged rather than exploding the suite). Deliberately keyed on NeedsLayout, NOT on
-        # full_render: mark_needs_clear_and_render sets NeedsRender, and several call sites choose it
-        # precisely because it does NOT imply sibling validation.
-        {% if flag?(:verify_bounds) %}
-          if !layer.first_render? && layer.state == WidgetState::NeedsLayout
-            warn_sibling_overlaps(widgets_to_render)
-          end
-        {% end %}
-
-        # Push scissor clip for layer bounds to clip widgets at layer edges
-        # This allows smooth clipping of partially-visible widgets (e.g., ScrollView content)
-        # Note: this clip is lifted during background capture/restore in
-        # render_single_widget — not because the scissor is global (it is per-target), but
-        # as a guard against a clear on THIS backend, which SFML would scissor.
-        #
-        # IMPORTANT: For viewport_cache layers, clip to BUFFER size not viewport size!
-        # Viewport_cache buffers are larger than viewport (viewport + 2*cache_extent), and widgets
-        # render to buffer-relative positions that can exceed viewport dimensions.
-        extent = layer.size # the layer's pixel extent, read once: the clip and every widget's culling
-        layer_clip_rect = if layer.viewport_cache
-                            # Viewport_cache: clip to buffer size (allows rendering beyond viewport)
-                            Rect.new(0.0, 0.0, backend.width.to_f64, backend.height.to_f64)
-                          else
-                            # Normal: clip to viewport (layer bounds)
-                            Rect.new(0.0, 0.0, extent.width, extent.height)
-                          end
-        # BALANCE IS LOAD-BEARING. The clip now lives on the target's view, so it survives
-        # every render-target re-activation for the life of the backend — a push left
-        # unpopped by an exception would leave this layer permanently part-blank, where the
-        # old raw-GL scissor happened to self-heal at the next cold draw. Unwind to the
-        # ENTRY depth, not by one: a cell clip (:1413) or a PushClip primitive (:1790)
-        # pushes onto this same stack, so a raise mid-widget can leave several live.
-        entry_clip_depth = backend.clip_depth
-        backend.push_clip(layer_clip_rect)
-        LayerRenderer.pass_id &+= 1
-        begin
-          # Render each widget using per-widget texture approach
-          widgets_to_render.each do |widget|
-            render_single_widget(widget, backend, origin, extent, layer, drag_offset)
-          end
-
-          # Second pass: render foreground primitives for DecoratedContainers
-          # Foreground renders AFTER all children, on top of everything
-          # IMPORTANT: Must iterate ALL widgets, not just dirty ones — foreground
-          # primitives (e.g., connecting lines) span multiple children and get
-          # overwritten when any child re-renders its background
-          all_layer_widgets = layer_walk || widgets_to_render
-          all_layer_widgets.each do |widget|
-            if widget.responds_to?(:has_foreground?) && widget.has_foreground?
-              render_foreground_primitives(widget, backend, layer_offset_x, layer_offset_y, layer)
-            end
-          end
-        ensure
-          while backend.clip_depth > entry_clip_depth
-            backend.pop_clip
-          end
-        end
-        refresh_rendered_signature(layer, layer_walk, widgets_to_render) if layer_walk && !layer.viewport_cache
-        backend.display
-      {% end %}
-
-      # Clear the "just cleared" flag - texture now reflects the rendered content
-      layer.buffer_just_cleared = false
-
-      {% if flag?(:DEBUG_TRANSPARENCY) %}
-        # DEBUG: Check for transparent pixels in the layer (contamination check)
-        check_layer_transparency(layer, backend)
-      {% end %}
-
-      {% if flag?(:cache_validation) %}
-        # Immediate mode validation: painter's algorithm via to_primitives() vs cached buffer.
-        # Runs on matrix_content (viewport-cached) layers only. Skip unrelated panels (legitimate
-        # antialiasing jitter → spurious failures).
-        #
-        # STICKY layers are intentionally EXCLUDED: render_layer_immediate
-        # (~:806) positions every widget by a uniform `- layer.scroll_offset`, which is correct
-        # for content cells but WRONG for sticky cells (they are screen-positioned via the sticky/
-        # blit-plan math — and a horizontally-scrolling sticky_row is itself viewport_cache, so
-        # the flag alone can't exclude it). So the immediate path mis-positions sticky cells and
-        # reports false positives (verified: black_rows spec's own window-pixel checks pass, yet cv
-        # diverged on sticky_col/sticky_row). Validate VIEWPORT-CACHE CONTENT layers (matrix content,
-        # ScrollView content) but NOT sticky layers (sticky_*) — exclude by id since a horiz-scrolling
-        # sticky_row is itself viewport_cache. Validating sticky needs the immediate path to replicate
-        # sticky positioning first. Trustworthy over content layers, where the off-viewport
-        # stale-cache "ghost" class of bugs (a culled dirty cell leaving a stale cached texture) lives.
-        is_matrix_layer = (layer.viewport_cache && !layer.id.starts_with?("sticky_")) || layer.cv_validate
-        if CacheValidation.enabled?(:immediate_mode) && is_matrix_layer && backend.responds_to?(:capture_region_pixels)
-          validate_immediate_mode(layer, backend, layer_offset_x, layer_offset_y)
-        end
-      {% end %}
-
-      layer.clear_render_state
+      render_damage(layer, backend)
     end
 
-    {% if flag?(:cache_validation) || flag?(:immediate_mode_only) %}
+    {% if flag?(:cache_validation) %}
       # Immediate-mode validation: re-render every visible widget from scratch
       # using to_primitives() (painter's algorithm, bypasses ALL caches), then
       # compare the result pixel-by-pixel against the cached buffer viewport
@@ -1086,6 +1110,8 @@ module CrymbleUI
       # content-positioning bugs in a single pass.
       private def validate_immediate_mode(layer : Layer, backend : RenderBackend,
                                            layer_offset_x : Float64, layer_offset_y : Float64)
+        # The check must not show up in what the perf counters say the app did: every counter is put back after it
+        counters = LayerRenderer.instrument_snapshot
         # 1. Capture cached viewport region from the buffer — via the one reader (aligns the cv sampler
         #    with what SFML actually composites; no hand-mirrored copy in the gating instrument).
         viewport_w = PixelSnap.cover(layer.size.width)
@@ -1095,12 +1121,17 @@ module CrymbleUI
         return if viewport_w <= 0 || viewport_h <= 0
 
         cached_pixels = backend.capture_region_pixels(viewport_x, viewport_y, viewport_w, viewport_h)
+        CacheValidation.note_validated(layer.id)
+        layer.cv_sample_origin = {viewport_x, viewport_y}
 
-        # 2. Re-render from scratch via get_primitives
-        fresh_backend = render_layer_immediate(layer, layer_offset_x, layer_offset_y, viewport_w, viewport_h)
-
-        fresh_pixels = fresh_backend.capture_region_pixels(0, 0, viewport_w, viewport_h)
-        fresh_backend.dispose
+        # 2. Re-render from scratch via to_primitives, on a scratch surface released however the render ends
+        fresh_backend = create_scratch_backend(viewport_w, viewport_h)
+        fresh_pixels = begin
+          render_layer_immediate(layer, fresh_backend, layer_offset_x, layer_offset_y, viewport_w, viewport_h)
+          fresh_backend.capture_region_pixels(0, 0, viewport_w, viewport_h)
+        ensure
+          fresh_backend.dispose
+        end
 
         # 3. Compare
         mismatch_count, total, first_mismatch = CacheValidation.compare_pixels(
@@ -1136,8 +1167,7 @@ module CrymbleUI
             f.puts "  first_mismatch: viewport=(#{fm_vx},#{fm_vy}) buffer=(#{fm_buffer_x},#{fm_buffer_y}) abs_y=#{fm_abs_y}"
             f.puts "  scroll_offset=#{layer.scroll_offset} buffer_origin=#{layer.buffer_origin} layer_offset=(#{layer_offset_x.to_i},#{layer_off_y})"
             f.puts "  viewport_in_buffer=(#{viewport_x},#{viewport_y}) #{viewport_w}x#{viewport_h}"
-            f.puts "  buffer_just_cleared=#{layer.buffer_just_cleared}"
-            f.puts "  layer.state=#{layer.state}"
+            f.puts "  layer.marked=#{layer.marked?}"
             f.puts "  layer.widgets.size=#{layer.widgets.size}"
             f.puts ""
             # Search for widgets that STRADDLE buffer_y=fm_buffer_y (the overlap boundary)
@@ -1151,100 +1181,112 @@ module CrymbleUI
                 # Show widgets whose buffer_y range includes or is near fm_buffer_y
                 next unless buf_y <= fm_buffer_y + 5 && buf_y + ab.height.to_i >= fm_buffer_y - 25
                 f.puts "  #{w.class.name.split("::").last}##{w.id || "?"} bounds=#{w.bounds} abs=#{ab}"
-                f.puts "    buf_y=#{buf_y} span=[#{buf_y}..#{buf_y + ab.height.to_i}] has_backend=#{!w.widget_backend.nil?} dirty=#{w.needs_render?}"
+                f.puts "    buf_y=#{buf_y} span=[#{buf_y}..#{buf_y + ab.height.to_i}] dirty=#{w.needs_render?}"
                 f.puts "    prim_cache=#{w.has_valid_primitive_cache?}"
-                if wb = w.widget_backend
-                  f.puts "    widget_backend: #{wb.width}x#{wb.height}"
-                end
               end
             end
             f.puts ""
             f.puts "--- Pixel data: cached.size=#{cached_pixels.size} fresh.size=#{fresh_pixels.size} viewport=#{viewport_w}x#{viewport_h} ---"
             f.puts "--- Buffer pixel dump at mismatch Y (buffer_y=#{fm_buffer_y}, ±5 rows) ---"
-            begin
-              # Array(UInt32): each element = one pixel packed as (R<<24|G<<16|B<<8|A)
-              ((fm_vy - 5)..(fm_vy + 5)).each do |vy|
-                next if vy < 0 || vy >= viewport_h
-                line_parts = [] of String
-                5.times do |i|
-                  vx = fm_vx + i * 50
-                  if vx < 0 || vx >= viewport_w
-                    line_parts << "?"
-                    next
-                  end
-                  idx = vy * viewport_w + vx
-                  if idx < cached_pixels.size
-                    rgba = cached_pixels[idx]
-                    r = (rgba >> 24) & 0xFF
-                    g = (rgba >> 16) & 0xFF
-                    b = (rgba >> 8) & 0xFF
-                    line_parts << "(#{r},#{g},#{b})"
-                  else
-                    line_parts << "OOB"
-                  end
-                end
-                f.puts "  cached y=#{vy} (buf_y=#{vy + viewport_y}): #{line_parts.join(" ")}"
-              end
-            rescue ex
-              f.puts "  ERROR in cached dump: #{ex.message}"
+            dump_pixel_rows(f, "cached", cached_pixels, fm_vx, fm_vy, viewport_w, viewport_h) do |vy|
+              "  cached y=#{vy} (buf_y=#{vy + viewport_y}): "
             end
             f.puts ""
             f.puts "--- Fresh (immediate) pixel dump at same position ---"
-            begin
-              ((fm_vy - 5)..(fm_vy + 5)).each do |vy|
-                next if vy < 0 || vy >= viewport_h
-                line_parts = [] of String
-                5.times do |i|
-                  vx = fm_vx + i * 50
-                  if vx < 0 || vx >= viewport_w
-                    line_parts << "?"
-                    next
-                  end
-                  idx = vy * viewport_w + vx
-                  if idx < fresh_pixels.size
-                    rgba = fresh_pixels[idx]
-                    r = (rgba >> 24) & 0xFF
-                    g = (rgba >> 16) & 0xFF
-                    b = (rgba >> 8) & 0xFF
-                    line_parts << "(#{r},#{g},#{b})"
-                  else
-                    line_parts << "OOB"
-                  end
-                end
-                f.puts "  fresh  y=#{vy}: #{line_parts.join(" ")}"
-              end
-            rescue ex
-              f.puts "  ERROR in fresh dump: #{ex.message}"
-            end
+            dump_pixel_rows(f, "fresh", fresh_pixels, fm_vx, fm_vy, viewport_w, viewport_h) { |vy| "  fresh  y=#{vy}: " }
           end
+        end
+      ensure
+        if saved = counters
+          LayerRenderer.restore_instruments(saved)
         end
       end
 
-      # True immediate-mode reference renderer: painter's algorithm using
-      # to_primitives() (bypasses ALL caches).
-      #
-      # For each widget (parent-first order):
-      #   1. Copy current viewport surface at widget position into a temp backend
-      #      → gives correct background (parent content already painted)
-      #   2. Render to_primitives() at (0,0) on temp backend
-      #      → matches the cached pipeline's coordinate space
-      #   3. Blit temp backend back to viewport surface
-      #   4. Dispose temp backend
-      #
-      # Why to_primitives(): bypasses primitive cache (get_primitives returns stale)
-      # Why temp backends: the CLIP is position-dependent, so rendering at (0,0) on a
-      #   widget-sized backend clips against the same extent the cached pipeline did
-      # Why painter's algorithm: parent paints first so children copy correct
-      #   background from the viewport surface, not a flat layer.background_color
-      private def render_layer_immediate(layer : Layer,
+      # A damage layer's body the gate skipped (Layer#viewport_body_stale?) - a scroll inside its buffer runs no pass -
+      # is still validated, read-only: the viewport, when the composite samples it at another origin than it was last
+      # validated at; and, on every skip, what the gate does NOT compute - each recorded widget's primitives against
+      # its fresh to_primitives, BY VALUE (a version that repeats while the content changed passes any version
+      # compare). Not a recompute of the gate's own terms, which could never disagree with it.
+      private def validate_skipped_body(layer : Layer) : Nil
+        return unless layer.viewport_cache && CacheValidation.enabled?(:immediate_mode)
+        return unless backend = layer.backend
+        if record = layer.damage_record
+          counters = LayerRenderer.instrument_snapshot
+          # Placed, not drawn: the widgets' remembered ink stays what the frame drew (PrimitiveBuilder.not_drawing)
+          stale = PrimitiveBuilder.not_drawing do
+            record.entries.reject { |entry| entry.primitives == entry.widget.to_primitives(entry.widget.bounds) }
+          end
+          LayerRenderer.restore_instruments(counters)
+          if first = stale.first?
+            CacheValidation.record_failure(CacheValidation::CacheLevel::PrimitiveCache, layer.id, stale.size,
+              record.entries.size, {first.span.x.to_i, first.span.y.to_i, 0_u32, 0_u32}) # snap-exempt: a report's position
+          end
+        end
+        w = PixelSnap.cover(layer.size.width)
+        h = PixelSnap.cover(layer.size.height)
+        return if layer.viewport_sample_origin(backend.width, backend.height, w, h) == layer.cv_sample_origin
+        origin = layer.content_rect
+        validate_immediate_mode(layer, backend, origin.x, origin.y)
+      end
+
+      # Where a widget of `layer` shows, in the fresh render's viewport-relative pixels (its layer's pixels less
+      # `scroll`, as the render places it), nil: no clip on this layer
+      # What of the widget's `span` (layer-local) the oracle paints: the span, cut by what its ancestors show
+      # (layer_clip) - nil when nothing of it shows
+      private def oracle_clip(widget : Widget, layer : Layer, offset_x : Float64, offset_y : Float64,
+                              scroll : {Int32, Int32}, span : Rect) : Rect?
+        return span unless shown = widget.layer_clip
+        overlap(damage_span(shown, Rect.new(offset_x, offset_y, 0.0, 0.0), scroll, layer) || return, span)
+      end
+
+      # The cv mismatch dump's rows: 11 rows around the first mismatch, 5 pixels 50 apart, each (r,g,b) of a pixel
+      # packed (R<<24|G<<16|B<<8|A); `prefix` names the row.
+      private def dump_pixel_rows(f : IO, label : String, pixels : Array(UInt32), fm_vx : Int32, fm_vy : Int32,
+                                  viewport_w : Int32, viewport_h : Int32, & : Int32 -> String) : Nil
+        ((fm_vy - 5)..(fm_vy + 5)).each do |vy|
+          next if vy < 0 || vy >= viewport_h
+          line_parts = [] of String
+          5.times do |i|
+            vx = fm_vx + i * 50
+            if vx < 0 || vx >= viewport_w
+              line_parts << "?"
+              next
+            end
+            idx = vy * viewport_w + vx
+            if idx < pixels.size
+              rgba = pixels[idx]
+              line_parts << "(#{(rgba >> 24) & 0xFF},#{(rgba >> 16) & 0xFF},#{(rgba >> 8) & 0xFF})"
+            else
+              line_parts << "OOB"
+            end
+          end
+          f.puts "#{yield vy}#{line_parts.join(" ")}"
+        end
+      rescue ex
+        f.puts "  ERROR in #{label} dump: #{ex.message}"
+      end
+
+      # True immediate-mode reference renderer: painter's algorithm using to_primitives() (bypasses ALL caches) - the
+      # viewport, as the composite shows it, rendered fresh. Each widget, parent-first, paints its fresh primitives
+      # DIRECT into the one fresh buffer within its span (paint_span, production's geometry) - cut, on a damage
+      # layer, by where its parents show it (Widget#layer_clip, walked up the chain); a parent's pixels are under its
+      # children by order alone. Independent of production in its walk, its primitives and its clip; it shares
+      # production's primitive dispatcher (RenderBackend#execute_primitive) and ClipMath, so not the draw call. Into
+      # `fresh_backend`, the caller's scratch (it releases it).
+      private def render_layer_immediate(layer : Layer, fresh_backend : RenderBackend,
                                           layer_offset_x : Float64, layer_offset_y : Float64,
-                                          viewport_w : Int32, viewport_h : Int32) : RenderBackend
-        fresh_backend = create_widget_backend(viewport_w, viewport_h)
+                                          viewport_w : Int32, viewport_h : Int32) : Nil
         fresh_backend.clear(layer.background_color)
+        # Viewport-relative: paint_span's origin of the DIFFERENCE (production's owner), less the scroll - content-space
+        # quantization, kept raw (clamped >= 0, floor == trunc). Only a viewport_cache layer is scrolled by its
+        # composite; any other holds the scroll in its widgets' bounds (a grid's sticky bands) and shows them as placed.
+        scroll = layer.viewport_cache ? {layer.scroll_offset.x.to_i, layer.scroll_offset.y.to_i} : {0, 0} # snap-exempt: content-space scroll quantization (as production)
 
         # Collect ALL widgets on this layer in parent-first order (no viewport
         # culling — we need the ground-truth set).
         all_widgets = [] of Widget
+        # SILENT (collect_all_widgets_recursive): the instrument judges geometry as the frame does but must not start a
+        # run, report or raise - or what it validates would differ from production
         layer.widgets.each do |root_widget|
           collect_all_widgets_recursive(root_widget, all_widgets, layer)
         end
@@ -1255,112 +1297,62 @@ module CrymbleUI
         # Pass 1: background + content primitives (painter's algorithm)
         all_widgets.each do |widget|
           next if widget.skip_render?
-          next unless valid_widget_dimensions?(widget)
-
           widget_abs = widget.absolute_bounds
-          # Size the widget backend EXACTLY as production does (render_single_widget's device_pixel_span),
-          # NOT ceil(width): device_pixel_span floors both edges from the widget's layer-local position so
-          # adjacent siblings tile without overlap (ceil would 1px-overlap them → the stale-background
-          # white-line the production path deliberately avoids). ceil here made this cv ground-truth paint
-          # one extra fractional-edge column that the (correctly device_pixel_span-sized) cache never has →
-          # a FALSE ~1px "stale cache" seam at every fractional-width widget edge. The instrument, not the
-          # cache, was the bug.
+          next unless widget_abs.paintable? # judged as the live path judges it, never noted (see the collect above)
+          # The span EXACTLY as production paints it (paint_span: device_pixel_span floors both edges from the
+          # widget's layer-local position, so adjacent siblings tile without overlap) - not ceil(width), which painted
+          # one extra fractional-edge column the cache never has: a FALSE ~1px "stale cache" seam at every
+          # fractional-width widget edge. The instrument, not the cache, was the bug.
           local_x, widget_width = paint_span(layer, layer_offset_x, widget_abs.x, widget_abs.width)
           local_y, widget_height = paint_span(layer, layer_offset_y, widget_abs.y, widget_abs.height)
           next if widget_width <= 0 || widget_height <= 0
-
-          # Viewport-relative position: paint_span's origin of the DIFFERENCE (production's owner); the scroll
-          # term is content-space quantization and stays raw (clamped >= 0, floor == trunc).
-          local_x -= layer.scroll_offset.x.to_i # snap-exempt: content-space scroll quantization (as production)
-          local_y -= layer.scroll_offset.y.to_i # snap-exempt: content-space scroll quantization (as production)
+          local_x -= scroll[0]
+          local_y -= scroll[1]
 
           # Skip widgets completely outside viewport
           next if local_x + widget_width <= 0 || local_y + widget_height <= 0
           next if local_x >= viewport_w || local_y >= viewport_h
 
-          # FRESH primitives — bypasses primitive cache entirely
-          primitives = DrawPrimitive.scaled_primitives(widget.to_primitives(widget.bounds), layer.render_scale, widget_width, widget_height)
+          # FRESH primitives — bypasses primitive cache entirely; placed, not drawn into the app, so the widget's
+          # remembered ink stays what the frame drew (PrimitiveBuilder.not_drawing)
+          fresh = PrimitiveBuilder.not_drawing { widget.to_primitives(widget.bounds) }
+          primitives = DrawPrimitive.scaled_primitives(fresh, layer.render_scale, widget_width, widget_height)
           check_fill_coverage(widget, primitives, widget_width, widget_height)
 
           # Skip pure containers (empty primitives + has children)
           next if !widget.children.empty? && primitives.empty?
-
-          # Render on temp widget-sized backend at (0,0) for correct edge clipping
-          wb = create_widget_backend(widget_width, widget_height)
-          # Copy current viewport surface as background (painter's algorithm:
-          # parent content already painted → correct background, not flat bg color)
-          wb.blit_region(fresh_backend, local_x, local_y, widget_width, widget_height, 0, 0)
-
-          widget_clip = Rect.new(0.0, 0.0, widget_width.to_f64, widget_height.to_f64)
-          wb.push_clip(widget_clip)
-          primitives.each do |prim|
-            execute_primitive_on_widget_backend(prim, wb)
-          end
-          wb.pop_clip
-          wb.display
-
-          # Blit back to viewport
-          fresh_backend.blit(wb, local_x, local_y)
-          wb.dispose
+          clip = oracle_clip(widget, layer, layer_offset_x, layer_offset_y, scroll,
+            Rect.new(local_x.to_f64, local_y.to_f64, widget_width.to_f64, widget_height.to_f64)) || next
+          fresh_backend.push_clip(clip)
+          fresh_backend.execute_primitives(primitives, local_x.to_f64, local_y.to_f64)
+          fresh_backend.pop_clip
         end
 
         # Pass 2: foreground primitives for DecoratedContainers (borders/overlays)
         all_widgets.each do |widget|
-          if widget.responds_to?(:has_foreground?) && widget.has_foreground?
+          if widget.has_foreground?
             widget_abs = widget.absolute_bounds
+            next unless widget_abs.paintable? # as the live pass, silently
             local_x, span_w = paint_span(layer, layer_offset_x, widget_abs.x, widget_abs.width)
             local_y, span_h = paint_span(layer, layer_offset_y, widget_abs.y, widget_abs.height)
-            local_x -= layer.scroll_offset.x.to_i # snap-exempt: content-space scroll quantization (as production)
-            local_y -= layer.scroll_offset.y.to_i # snap-exempt: content-space scroll quantization (as production)
+            local_x -= scroll[0]
+            local_y -= scroll[1]
 
             foreground = DrawPrimitive.scaled_primitives(widget.foreground_primitives, layer.render_scale, span_w, span_h)
             check_fill_coverage(widget, foreground, span_w, span_h)
-            foreground.each do |prim|
-              execute_primitive_with_offset(prim, fresh_backend, local_x.to_f64, local_y.to_f64)
-            end
+            # within its span and what its ancestors show, as pass 1 clips its primitives and the live pass paints both
+            clip = oracle_clip(widget, layer, layer_offset_x, layer_offset_y, scroll,
+              Rect.new(local_x.to_f64, local_y.to_f64, span_w.to_f64, span_h.to_f64)) || next
+            fresh_backend.push_clip(clip)
+            fresh_backend.execute_primitives(foreground, local_x.to_f64, local_y.to_f64)
+            fresh_backend.pop_clip
           end
         end
 
         fresh_backend.pop_clip
         fresh_backend.display
-        fresh_backend
       end
     {% end %}
-
-    # Check a layer's backend for transparent pixels (debug helper)
-    private def check_layer_transparency(layer : Layer, backend : RenderBackend)
-      width = backend.width
-      height = backend.height
-      transparent_count = 0
-      first_transparent_locations = [] of Tuple(Int32, Int32, UInt8)
-
-      # Read all pixels at once (one GPU→CPU transfer)
-      begin
-        all_pixels = backend.get_pixels(0, 0, width, height)
-        all_pixels.each_with_index do |pixel, idx|
-          if pixel.a < 255
-            transparent_count += 1
-            if first_transparent_locations.size < 10
-              x = idx % width
-              y = idx // width
-              first_transparent_locations << {x, y, pixel.a}
-            end
-          end
-        end
-      rescue ex
-        puts "  ⚠️  LAYER #{layer.id}: Could not check transparency: #{ex.message}"
-        return
-      end
-
-      if transparent_count > 0
-        puts "  ⚠️  LAYER #{layer.id}: #{transparent_count} TRANSPARENT PIXELS DETECTED!"
-        first_transparent_locations.each do |loc|
-          puts "      at (#{loc[0]}, #{loc[1]}): alpha=#{loc[2]}"
-        end
-      else
-        puts "  ✓ LAYER #{layer.id}: All pixels opaque (#{width}x#{height})"
-      end
-    end
 
     # SINGLE SOURCE OF TRUTH for a widget's DEVICE-PIXEL extent along one axis: the integer pixel
     # span the float range [start, start+length) occupies, snapped (floor of each edge) so adjacent
@@ -1376,7 +1368,7 @@ module CrymbleUI
     # THE geometry owner for painting into a layer, per AXIS: where the content range [start, start + len) lands
     # in `layer`'s buffer - its layer-local device origin and device span - relative to the layer's content
     # origin `c_axis` (content_rect.position). The caller passes its already-adjusted start and length (the
-    # drag offset, the MAX_WIDGET_SPAN clamp) and keeps its own extra terms (a scroll, a buffer origin).
+    # MAX_WIDGET_SPAN clamp) and keeps its own extra terms (a scroll, a buffer origin).
     #
     # Two formulas, deliberately. Unscaled, it DELEGATES to the contract-pinned owners (round_to_layer_pixels,
     # device_pixel_span), so that path stays bit-identical at every call site. Scaled (Layer#render_scale !=
@@ -1414,909 +1406,52 @@ module CrymbleUI
       {% end %}
     end
 
-    # Render a single dirty widget (selective rendering optimization)
-    # Uses per-widget texture: widget renders to own backend, then blits to layer
-    # Directly renders the widget without tree traversal - O(1) instead of O(n)
-    # `origin`: the layer's content rect, read once per layer by the caller (its position is the render origin);
-    # `extent`: the layer's size in buffer pixels (Layer#size), likewise.
-    private def render_single_widget(widget : Widget, backend : RenderBackend, origin : Rect, extent : Size, layer : Layer, drag_offset : Vec2) : Nil
-      offset_x = origin.x
-      offset_y = origin.y
-      # Instrumentation: count all widgets passed to this method (before any early exits)
-      LayerRenderer.frame_widgets_iterated += 1
-
-      return nil if widget.skip_render?
-
-      # Get widget absolute bounds for rendering
-      widget_abs = widget.absolute_bounds
-
-      # Validation (Option C): Skip widgets with invalid dimensions
-      # Catches NaN, Infinity, and zero/negative sizes early
-      return nil unless valid_widget_dimensions?(widget)
-
-      # Apply drag offset for resizing/dragging panels (corrects stale absolute_bounds)
-      adjusted_x = widget_abs.x + drag_offset.x
-      adjusted_y = widget_abs.y + drag_offset.y
-
-      # Widget size in pixels (for backend creation)
-      # Compute from integer edge positions to guarantee perfect tiling:
-      # adjacent siblings share edges without overlap or gap.
-      # ceil(width) would create 1-pixel overlaps between siblings, causing
-      # stale background capture (earlier sibling captures panel bg at overlap
-      # pixel before later sibling renders → "white line" on selective re-render).
-      # Clamp to prevent arithmetic overflow from INFINITY/MAX bounds
-      if widget_abs.width > MAX_WIDGET_SPAN || widget_abs.height > MAX_WIDGET_SPAN
-        {% if flag?(:DEBUG_RENDER) %}
-          STDERR.puts "[OVERFLOW_GUARD] #{widget.class.name}##{widget.path_id} bounds=#{widget_abs.width}x#{widget_abs.height} - clamped"
-        {% end %}
-      end
-      clamped_w = widget_abs.width.clamp(0.0, MAX_WIDGET_SPAN)
-      clamped_h = widget_abs.height.clamp(0.0, MAX_WIDGET_SPAN)
-      # Layer-local position and device span, per axis, from the one geometry owner (the position is the
-      # DIFFERENCE from the layer origin, converted once: no rounding accumulates through nested widgets)
-      layer_local_x, widget_width = paint_span(layer, offset_x, adjusted_x, clamped_w)
-      layer_local_y, widget_height = paint_span(layer, offset_y, adjusted_y, clamped_h)
-      # A scaled span is clamped as the length was: the driver's texture limit
-      widget_width = {widget_width, MAX_TEXTURE_SPAN}.min
-      widget_height = {widget_height, MAX_TEXTURE_SPAN}.min
-
-      # Skip zero-size widgets (no visible content)
-      return nil if widget_width <= 0 || widget_height <= 0
-
-      layer_width = PixelSnap.cover(extent.width)
-      layer_height = PixelSnap.cover(extent.height)
-
-      # Viewport_cache layers: use buffer-relative positioning
-      # Widget position in buffer = content position - buffer_origin
-      # Buffer origin shifts as we scroll (maintains cache window around viewport)
-      if layer.viewport_cache
-        # Calculate position in buffer coordinates. buffer_origin is whole by
-        # construction (asserted at its single writer, write_buffer_origin) — the
-        # cast is exact; a reader assert would be redundant.
-        buffer_x = layer_local_x - layer.buffer_origin.x.to_i # snap-exempt: whole-by-construction (writer-guarded)
-        buffer_y = layer_local_y - layer.buffer_origin.y.to_i # snap-exempt: whole-by-construction (writer-guarded)
-
-        # Get actual buffer dimensions
-        buffer_width = backend.width
-        buffer_height = backend.height
-
-        # Skip widgets completely outside buffer bounds
-        if buffer_y + widget_height <= 0 || # completely above buffer
-           buffer_x + widget_width <= 0 ||  # completely left of buffer
-           buffer_y >= buffer_height ||     # completely below buffer
-           buffer_x >= buffer_width         # completely right of buffer
-          {% if flag?(:DEBUG_RENDER) %}
-            puts "    [SKIP OFF-BUFFER] #{widget.class.name.split("::").last}##{widget.path_id} buffer(#{buffer_x},#{buffer_y})"
-          {% end %}
-          return nil
-        end
-
-        # Use buffer-relative position for rendering (NOT viewport-relative)
-        layer_local_x = buffer_x
-        layer_local_y = buffer_y
-      else
-        # Non-viewport_cache: skip widgets completely outside layer bounds
-        if layer_local_y + widget_height <= 0 || # completely above
-           layer_local_x + widget_width <= 0 ||  # completely left
-           layer_local_y >= layer_height ||      # completely below
-           layer_local_x >= layer_width          # completely right
-          {% if flag?(:DEBUG_RENDER) %}
-            puts "    [SKIP OFF-SCREEN] #{widget.class.name.split("::").last}##{widget.path_id} at layer(#{layer_local_x},#{layer_local_y})"
-          {% end %}
-          return nil
-        end
-      end
-
-      # OPTIMIZATION: For viewport_cache layers, check cache FIRST before get_primitives
-      # This skips the get_primitives call for cached widgets (~90% of visible widgets during scroll)
-      if layer.viewport_cache
-        # Pull/SlotBuffer SKIP (decoupled from widget_backend): the LAYER BUFFER already holds this
-        # cell's current pixels at this buffer position — slot_rev + buffer_pos unchanged since the last
-        # paint. This holds whether the cell was DIRECT-rendered (no per-cell texture) or texture-blitted:
-        # the buffer is the single source of truth, and the blit-shift keeps slot_buffer_pos in lockstep
-        # with the pixels (shift_slot). A stable scroll within the buffer skips; a shift that moved this
-        # cell skips; a re-entering or reflowed cell has a stale buffer_pos → falls through to re-render.
-        # Checked BEFORE the widget_backend fast path so backendless direct cells skip too.
-        slot_buffer_pos = {layer_local_x, layer_local_y}
-        if !layer.buffer_just_cleared && widget.slot_fresh?(slot_buffer_pos)
-          LayerRenderer.mark_covered(widget)
-          record_widget_disposition(widget, :skipped)
-          return nil
-        end
-        if existing_backend = widget.widget_backend
-          if existing_backend.width == widget_width && existing_backend.height == widget_height
-            # NOT during a FULL render. The per-slot skip above refuses to trust the buffer when
-            # it was just cleared, but that is only one of the ways a pass becomes full: a
-            # viewport_cache layer that blit-shifts its buffer (handle_viewport_cache_scroll)
-            # sets full_render WITHOUT clearing, and then this path repainted most of the layer
-            # from cached textures over shifted pixels. Field measurement, the frame the black
-            # boxes appeared in:
-            #   full=true widgets=135 rendered=22 blitted=113 cleared=FALSE recenters=0
-            #   origin=(-100,0) scroll=(0,120)
-            # A full render means every widget renders; blitting is for incremental passes.
-            if widget.has_valid_primitive_cache? && widget.slot_rev_matches?
-              # Fast path: blit cached content, skip ALL other work including get_primitives
-              {% if flag?(:DEBUG_RENDER) %}
-                puts "    [FAST_PATH] #{widget.class.name.split("::").last}##{widget.path_id} blitting to (#{layer_local_x}, #{layer_local_y})"
-              {% end %}
-              {% if flag?(:cache_validation) %}
-                # CV trace: capture widget_backend content for cells near buffer boundary
-                if layer.id.starts_with?("matrix_content") && layer_local_y >= 815 && layer_local_y <= 830
-                  if existing_backend.responds_to?(:capture_region_pixels)
-                    frame = CacheValidation.frame_counter
-                    File.open("/tmp/cv_fast_path_f#{frame}.log", "a") do |f|
-                      f.puts "FAST_PATH: buf_y=#{layer_local_y} size=#{existing_backend.width}x#{existing_backend.height}"
-                      # Capture bottom 5 rows of widget_backend
-                      cap_y = [existing_backend.height - 5, 0].max
-                      cap_h = [5, existing_backend.height].min
-                      pixels = existing_backend.capture_region_pixels(0, cap_y, [existing_backend.width, 10].min, cap_h)
-                      cap_h.times do |dy|
-                        line_parts = [] of String
-                        [existing_backend.width, 10].min.times do |dx|
-                          idx = dy * [existing_backend.width, 10].min + dx
-                          rgba = pixels[idx]
-                          r = (rgba >> 24) & 0xFF
-                          g = (rgba >> 16) & 0xFF
-                          b = (rgba >> 8) & 0xFF
-                          line_parts << "(#{r},#{g},#{b})"
-                        end
-                        f.puts "  wb_row[#{cap_y + dy}]: #{line_parts.join(" ")}"
-                      end
-                    end
-                  end
-                end
-              {% end %}
-              backend.blit(existing_backend, layer_local_x, layer_local_y)
-              widget.last_rendered_layer_position = {layer_local_x, layer_local_y}
-              widget.stamp_slot(slot_buffer_pos)
-              LayerRenderer.mark_covered(widget)
-              record_widget_disposition(widget, :blitted)
-              {% if flag?(:cache_validation) %}
-                # CV trace: verify buffer content AFTER fast-path blit
-                if layer.id.starts_with?("matrix_content") && layer_local_y >= 815 && layer_local_y <= 830
-                  if backend.responds_to?(:capture_region_pixels)
-                    frame = CacheValidation.frame_counter
-                    # Capture the bottom 5 rows of the blit area from the buffer
-                    check_y = layer_local_y + widget_height - 5
-                    check_h = 5
-                    if check_y >= 0 && check_y + check_h <= backend.height
-                      # Need display() to update texture before capture
-                      backend.display
-                      buf_pixels = backend.capture_region_pixels(layer_local_x, check_y, [existing_backend.width, 10].min, check_h)
-                      File.open("/tmp/cv_fast_path_f#{frame}.log", "a") do |f|
-                        f.puts "  POST_BLIT buf_y=#{check_y}..#{check_y + check_h - 1}:"
-                        check_h.times do |dy|
-                          line_parts = [] of String
-                          [existing_backend.width, 10].min.times do |dx|
-                            idx = dy * [existing_backend.width, 10].min + dx
-                            rgba = buf_pixels[idx]
-                            r = (rgba >> 24) & 0xFF
-                            g = (rgba >> 16) & 0xFF
-                            b = (rgba >> 8) & 0xFF
-                            line_parts << "(#{r},#{g},#{b})"
-                          end
-                          f.puts "    buf_row[#{check_y + dy}]: #{line_parts.join(" ")}"
-                        end
-                      end
-                    end
-                  end
-                end
-              {% end %}
-              return
-            else
-              {% if flag?(:DEBUG_RENDER) %}
-                puts "    [NO_FAST_PATH] #{widget.class.name.split("::").last}##{widget.path_id} at (#{layer_local_x}, #{layer_local_y}) cache=#{widget.has_valid_primitive_cache?} needs_render=#{widget.needs_render?}"
-              {% end %}
-            end
-          else
-            {% if flag?(:DEBUG_RENDER) %}
-              puts "    [SIZE_MISMATCH] #{widget.class.name.split("::").last}##{widget.path_id} backend=#{existing_backend.width}x#{existing_backend.height} widget=#{widget_width}x#{widget_height}"
-            {% end %}
-          end
-        else
-          {% if flag?(:DEBUG_RENDER) %}
-            puts "    [NO_BACKEND] #{widget.class.name.split("::").last}##{widget.path_id} at (#{layer_local_x}, #{layer_local_y})"
-          {% end %}
-        end
-      end
-
-      # EARLY CHECK: Pure containers (VStack, HStack) with no visual content
-      # should be skipped entirely - they don't need widget_backend at all.
-      # Their children will be rendered separately.
-      # This prevents creating uninitialized textures that could cause artifacts.
-      primitives = DrawPrimitive.scaled_primitives(widget.get_primitives(widget.bounds), layer.render_scale, widget_width, widget_height)
-      check_fill_coverage(widget, primitives, widget_width, widget_height)
-
-      is_pure_container = !widget.children.empty? && primitives.empty?
-      if is_pure_container
-        LayerRenderer.frame_pure_container_skips += 1
-        {% if flag?(:DEBUG_RENDER) %}
-          puts "    [SKIP PURE CONTAINER] #{widget.class.name.split("::").last}##{widget.path_id} (children will render)"
-        {% end %}
-        return nil
-      end
-
-      # DETECTION: Leaf widget with empty primitives is suspicious (potential bug)
-      # A widget with no children AND no primitives has nothing to render - why does it exist?
-      if widget.children.empty? && primitives.empty?
-        LayerRenderer.frame_empty_leaf_primitives += 1
-        {% if flag?(:DEBUG_RENDER) %}
-          puts "    [WARNING] Empty leaf widget: #{widget.class.name.split("::").last}##{widget.path_id} (no children, no primitives)"
-        {% end %}
-        # Continue rendering anyway (might be intentionally invisible)
-      end
-
-      # Instrumentation: count only actually-rendered widgets (not cached blits)
-      LayerRenderer.frame_widget_count += 1
-      LayerRenderer.rendered_widgets << "#{widget.class.name.split("::").last}##{widget.path_id}"
-
-      # ── Direct-to-layer render (viewport_cache content layer, full rebuild) ─────────────────────
-      # On a full rebuild the buffer was just cleared to the uniform layer background (line 512) and
-      # top-level cells tile without overlap, so a cell's primitives can be drawn DIRECTLY into the
-      # layer buffer — skipping the per-cell RenderTexture entirely (its allocation, the background
-      # capture/restore dance, and the per-cell blit — the alloc+blit cost measured at ~10ms / 130
-      # cells). Correct for opaque AND transparent cells: any edge strip a fill leaves uncovered is the
-      # freshly-cleared uniform bg — exactly what the texture path would have captured — and a compound
-      # cell's descendant composites over its parent's just-direct-rendered pixels (parent-first), again
-      # matching the texture path (which captures those same pixels).
-      #
-      # The buffer is the single source of truth (the pull-cache north star): we STAMP the slot at this
-      # buffer position and DISPOSE any per-cell texture, leaving the cell in the clean state {no
-      # widget_backend, no background_backend, last_rendered=nil (via the setter), rendered-flag=false
-      # (via bg=nil), slot valid at this position}. Consequences: (a) the scroll skip reads the slot, not
-      # the texture, so this cell is skippable next frame with zero re-render (see the decoupled skip
-      # above the widget_backend fast-path); (b) if it ever IS re-rendered via the texture path (a
-      # shift-clipped scroll cell), it presents as never-rendered → fill-flat + primitives, no
-      # invariant-(h) trip, no self-capture; (c) the disposed texture frees GPU memory (the M4 goal:
-      # ~130 live textures → 0). A stale texture left in place would be blitted by the fast path once
-      # slot_rev matches — hence the mandatory dispose.
-      # A widget composes over the layer by memorizing the pixels beneath it (`background_backend`)
-      # and restoring them into its own texture before drawing. That is only sound where those
-      # pixels EXIST. Covering the buffer is conditional — an ancestor can be culled, dropped or
-      # return early — while capturing was not, so after a recenter a newly-exposed widget could capture
-      # the empty band, memorize it, and then restore that emptiness OVER its parent's content on
-      # every later re-render. Field symptom: rectangles of layer background punched into a
-      # RecursiveGrid's cells, persistent until a full repaint.
-      #
-      # On such a pass, render DIRECT-TO-LAYER instead: no texture, so nothing is memorized and
-      # nothing is stamped over what is already there — the widget simply composes onto the buffer.
-      # Deliberately NOT a deferral: deferring means not painting, which costs "all rows visible
-      # (no gaps)", "no skipped indices" and the O(1)-per-frame budget (seven ScrollView specs).
-      # The widget returns to the texture path next frame, when the buffer beneath it is whole.
-      capture_would_be_blind = false
-      if layer.viewport_cache && !layer.buffer_just_cleared && widget.background_backend.nil?
-        anc = widget.parent
-        while anc && !(anc.responds_to?(:layer) && anc.layer == layer)
-          unless LayerRenderer.pass_covered?(anc)
-            capture_would_be_blind = true
-            break
-          end
-          anc = anc.parent
-        end
-      end
-
-      if (layer.viewport_cache && layer.tiled_cells && layer.buffer_just_cleared) || capture_would_be_blind
-        widget.widget_backend = nil # released; the setter also nils last_rendered_layer_position
-        # released, and the setter resets rendered_to_layer_at_current_bounds - only when one was held, as before
-        widget.background_backend = nil if widget.background_backend
-        # Clip to the cell's device-pixel span so text can't overflow into a sibling (mirrors the
-        # texture path's widget_backend clip); the whole-buffer layer clip is restored on pop.
-        cell_clip = Rect.new(layer_local_x.to_f64, layer_local_y.to_f64, widget_width.to_f64, widget_height.to_f64)
-        backend.push_clip(cell_clip)
-        primitives.each do |primitive|
-          execute_primitive_with_offset(primitive, backend, layer_local_x.to_f64, layer_local_y.to_f64)
-        end
-        backend.pop_clip
-        widget.stamp_slot({layer_local_x, layer_local_y})
-        LayerRenderer.mark_covered(widget)
-        record_widget_disposition(widget, :rendered)
-        return
-      end
-
-      # Track if size changed (for detailed debug output)
-      size_changed = false
-      old_width = 0
-      old_height = 0
-
-      # Ensure widget has backend of correct size
-      # Create new backend if missing or size changed
-      if widget_backend = widget.widget_backend
-        # Check if size changed (need new backend)
-        if widget_backend.width != widget_width || widget_backend.height != widget_height
-          old_width = widget_backend.width
-          old_height = widget_backend.height
-          size_changed = true
-
-          {% if flag?(:DEBUG_SIZE_CHANGE) %}
-            puts "    ⚠️  [SIZE CHANGE] #{widget.class.name.split("::").last}##{widget.path_id}"
-            puts "        OLD: #{old_width}x#{old_height} → NEW: #{widget_width}x#{widget_height}"
-            puts "        Layer: #{layer.id}"
-          {% end %}
-
-          widget.widget_backend = create_widget_backend(widget_width, widget_height) # releases the old one
-
-          # CRITICAL: Invalidate background_backend when widget size changes!
-          # Old background is wrong size → restoring it causes artifacts
-          # Must re-capture from layer at new size
-          widget.background_backend = nil
-        end
-      else
-        # Create initial backend
-        widget.widget_backend = create_widget_backend(widget_width, widget_height)
-        # Also invalidate background_backend if it has wrong size (from reconcile)
-        # Without this, mismatched background_backend prevents re-capture from layer
-        if bg = widget.background_backend
-          widget.background_backend = nil if bg.width != widget_width || bg.height != widget_height
-        end
-      end
-
-      # Safe access: Should always exist after creation above
-      widget_backend = widget.widget_backend
-
-      # INVARIANT: Widget backend must exist after creation attempt
-      # If this fails, it indicates a bug in backend creation (not expected in normal operation)
-      # Use .not_nil! for type narrowing (assert doesn't narrow types in Crystal)
-      assert(widget_backend != nil,
-        "Widget backend nil for #{widget.path_id} after creation attempt - possible backend allocation failure")
-      widget_backend = widget_backend.not_nil!
-
-      # Note: primitives already fetched above (line 387) for pure container check
-      # Pure containers already returned early, so we know primitives is non-empty here
-
-      # Track that background was restored (for invariant f check)
-      background_restored = false
-
-      # Lift the layer's clip across the background capture/restore. The other backends
-      # touched in that window carry their OWN views, so they were never governed by this
-      # clip — this is a contract guard for a future clear issued on THIS backend (SFML
-      # scissors `clear` too). A no-op at every current call site; see CrSFMLBackend.
-      backend.suspend_clip
-
-      # When buffer was just cleared (full render after rebuild/recenter),
-      # cached backgrounds are stale — they contain pre-clear content (e.g. old theme colors).
-      # Release them and force recapture from the freshly-cleared layer.
-      widget.background_backend = nil if layer.buffer_just_cleared && widget.background_backend
-
-      if background_backend = widget.background_backend
-        # Subsequent render: restore background from saved backend (GPU→GPU blit)
-        # BUT: size must match! Old background from reconcile may have wrong size.
-        if background_backend.width == widget_width && background_backend.height == widget_height
-          # Size matches - safe to restore
-          {% if flag?(:DEBUG_RENDER) %}
-            puts "    [RESTORE BG] #{widget.class.name.split("::").last}##{widget.path_id}"
-            puts "      bg_backend=#{background_backend.object_id} → widget_backend=#{widget_backend.object_id}"
-          {% end %}
-          widget_backend.blit(background_backend, 0, 0)
-          background_restored = true
-        else
-          # Size mismatch! Old background from reconcile has wrong size.
-          # Fill with layer background color instead (same as size_changed path)
-          {% if flag?(:DEBUG_RENDER) || flag?(:DEBUG_SIZE_CHANGE) %}
-            puts "    [FILL BG - SIZE MISMATCH] #{widget.class.name.split("::").last}##{widget.path_id}"
-            puts "      background_backend: #{background_backend.width}x#{background_backend.height}"
-            puts "      widget needs: #{widget_width}x#{widget_height}"
-            puts "      Filling with layer background: #{layer.background_color}"
-          {% end %}
-          widget_backend.clear(layer.background_color)
-          # A new background at the correct size (assigning it releases the old one)
-          new_background = create_widget_backend(widget_width, widget_height)
-          new_background.clear(layer.background_color)
-          widget.background_backend = new_background
-          background_restored = true
-        end
-      elsif size_changed
-        # CRITICAL FIX: Widget size changed - layer contains OLD widget content!
-        # Capturing from layer would get contaminated pixels (old anti-aliased text edges).
-        # Instead: fill widget_backend with clean layer background color.
-        {% if flag?(:DEBUG_RENDER) || flag?(:DEBUG_SIZE_CHANGE) %}
-          puts "    [FILL BG - SIZE CHANGE] #{widget.class.name.split("::").last}##{widget.path_id}"
-          puts "      OLD: #{old_width}x#{old_height} → NEW: #{widget_width}x#{widget_height}"
-          puts "      Filling with layer background: #{layer.background_color}"
-        {% end %}
-        widget_backend.clear(layer.background_color)
-        # Create background_backend filled with layer bg for future RESTORE operations
-        background_backend = create_widget_backend(widget_width, widget_height)
-        background_backend.clear(layer.background_color)
-        widget.background_backend = background_backend
-        background_restored = true
-      end
-
-      # If background not restored yet (first render), capture from layer
-      if !background_restored
-        # First render or size changed: capture background region from layer to background backend
-
-        # INVARIANT (h): Background capture purity
-        # Widget can only capture background if it has NEVER rendered to layer at current bounds
-        # Otherwise it would capture its own old content → garbage accumulation!
-        assert(!widget.rendered_to_layer_at_current_bounds?,
-          "(h - background capture purity): Widget #{widget.class.name.split("::").last}##{widget.path_id} " +
-          "cannot capture background - already rendered to layer at current position! " +
-          "This would capture own old content causing garbage accumulation.")
-
-        background_backend = create_widget_backend(widget_width, widget_height)
-        widget.background_backend = background_backend
-
-        {% if flag?(:DEBUG_SIZE_CHANGE) %}
-          # DEBUG: Extra warning when capturing after size change (potential contamination!)
-          if size_changed
-            puts "    ⚠️  [CAPTURE AFTER SIZE CHANGE] #{widget.class.name.split("::").last}##{widget.path_id}"
-            puts "        Capturing #{widget_width}x#{widget_height} from layer at (#{layer_local_x}, #{layer_local_y})"
-            puts "        OLD size was #{old_width}x#{old_height}"
-            puts "        ⚠️  Layer may still contain OLD widget content → CONTAMINATION RISK!"
-          end
-        {% end %}
-
-        {% if flag?(:DEBUG_RENDER) %}
-          puts "    [CAPTURE BG] #{widget.class.name.split("::").last}##{widget.path_id} from layer #{layer.id}"
-          puts "      Widget abs pos: (#{adjusted_x}, #{adjusted_y}), bounds: #{widget.bounds}"
-          puts "      Layer offset: (#{offset_x}, #{offset_y})"
-          puts "      Layer-local capture pos: (#{layer_local_x}, #{layer_local_y}), size: #{widget_width}x#{widget_height}"
-          puts "      Background backend: #{background_backend.object_id}"
-        {% end %}
-        {% if flag?(:DEBUG_CAPTURE) %}
-          # Sample layer to see what color will be captured
-          sample_x = layer_local_x + 5
-          sample_y = layer_local_y + 5
-          if sample_x >= 0 && sample_y >= 0 && sample_x < backend.width && sample_y < backend.height
-            pixels = backend.get_pixels(sample_x, sample_y, 1, 1)
-            if pixels.size > 0
-              sample = pixels[0]
-              puts "  [CAPTURE] #{widget.class.name.split("::").last}##{widget.path_id} at layer(#{layer_local_x},#{layer_local_y})"
-              puts "    Layer pixel at +5,+5: rgba(#{sample.r},#{sample.g},#{sample.b},#{sample.a})"
-            end
-          end
-        {% end %}
-
-        # Auto-detect stale background: widget moved, is new, or was explicitly flagged.
-        # If layer position changed since last render (or never rendered), layer content
-        # at current position can't be trusted → fill with background color.
-        # EXCEPTION: When buffer_just_cleared, layer content is guaranteed fresh (cleared +
-        # parent-first rendering). New/moved widgets can safely capture from the layer.
-        # Without this, child widgets inside colored containers get flat grey backgrounds
-        # instead of inheriting the parent's fill color.
-        current_layer_pos = {layer_local_x, layer_local_y}
-        # Stale-background guard: a widget whose layer-local position changed (and whose buffer was
-        # not just cleared) must NOT recapture from the layer here — it would memorize its own
-        # previously-blitted pixels. Fill flat with the layer background instead.
-        use_stale_background =
-          widget.last_rendered_layer_position != current_layer_pos && !layer.buffer_just_cleared
-        if use_stale_background
-          background_backend.clear(layer.background_color)
-        else
-          # CRITICAL: Finalize layer backend texture before reading from it!
-          # SFML RenderTexture.getTexture() only reflects draws after display() is called.
-          # Without this, a child widget captures stale layer content (e.g. transparent
-          # instead of parent HStack's blue fill → white rectangles behind text).
-          # This also handles buffer_just_cleared: display() flushes the clear + any
-          # subsequent parent blits, so blit_region reads correct current content.
-          backend.display
-          # Use blit() with negative offsets instead of blit_region() to avoid
-          # Y-flip issues with SFML RenderTexture FBO (same fix as blit-shift bug).
-          # blit() lets SFML handle FBO orientation automatically; blit_region()'s
-          # manual Y-flip produces wrong results for FBO→FBO copies.
-          background_backend.blit(backend, -layer_local_x, -layer_local_y)
-        end
-        # CRITICAL: Finalize background_backend texture before using as blit source (SFML requirement)
-        # Without this, SFML sprite creation gets stale/uninitialized texture data → artifacts!
-        background_backend.display
-        # Initialize widget backend with captured background
-        widget_backend.blit(background_backend, 0, 0)
-        background_restored = true
-      end
-
-      # Resume scissor clipping after background operations
-      backend.resume_clip
-
-      # INVARIANT (f): Rendering precondition
-      # Widget can only render to widget_backend if first time OR background was restored
-      # Catches: rendering to stale/dirty buffer (causes double-rendering)
-      assert(background_restored,
-        "(f - rendering precondition): Widget #{widget.class.name.split("::").last}##{widget.path_id} " +
-        "rendering without cleared buffer (would cause double-rendering)")
-
-      {% if flag?(:DEBUG_RENDER) %}
-        # DEBUG: Log widget rendering
-        puts "  RENDER: #{widget.class.name.split("::").last}##{widget.path_id} at (#{adjusted_x}, #{adjusted_y}) [#{widget_width}x#{widget_height}]"
-        # DEBUG: Log primitive count
-        if primitives.size > 0
-          puts "    primitives: #{primitives.size}"
-        end
-      {% end %}
-
-      # primitives already fetched above for is_pure_container check
-      LayerRenderer.frame_primitive_count += primitives.size # Instrumentation
-
-      # Render primitives to widget's own backend (widget-local coordinates, no offset needed)
-      # Wrap rendering with clipping to prevent content overflow (e.g., text extending beyond widget bounds)
-      widget_clip_rect = Rect.new(0.0, 0.0, widget_width.to_f64, widget_height.to_f64)
-      widget_backend.push_clip(widget_clip_rect)
-
-      primitives.each do |primitive|
-        execute_primitive_on_widget_backend(primitive, widget_backend)
-      end
-
-      widget_backend.pop_clip
-      widget_backend.display
-
-      # Blit widget's backend (background + primitives) to layer backend
-      # Note: pure containers already returned early (line 389), so all widgets here have content
-      {% if flag?(:DEBUG_RENDER) %}
-        puts "    [BLIT TO LAYER] #{widget.class.name.split("::").last}##{widget.path_id} to layer #{layer.id} at (#{layer_local_x}, #{layer_local_y})"
-        puts "      widget_backend=#{widget_backend.object_id} → layer_backend=#{backend.object_id}"
-      {% end %}
-      {% if flag?(:DEBUG_VP) %}
-        # DEBUG: Log viewport_cache widget blits
-        if layer.viewport_cache
-          puts "    [BLIT_VP] #{widget.class.name.split("::").last} to buffer(#{layer_local_x}, #{layer_local_y}) size=#{widget_width}x#{widget_height}"
-        end
-      {% end %}
-      backend.blit(widget_backend, layer_local_x, layer_local_y)
-      {% if flag?(:DEBUG_CAPTURE) %}
-        puts "  [BLIT] #{widget.class.name.split("::").last}##{widget.path_id} blitted to layer at (#{layer_local_x},#{layer_local_y})"
-      {% end %}
-
-      # Mark widget as having rendered to layer at current bounds
-      # This prevents re-capturing background later (would capture own content!)
-      widget.mark_rendered_to_layer!
-      widget.last_rendered_layer_position = {layer_local_x, layer_local_y}
-      # Pull/SlotBuffer: stamp the slot so the next frame's per-slot check can SKIP this cell.
-      widget.stamp_slot({layer_local_x, layer_local_y}) if layer.viewport_cache
-      LayerRenderer.mark_covered(widget)
-      record_widget_disposition(widget, :rendered)
-    end
-
-    # Test instrumentation hook: record HOW a widget was painted this frame — :rendered (fresh
-    # primitives), :blitted (cached texture re-blitted), or :skipped (buffer already holds it). The
-    # base is a no-op (zero cost in the SFML renderer); TestRenderer records it so specs can assert
-    # "this cell was painted, and how" WITHOUT sampling pixels. A culled/dropped widget never reaches
-    # a paint point → no entry → absent, which is exactly the grow-ghost signature.
+    # Test instrumentation hook: record that a widget was painted this frame — :rendered, by a damage rect that met
+    # it (paint_damage). The base is a no-op (zero cost in the SFML renderer); TestRenderer records it so specs can
+    # assert "this cell was painted" WITHOUT sampling pixels. A culled/dropped widget never reaches a paint point →
+    # no entry → absent, which is exactly the grow-ghost signature.
     protected def record_widget_disposition(widget : Widget, disposition : Symbol) : Nil
     end
 
-    # Invariant (h2): a capture is only sound where the buffer beneath it holds something. Covering
-    # the buffer is conditional (an ancestor can be culled, dropped or return early) while capturing
-    # was not, so a widget could memorize an empty band and then restore that emptiness over its
-    # parent's content forever after.
-    #
-    # "Covered" is the honest word, and it is wider than "painted": the layer BUFFER holds this
-    # widget's pixels either because it painted this pass (:rendered/:blitted) or because the
-    # per-slot check verified they are still there (:skipped). Only an absent widget — one that
-    # never reached a paint point — leaves nothing beneath. A counter per layer pass plus a stamp
-    # per widget, so the test costs one comparison and allocates nothing on the render path.
-    class_property pass_id : UInt64 = 0
-
-    def self.mark_covered(widget : Widget) : Nil
-      widget.last_covered_pass = @@pass_id
+    # Marks every active layer of `root` for a pass - after a rebuild + layout (layer.widgets freshly repopulated):
+    # each pass compares every widget with its record, so an unchanged layer repaints nothing. Once per rebuild,
+    # never on a plain frame (the renderer gates the call on the one-shot rebuild flag + did_layout).
+    def mark_active_layers(root : Widget) : Nil
+      Layer.active_layers(root).each(&.mark_needs_render)
     end
 
-    def self.pass_covered?(widget : Widget) : Bool
-      widget.last_covered_pass == @@pass_id
-    end
-
-    # Execute primitive on widget's own backend (no coordinate offset needed)
-    # Primitives are in widget-local coordinates (0,0 origin)
-    # Widget backend also uses 0,0 origin, so no translation needed
-    private def execute_primitive_on_widget_backend(primitive : DrawPrimitive, backend : RenderBackend)
-      case primitive
-      when FillRect
-        backend.fill_rect(primitive.bounds, primitive.color)
-      when DrawRect
-        backend.draw_rect(primitive.bounds, primitive.color, primitive.width)
-      when DrawLine
-        backend.draw_line(primitive.from.x, primitive.from.y, primitive.to.x, primitive.to.y, primitive.color, primitive.width)
-      when DrawText
-        backend.draw_text(primitive.text, primitive.position, primitive.color, primitive.size)
-      when PushClip
-        backend.push_clip(primitive.rect)
-      when PopClip
-        backend.pop_clip
-      when DrawCircle
-        backend.draw_circle(primitive.center.x, primitive.center.y, primitive.radius, primitive.color, primitive.fill)
-      when FillTriangle
-        backend.fill_triangle(primitive.p1, primitive.p2, primitive.p3, primitive.color)
-      when DrawImage
-        backend.draw_image(primitive.source, primitive.bounds, primitive.color)
-      end
-    end
-
-    # Render foreground primitives for DecoratedContainer widgets
-    # These render directly to layer backend, on top of all children
-    private def render_foreground_primitives(widget : Widget, backend : RenderBackend,
-                                             layer_offset_x : Float64, layer_offset_y : Float64,
-                                             layer : Layer)
-      # Get foreground primitives from widget
-      prims = widget.foreground_primitives
-      return if prims.empty?
-
-      # Where the widget is painted IN THE BUFFER — the same rule the widget's own primitives use, because this
-      # pass draws onto the same buffer: paint_span (its origin and device span, scaled below a fitted), minus
-      # `buffer_origin`. A viewport_cache buffer holds content space shifted by `buffer_origin` (the composite undoes
-      # it with `scroll_offset - buffer_origin`); omitting that term drew every foreground at the position the
-      # content had when the origin was zero — the Configurator's reference arrows left behind by a scrolled Config
-      # tab. `buffer_origin` is zero off that path (its single production writer is `recenter_origin!`), so one
-      # formula serves both.
-      widget_abs = widget.absolute_bounds
-      layer_local_x, span_w = paint_span(layer, layer_offset_x, widget_abs.x, widget_abs.width)
-      layer_local_y, span_h = paint_span(layer, layer_offset_y, widget_abs.y, widget_abs.height)
-      layer_local_x -= layer.buffer_origin.x.to_i # snap-exempt: whole-by-construction (writer-guarded)
-      layer_local_y -= layer.buffer_origin.y.to_i # snap-exempt: whole-by-construction (writer-guarded)
-      prims = DrawPrimitive.scaled_primitives(prims, layer.render_scale, span_w, span_h)
-      check_fill_coverage(widget, prims, span_w, span_h)
-
-      # Execute primitives with offset (primitives are widget-local, layer expects layer-local)
-      prims.each do |primitive|
-        execute_primitive_with_offset(primitive, backend, layer_local_x.to_f64, layer_local_y.to_f64)
-      end
-    end
-
-    # Execute a primitive on backend with coordinate offset
-    # Used for foreground primitives that need to be positioned on layer
-    private def execute_primitive_with_offset(primitive : DrawPrimitive, backend : RenderBackend,
-                                              offset_x : Float64, offset_y : Float64)
-      case primitive
-      when FillRect
-        offset_bounds = Rect.new(
-          primitive.bounds.x + offset_x,
-          primitive.bounds.y + offset_y,
-          primitive.bounds.width,
-          primitive.bounds.height
-        )
-        backend.fill_rect(offset_bounds, primitive.color)
-      when DrawRect
-        offset_bounds = Rect.new(
-          primitive.bounds.x + offset_x,
-          primitive.bounds.y + offset_y,
-          primitive.bounds.width,
-          primitive.bounds.height
-        )
-        backend.draw_rect(offset_bounds, primitive.color, primitive.width)
-      when DrawLine
-        backend.draw_line(
-          primitive.from.x + offset_x, primitive.from.y + offset_y,
-          primitive.to.x + offset_x, primitive.to.y + offset_y,
-          primitive.color, primitive.width
-        )
-      when DrawText
-        offset_pos = Vec2.new(primitive.position.x + offset_x, primitive.position.y + offset_y)
-        backend.draw_text(primitive.text, offset_pos, primitive.color, primitive.size)
-      when DrawCircle
-        backend.draw_circle(
-          primitive.center.x + offset_x, primitive.center.y + offset_y,
-          primitive.radius, primitive.color, primitive.fill
-        )
-      when FillTriangle
-        offset_p1 = Vec2.new(primitive.p1.x + offset_x, primitive.p1.y + offset_y)
-        offset_p2 = Vec2.new(primitive.p2.x + offset_x, primitive.p2.y + offset_y)
-        offset_p3 = Vec2.new(primitive.p3.x + offset_x, primitive.p3.y + offset_y)
-        backend.fill_triangle(offset_p1, offset_p2, offset_p3, primitive.color)
-      when PushClip
-        offset_rect = Rect.new(
-          primitive.rect.x + offset_x,
-          primitive.rect.y + offset_y,
-          primitive.rect.width,
-          primitive.rect.height
-        )
-        backend.push_clip(offset_rect)
-      when PopClip
-        backend.pop_clip
-      when DrawImage
-        offset_bounds = Rect.new(
-          primitive.bounds.x + offset_x,
-          primitive.bounds.y + offset_y,
-          primitive.bounds.width,
-          primitive.bounds.height
-        )
-        backend.draw_image(primitive.source, offset_bounds, primitive.color)
-      end
-    end
-
-    # Cheap-rebuild staleness: after a rebuild + layout (layer.widgets freshly repopulated), decide per
-    # CHROME layer whether its rendered content actually changed. Unchanged ⇒ leave it Clean so the
-    # carried buffer survives (the whole point); changed / never-captured / image-bearing ⇒
-    # mark_needs_clear_and_render (full clear → no ghost). O(chrome widgets) once per rebuild, never on a
-    # plain frame (renderer gates the call on the one-shot rebuild flag + did_layout). Skips overlay
-    # (self-refreshing, skip_rebuild_clear) and viewport_cache (self-gating via viewport_body_stale?) layers.
-    def assess_rebuild_staleness(root : Widget) : Nil
-      Layer.active_layers(root).each do |layer|
-        next if layer.skip_rebuild_clear || layer.viewport_cache
-        widgets = collect_layer_content(layer)
-        sig, has_image = build_widget_signature(widgets)
-        stored = layer.rendered_content_signature
-        # Full-clear (milestone-1, always safe) when the buffer can't be trusted or the change is
-        # STRUCTURAL: never captured (nil); image (ImageSource#== is reference-ish); the layer bg changed
-        # since capture (guard C — every leaf's memorized background is now stale); or the widget set /
-        # bounds moved (guard B — collect list length / path_id / absolute_bounds differ).
-        if stored.nil? || has_image || layer.signature_has_image ||
-           layer.background_color != layer.signature_background_color ||
-           structural_change?(sig, stored)
-          layer.mark_needs_clear_and_render
-          next
-        end
-        # Same widget set + same bounds + same bg: only some widgets' PRIMITIVES differ. Re-render ONLY
-        # those — the reactive-hover path: the reconciled widget carries its background_backend, restores
-        # it, and its whole (copy-replace) tile overwrites its rect, so a same-bounds content change never
-        # ghosts. This is the intra-layer selective win (O(changed leaves), not O(layer widgets)).
-        changed = [] of Widget
-        widgets.each_with_index { |w, i| changed << w if sig[i][2] != stored[i][2] }
-        next if changed.empty? # nothing changed → keep the carried buffer (skip)
-        # Guard A: a changed widget with same-layer descendants can't go selective — its opaque full-rect
-        # blit would erase the descendants, and their memorized backgrounds hold the OLD parent content.
-        if changed.any? { |w| has_collected_descendant?(w, widgets) }
-          layer.mark_needs_clear_and_render
-          next
-        end
-        changed.each(&.mark_needs_render)
-        # A selective render is not full_render → render_layer won't re-capture the signature. Record what
-        # the buffer will hold this frame (unchanged siblings + the re-rendered changed widgets = sig) - with the
-        # layer bg and the image flag, which the selective refresh deliberately leaves alone; the refresh then
-        # re-writes the changed widgets' entries with what they painted (the same values).
-        layer.rendered_content_signature = sig
-        layer.signature_has_image = has_image
-        layer.signature_background_color = layer.background_color
-      end
-    end
-
-    # Structural change between two layer signatures: a different widget SET (add/remove/reorder → different
-    # length or path_ids) or any widget whose BOUNDS (position+size) moved (guard B). Content-only diffs
-    # (same set + same bounds, different primitives) are NOT structural → candidates for selective render.
-    private def structural_change?(sig : Array(Tuple(String, Rect, Array(DrawPrimitive))), stored : Array(Tuple(String, Rect, Array(DrawPrimitive)))) : Bool
-      return true if sig.size != stored.size
-      sig.each_with_index do |entry, i|
-        s = stored[i]
-        return true if entry[0] != s[0] || entry[1] != s[1]
-      end
-      false
-    end
-
-    # Guard A: does `w` have a proper descendant among the layer's collected widgets? Such a widget can't
-    # be re-rendered selectively. O(collected · depth), once per rebuild (not a per-frame path).
-    private def has_collected_descendant?(w : Widget, widgets : Array(Widget)) : Bool
-      widgets.any? { |o| !o.same?(w) && descendant_of?(o, w) }
-    end
-
-    private def descendant_of?(w : Widget, ancestor : Widget) : Bool
-      p = w.parent
-      while p
-        return true if p.same?(ancestor)
-        p = p.parent
-      end
-      false
-    end
-
-    # The value-signature of a set of collected widgets: {path_id, absolute_bounds, primitives} each, in
-    # order. path_id + list length catch add/remove/reorder; absolute_bounds catches a move; primitives
-    # catch a content change. ALIASES get_primitives (the cached array, never a fresh to_primitives — no
-    # per-rebuild allocation churn). Returns the signature + whether any primitive is a DrawImage.
-    private def build_widget_signature(widgets : Array(Widget)) : Tuple(Array(Tuple(String, Rect, Array(DrawPrimitive))), Bool)
-      has_image = false
-      sig = widgets.map do |w|
-        prims = w.get_primitives(w.bounds)
-        has_image ||= prims.any?(DrawImage)
-        {w.path_id, w.absolute_bounds, prims}
-      end
-      {sig, has_image}
-    end
-
-    # A selective render keeps a chrome layer's stored signature describing its buffer: each re-rendered widget's
-    # entry takes the primitives it painted. Left stale, the next rebuild compares against pixels that are gone -
-    # one needless re-render per rebuild while a widget flashes, or a GHOST: a widget changed and painted live,
-    # then rebuilt as it was, matches the stale entry, is skipped, and the screen keeps the live change (a hover
-    # left in the frame of a rebuild stayed lit). `rendered` is an ordered subsequence of `walk` (the dirty filter
-    # keeps walk order), so one two-pointer pass finds each entry. The signature is DROPPED (nil: the next rebuild
-    # full-clears) where an entry can't be trusted: a widget that moved (its old pixels stay behind), or one with
-    # same-layer children (its tile covered them; the walk is parent-first and recurses only through collected
-    # widgets, so a collected child follows it directly). A walk that no longer lines up with the signature was
-    # never seen (fast suite + cv-coherency), so it is asserted under -Dverify_bounds; release drops it, and its
-    # path_id is not built per frame (a misaligned entry would still differ at assess's structural_change?).
-    # Never touched: signature_background_color (guard C must still see a bg change); signature_has_image only
-    # ever turns true. A CachePolicy::Never widget regenerates here; it re-renders every frame anyway.
-    private def refresh_rendered_signature(layer : Layer, walk : Array(Widget), rendered : Array(Widget)) : Nil
-      return if rendered.empty?
-      return unless stored = layer.rendered_content_signature
-      return misaligned_signature(layer, "#{walk.size} widgets walked, #{stored.size} stored") if stored.size != walk.size
-      next_rendered = 0
-      walk.each_with_index do |widget, i|
-        break if next_rendered == rendered.size
-        next unless widget.same?(rendered[next_rendered])
-        next_rendered += 1
-        {% if flag?(:verify_bounds) %}
-          if stored[i][0] != widget.path_id
-            return misaligned_signature(layer, "entry #{i} is #{stored[i][0]}, the walk has #{widget.path_id}")
-          end
-        {% end %}
-        bounds = widget.absolute_bounds
-        if stored[i][1] != bounds || walk[i + 1]?.try(&.parent.same?(widget))
-          layer.rendered_content_signature = nil
-          return
-        end
-        primitives = widget.get_primitives(widget.bounds)
-        stored[i] = {stored[i][0], bounds, primitives}
-        layer.signature_has_image = true if primitives.any?(DrawImage)
-      end
-    end
-
-    private def misaligned_signature(layer : Layer, what : String) : Nil
-      {% if flag?(:verify_bounds) %}
-        raise "layer #{layer.id}: its content signature no longer lines up with its widgets (#{what})"
-      {% end %}
-      layer.rendered_content_signature = nil
-    end
-
-    # Collect the widgets a chrome (non-viewport_cache) layer renders — the SAME basis as
-    # collect_widgets_to_render(layer, nil) uses, so the capture-side (render_layer) and
-    # assess-side signatures are built over identical sets and can't drift into a false-equal ghost.
-    private def collect_layer_content(layer : Layer) : Array(Widget)
-      result = [] of Widget
-      layer.widgets.each { |w| collect_all_widgets_recursive(w, result, layer) }
-      result
-    end
-
-    # Collect all widgets recursively from a widget tree (for full render)
+    # The cache validator's walk (render_layer_immediate): every widget of `target_layer` below `widget`, parent-first.
     # IMPORTANT: Stop recursion at layer boundaries - children of widgets with their own layer
     # should be rendered by that layer, not the parent layer
     # target_layer: the layer we're collecting widgets for (to detect layer boundaries)
+    # SILENT: it judges geometry as the frame does but notes nothing, or what it validates would differ from production.
     private def collect_all_widgets_recursive(widget : Widget, result : Array(Widget), target_layer : Layer)
-      LayerRenderer.collect_widgets_visits += 1 # perf-audit: bump once per node visited
-      # Skip zero-size widgets and all their descendants.
-      # When a parent collapses (e.g., TreeNode), it zeros children bounds,
-      # but grandchildren retain old bounds from previous layout.
-      # Without this check, grandchildren render as "ghost" content at stale positions.
-      return if widget.bounds.width <= 0.0 || widget.bounds.height <= 0.0
+      # Skip widgets whose bounds cannot be painted - an empty size (a collapsed parent leaves grandchildren with
+      # stale bounds: "ghost" content), or BAD geometry: a NaN or infinite size or origin, or one beyond
+      # MAX_PAINT_COORD - and all their descendants. Judged on the RELATIVE rect: a widget valid here can still lie
+      # out of range absolutely, which the paint path judges.
+      return unless widget.bounds.paintable?
       return if stands_on_foreign_layer?(widget, target_layer)
 
       result << widget
-      {% if flag?(:DEBUG_COLLECT) %}
-        puts "  [COLLECT] #{widget.class.name.split("::").last}##{widget.path_id} to layer '#{target_layer.id}'"
-      {% end %}
 
       # Painted here on a layer it owns besides its own (a ScrollView's scrollbars): its children belong to
       # its own layer, not this one
-      if widget.responds_to?(:layer)
-        if widget_layer = widget.layer
-          if widget_layer != target_layer
-            {% if flag?(:DEBUG_COLLECT) %}
-              puts "    [STOP] widget has own layer '#{widget_layer.id}', not recursing children"
-            {% end %}
-            return # Widget has its own layer, children belong there
-          end
+      if widget_layer = widget.layer
+        if widget_layer != target_layer
+          return # Widget has its own layer, children belong there
         end
       end
 
       widget.children.each do |child|
         # Stop at layer boundary: if child has its own layer, don't recurse into its children
         # Layer-owning widgets handle their own rendering - don't add to parent's collection
-        if child.responds_to?(:layer) && child.layer
+        if child.layer
           # Don't add layer-owning widget to parent layer
           # Don't recurse into children - they belong to the child's layer
         else
           collect_all_widgets_recursive(child, result, target_layer)
         end
-      end
-    end
-
-    # On a GROW of a materialized (non-viewport_cache) layer within its over-allocated
-    # backend, scissored-clear the newly-exposed strip(s) to the CURRENT background_color so stale margin
-    # pixels (e.g. after a reactive theme recolor, or a shrink-then-grow) don't show through. The
-    # cache-HIT region is clipped from cache unchanged — O(1) in content size.
-    #
-    # We deliberately do NOT walk the widget tree to re-mark "exposed" content: under the floor
-    # model the panel floors at its content's min-intrinsic size, so a grow only ever uncovers MARGIN —
-    # there is no clipped content to re-expose (content that should shrink+scroll lives in a ScrollView,
-    # which self-handles via viewport_cache). The original marking walk (collect_all_widgets_recursive
-    # + the UNCACHED, O(depth) absolute_bounds over EVERY widget, every grow-frame) was therefore pure
-    # waste under the floor and the cause of an ~80%-CPU live-resize regression that was invisible to the
-    # measure/mark counters. Pinned O(1) by grow_resize_perf_spec.
-    private def repaint_exposed_on_grow(layer : Layer)
-      last = layer.last_rendered_bounds
-      return unless last
-      return unless backend = layer.backend
-      size = layer.size
-      bg = layer.background_color
-      if size.width > last.width
-        backend.fill_rect(Rect.new(last.width, 0.0, size.width - last.width, size.height), bg)
-      end
-      if size.height > last.height
-        backend.fill_rect(Rect.new(0.0, last.height, size.width, size.height - last.height), bg)
       end
     end
 
@@ -2333,140 +1468,437 @@ module CrymbleUI
       true
     end
 
-    # Collect VISIBLE widgets recursively for viewport_cache layers
-    # OPTIMIZATION: Early-exit when widget is completely outside viewport
-    # This reduces iteration from O(total) to O(visible) for large scroll content
-    private def collect_visible_widgets_recursive(widget : Widget, result : Array(Widget), target_layer : Layer, viewport : Rect)
-      # Get widget bounds in absolute coordinates
-      widget_bounds = widget.absolute_bounds
+    # ===== Damage repaint (RENDERING_LAWS, "A layer repaints damage") =====
+    # Every layer repaints damage. A pass walks the layer once, recording each painting widget with the part of it its
+    # ancestors show; it damages where that record and the last one differ (or the whole layer when the buffer cannot
+    # be trusted), clears each damage rect and repaints the recorded widgets meeting it, parent-first, from their
+    # cached primitives, each within what it shows - a child never paints outside its parent. A scrolling content
+    # layer (a ScrollView's, a VirtualMatrix's) does this in its buffer (damage_buffer); a sticky band, whose widgets
+    # hold the scroll in their bounds, slides its pixels with the scroll they are painted at (slide).
+    DAMAGE_RECTS_MAX = 16 # past this (or half the layer), the damage is their bounding rect: one pass, not dozens
 
-      # Early exit: if widget is completely outside viewport, skip it AND all children
-      # This is the key optimization - we don't recurse into off-screen subtrees.
-      # EXCEPTION: an explicitly-dirtied widget must still be collected even when it
-      # has scrolled just out of the viewport (but is within the cache buffer). A full
-      # render would otherwise cull it, leaving it unpainted while the post-frame
-      # clear_render_state marks it Clean — stranding a stale cached texture that the
-      # fast path then blits when it scrolls back in. This is the general form of the
-      # QuickEntry Tab-wraparound ghost. dirty_widgets is normally empty during
-      # a full render, so this adds no work in the common case.
-      unless viewport_intersects?(viewport, widget_bounds) || target_layer.dirty_widgets.includes?(widget)
+    private def render_damage(layer : Layer, backend : RenderBackend) : Nil
+      whole, shift, record, strips = damage_buffer(layer, backend, layer.damage_record)
+      extent = whole.size
+      origin = layer.content_rect # once: it walks the owner's chain
+      scroll = layer.owner_widget.try(&.painted_scroll_for(layer)) || {0, 0}
+      entries = layer.spare_damage_entries.clear
+      places = layer.spare_damage_places.clear
+      # The sibling no-overlap check: raised on a layer's first render (no record yet), and under -Dverify_bounds warned
+      # on every pass after it in which a widget the walk visits - painting or not - stands elsewhere, is resized or
+      # is new against the pass before (laid_out_anew?): what a re-layout does. An overlap is a layout defect whatever
+      # the render model (this repaint draws one right - parent-first, siblings in order). Over every widget the walk
+      # visits.
+      visited = record.nil? || {{ flag?(:verify_bounds) }} ? [] of Widget : nil
+      record_damage_entries(layer, origin, shift, whole, entries, places, visited)
+      if seen = visited
+        {% if flag?(:verify_bounds) %}
+          moved = laid_out_anew?(layer, seen)
+          record ? (warn_sibling_overlaps(seen) if moved) : validate_sibling_bounds(seen)
+        {% else %}
+          validate_sibling_bounds(seen)
+        {% end %}
+      end
+      if record && record.scroll != scroll && record_trusted?(record, layer, backend)
+        record, strips = slide(record, layer, backend, scroll)
+      end
+      damage = if record.nil? || !record_trusted?(record, layer, backend)
+                 [whole]
+               else
+                 damage_between(record, entries, extent).concat(strips)
+               end
+      layer.needs_clear = false # whole-layer damage is what a requested clear means here
+      merged = merge_damage(damage, whole)
+      Measuring.only do # what only a measuring build reads: the scorecard's damage plant, a spec's whole repaints
+        if merged.size == 1 && merged[0] == whole
+          LayerRenderer::Counters.whole_damage_passes &+= 1
+        else
+          LayerRenderer::Counters.layer_turns_not_whole &+= 1
+        end
+      end
+      merged.each do |rect|
+        backend.clear_region(rect, layer.background_color)
+        paint_damage(entries, rect, layer, backend)
+      end
+      layer.damage_record = Layer::DamageRecord.new(backend, layer.background_color, extent, entries, places, scroll)
+      if record # its containers are free now: the next pass fills them
+        layer.spare_damage_entries = record.entries
+        layer.spare_damage_places = record.places
+      else
+        layer.spare_damage_entries = [] of Layer::DamageEntry
+        layer.spare_damage_places = {} of UInt64 => Int32
+      end
+      backend.display
+      {% if flag?(:cache_validation) %}
+        if CacheValidation.enabled?(:immediate_mode)
+          validate_immediate_mode(layer, backend, origin.x, origin.y)
+        end
+      {% end %}
+      layer.clear_render_state
+    end
+
+    {% if flag?(:verify_bounds) %}
+      # Whether a widget of `seen` stands elsewhere, is resized or is new against the walk before on `layer`; the walk
+      # is remembered for the next pass (by identity: bounds only, no widget is kept)
+      private def laid_out_anew?(layer : Layer, seen : Array(Widget)) : Bool
+        before = layer.walked_bounds
+        now = Hash(UInt64, Rect).new(initial_capacity: seen.size)
+        seen.each { |widget| now[widget.object_id] = widget.bounds }
+        layer.walked_bounds = now
+        now.any? { |id, bounds| before[id]? != bounds }
+      end
+    {% end %}
+
+    # Whether the buffer is what `record` describes: the same surface and background, and no clear requested
+    private def record_trusted?(record : Layer::DamageRecord, layer : Layer, backend : RenderBackend) : Bool
+      record.backend.same?(backend) && record.background == layer.background_color && !layer.needs_clear
+    end
+
+    # What a pass paints into, and the record it diffs against: {whole, shift, record, strips}. On most layers the
+    # buffer is the layer (whole), its pixels the layer's (shift 0), the record as it is, no strips. A viewport_cache
+    # layer's buffer is bigger than its viewport and holds content space from buffer_origin on: whole is the buffer,
+    # and shift is buffer_origin as whole pixels, subtracted from each span AFTER paint_span (as the foreground pass
+    # and the validator do - folded into the float origin it would round differently). Its origin is settled here,
+    # before the walk: a buffer the record does not describe gets a fresh origin and is whole damage;
+    # a viewport that left the buffer RECENTERS it - by a move of at least the buffer nothing survives (no record:
+    # whole damage), else the buffer's pixels MOVE (copy_within) by the origin's change, the record moves with them,
+    # and the strips the move uncovered are damage. A line resize's shift (Layer#resize_shift, a grid's) is consumed
+    # here on every exit: on a trusted record with neither a reset nor a recenter this frame it MOVES the buffer past
+    # the line (resize_move); otherwise it is dropped and the diff repaints the cells that moved.
+    private def damage_buffer(layer : Layer, backend : RenderBackend,
+                              record : Layer::DamageRecord?) : {Rect, {Int32, Int32}, Layer::DamageRecord?, Array(Rect)}
+      resize = layer.resize_shift
+      layer.resize_shift = nil
+      unless layer.viewport_cache
+        extent = layer.size
+        return {Rect.new(0.0, 0.0, extent.width, extent.height), {0, 0}, record, NO_RECTS}
+      end
+      width, height = backend.width, backend.height
+      whole = Rect.new(0.0, 0.0, width.to_f64, height.to_f64)
+      strips = NO_RECTS
+      if record.nil? || !record_trusted?(record, layer, backend)
+        layer.recenter_origin!(width, height)
+      elsif !layer.viewport_fits_buffer?(width, height)
+        was = layer.buffer_origin
+        now = layer.recenter_origin!(width, height)
+        dx = PixelSnap.whole(was.x - now.x, "recenter dx") # buffer origins are whole (recenter_origin!)
+        dy = PixelSnap.whole(was.y - now.y, "recenter dy")
+        if dx.abs >= width || dy.abs >= height
+          LayerRenderer::FrameCounters.frame_full_recenter_count &+= 1
+          record = nil
+        else
+          LayerRenderer::FrameCounters.frame_blit_shift_count &+= 1
+          backend.copy_within(whole, dx, dy)
+          record = translate_record(record, dx, dy, whole) { true }
+          strips = cut_away(whole, Rect.new(dx.to_f64, dy.to_f64, whole.width, whole.height))
+        end
+      elsif resize
+        strips = resize_move(record, backend, resize, PixelSnap.whole(layer.buffer_origin.x, "buffer_origin.x"),
+          PixelSnap.whole(layer.buffer_origin.y, "buffer_origin.y"), whole)
+      end
+      origin = layer.buffer_origin
+      {whole, {PixelSnap.whole(origin.x, "buffer_origin.x"), PixelSnap.whole(origin.y, "buffer_origin.y")}, record, strips}
+    end
+
+    # A line resize on a trusted buffer: the part of the buffer past the line's OLD trailing edge moves by the delta
+    # (copy_within), the record's entries that start there move with it (translate_record, restricted to them), and
+    # the line (across the buffer, to the farther of its two trailing edges) and the strip the move uncovered are
+    # damage - one rect each, which the line's per-cell diff rects merge into. Returns them; none when nothing past
+    # the line is in the buffer (the diff repaints the line).
+    private def resize_move(record : Layer::DamageRecord, backend : RenderBackend, shift : ResizeShift,
+                            ox : Int32, oy : Int32, whole : Rect) : Array(Rect)
+      horizontal = shift.axis.horizontal?
+      delta = shift.delta_px
+      extent = horizontal ? backend.width : backend.height
+      origin = horizontal ? ox : oy
+      line = shift.boundary_local_px - origin - delta # the old trailing edge, in the buffer
+      return NO_RECTS if delta == 0 || line >= extent
+      from = Math.max(line, 0) # what the buffer holds past the line (an entry past it may start left of the buffer)
+      lead = shift.line_px - origin
+      reach = Math.max(line, line + delta) - lead # the line, to the farther trailing edge
+      block = horizontal ? Rect.new(from.to_f64, 0.0, (extent - from).to_f64, whole.height) : Rect.new(0.0, from.to_f64, whole.width, (extent - from).to_f64)
+      dx, dy = horizontal ? {delta, 0} : {0, delta}
+      backend.copy_within(block, dx, dy)
+      translate_record(record, dx, dy, whole) { |entry| (horizontal ? entry.span.x : entry.span.y) >= line }
+      moved = Rect.new(block.x + dx, block.y + dy, block.width, block.height)
+      resized = horizontal ? Rect.new(lead.to_f64, 0.0, reach.to_f64, whole.height) : Rect.new(0.0, lead.to_f64, whole.width, reach.to_f64)
+      cut_away(block, moved).push(resized).compact_map { |rect| overlap(rect, whole) }
+    end
+
+    NO_RECTS = [] of Rect # no strips: shared, never mutated
+
+    # The SLIDE of a layer whose widgets are painted at a scroll (a grid's sticky band - Widget#painted_scroll_for):
+    # on a trusted record painted at another scroll, the buffer's pixels move by the change - the difference of the
+    # two painted scrolls, whole pixels like every span placed at them, so a widget that only rode the scroll lands
+    # on its entry - over ONE rect, the layer covered to whole pixels (a fractional band's partial far column moves,
+    # and its strip is repainted, like the rest). The record moves with the pixels (translate_record); the strips the
+    # move uncovered are damage, and the diff finds whatever did more than ride (entered, left, resized, clamped). A
+    # slide of at least the layer keeps nothing: no record, whole damage. Never on a viewport_cache layer (its
+    # recenter moves its buffer, damage_buffer), so the two moves cannot stack. {record, strips}
+    private def slide(record : Layer::DamageRecord, layer : Layer, backend : RenderBackend,
+                      scroll : {Int32, Int32}) : {Layer::DamageRecord?, Array(Rect)}
+      assert(!layer.viewport_cache, "viewport_cache layer #{layer.id} slides - its recenter moves its buffer")
+      dx = record.scroll[0] - scroll[0] # the widgets move against the scroll
+      dy = record.scroll[1] - scroll[1]
+      band = Rect.new(0.0, 0.0, PixelSnap.cover(layer.size.width).to_f64, PixelSnap.cover(layer.size.height).to_f64)
+      return {nil, NO_RECTS} if dx.abs >= band.width || dy.abs >= band.height
+      backend.copy_within(band, dx, dy)
+      {translate_record(record, dx, dy, band) { true }, cut_away(band, Rect.new(dx.to_f64, dy.to_f64, band.width, band.height))}
+    end
+
+    # `record` after its buffer's pixels moved by (dx, dy): every span and shown rect moved with them, each shown cut
+    # to the buffer (what moved past its edge is gone) - of the entries the block picks: all of them on a recenter,
+    # those past the line on a resize. In place - the record's containers are the next pass's spare ones, which so
+    # take the moved entries.
+    private def translate_record(record : Layer::DamageRecord, dx : Int32, dy : Int32, whole : Rect,
+                                 & : Layer::DamageEntry -> Bool) : Layer::DamageRecord
+      record.entries.map! do |entry|
+        next entry unless yield entry
+        shown = Rect.new(entry.shown.x + dx, entry.shown.y + dy, entry.shown.width, entry.shown.height)
+        entry.copy_with(span: Rect.new(entry.span.x + dx, entry.span.y + dy, entry.span.width, entry.span.height),
+          shown: overlap(shown, whole) || Rect.new(shown.x, shown.y, 0.0, 0.0))
+      end
+      record
+    end
+
+    # Every painting widget the layer holds now (own primitives, or a foreground) that shows, parent-first, each with its
+    # place in the layer's tree, so a rebuild's new instance meets the one it replaced. One walk with the render walk's
+    # gate and stops; below the top-level widgets, each window rect and the clip its ancestors give (Widget#clip_in)
+    # are carried down, not walked up for.
+    private def record_damage_entries(layer : Layer, origin : Rect, shift : {Int32, Int32}, whole : Rect,
+                                      entries : Array(Layer::DamageEntry), places : Hash(UInt64, Int32),
+                                      visited : Array(Widget)?) : Nil
+      layer.widgets.each_with_index do |top, i|
+        up = top.parent
+        up_abs = up.try(&.absolute_bounds) || Rect.zero
+        # the owner's own clip is the compositor's (Widget#layer_clip): under it, a widget may use the whole buffer -
+        # and so may the owner itself where it paints on its own layer (a Popup, MenuBar, StatusBar lists itself)
+        owner = layer.owner_widget
+        given = up && !up.same?(owner) && !top.same?(owner) ? up.clip_in(top, up_abs) : nil
+        key = owner ? owner.damage_key(top, i) : (i + 1).to_u64 # the pairing key: the owner's (Widget#damage_key)
+        LayerRenderer.damage_key_probe.try(&.call(layer, top, key)) # instrumentation: which key each top-level widget got
+        collect_damage_entries(top, key, given, up_abs.position, whole, origin, shift, layer, entries, places,
+          visited)
+      end
+    end
+
+    # `given`: the rect its parent shows it within (the parent's clip_in - nil: no limit, or the parent is the owner);
+    # `around`: where the parent is shown
+    private def collect_damage_entries(widget : Widget, place : UInt64, given : Rect?, parent_abs : Vec2, around : Rect,
+                                       origin : Rect, shift : {Int32, Int32}, layer : Layer,
+                                       entries : Array(Layer::DamageEntry), places : Hash(UInt64, Int32),
+                                       visited : Array(Widget)?) : Nil
+      LayerRenderer::FrameCounters.frame_damage_diff_visits &+= 1
+      return if stands_on_foreign_layer?(widget, layer) || widget.skip_render?
+      abs = Rect.new(widget.bounds.position + parent_abs, widget.bounds.size)
+      # The ABSOLUTE gate (GRACEFUL_DEGRADATION), per widget: one that cannot be
+      # painted is skipped and reported, and its descendants each judged in turn; a run ends where a widget is
+      # paintable again. A skipped widget is no sibling the overlap check compares (a rect it cannot paint
+      # overlaps nothing).
+      unless widget_paintable?(widget, abs, "damage walk")
+        judge_damage_subtree(widget, abs, layer)
         return
       end
-      return if stands_on_foreign_layer?(widget, target_layer)
-
-      result << widget
-
-      # Painted here on a layer it owns besides its own (a ScrollView's scrollbars): its children belong to
-      # its own layer, not this one
-      if widget.responds_to?(:layer)
-        if widget_layer = widget.layer
-          if widget_layer != target_layer
-            return # Widget has its own layer, children belong there
-          end
+      visited.try(&.<< widget)
+      clip = around
+      if given
+        clip = overlap(damage_span(given, origin, shift, layer), around) || return # nothing of it, or below it, shows
+      end
+      at = nil
+      if (span = damage_span(abs, origin, shift, layer)) && (shown = overlap(span, clip))
+        primitives = widget.get_primitives(widget.bounds)
+        # asked once (has_foreground? builds it too); none shares Widget::NO_PRIMITIVES, never mutated
+        foreground = widget.foreground_primitives
+        unless primitives.empty? && foreground.empty?
+          at = entries.size
+          places[place] = at
+          entries << Layer::DamageEntry.new(widget, span, shown, widget.primitives_version, primitives, foreground, at, place)
         end
       end
+      unless (own = widget.layer) && !own.same?(layer) # painted here, its children on a layer of its own
+        widget.children.each_with_index do |child, i|
+          next if child.layer
+          collect_damage_entries(child, place &* 0x100000001b3_u64 &+ (i + 1), widget.clip_in(child, abs), abs.position,
+            clip, origin, shift, layer, entries, places, visited)
+        end
+      end
+      entries[at] = entries[at].copy_with(last: entries.size - 1) if at
+    end
 
+    # The descendants of a widget that cannot be painted, each judged (and reported) by the same gate - none of them
+    # paints: they show inside it
+    private def judge_damage_subtree(widget : Widget, abs : Rect, layer : Layer) : Nil
+      return if (own = widget.layer) && !own.same?(layer)
       widget.children.each do |child|
-        # Stop at layer boundary: if child has its own layer, don't recurse into its children
-        # Layer-owning widgets handle their own rendering - don't add to parent's collection
-        if child.responds_to?(:layer) && child.layer
-          # Don't add layer-owning widget to parent layer
-          # Don't recurse into children - they belong to the child's layer
-        else
-          collect_visible_widgets_recursive(child, result, target_layer, viewport)
-        end
+        next if child.layer || stands_on_foreign_layer?(child, layer) || child.skip_render?
+        child_abs = Rect.new(child.bounds.position + abs.position, child.bounds.size)
+        widget_paintable?(child, child_abs, "damage walk")
+        judge_damage_subtree(child, child_abs, layer)
       end
     end
 
-    # Check if viewport intersects with widget bounds
-    # Returns true if any part of the widget is visible in the viewport
-    private def viewport_intersects?(viewport : Rect, bounds : Rect) : Bool
-      # Widget is visible if NOT completely outside viewport
-      # Using same logic as render_single_widget visibility check
-      !(bounds.right <= viewport.left || # completely left of viewport
-        bounds.left >= viewport.right || # completely right of viewport
-        bounds.bottom <= viewport.top || # completely above viewport
-        bounds.top >= viewport.bottom)   # completely below viewport
+    # A widget's span in its buffer's pixels (paint_span, the render's own geometry, minus the buffer's whole-pixel
+    # `shift` - damage_buffer's), nil where it paints nothing
+    private def damage_span(abs : Rect, origin : Rect, shift : {Int32, Int32}, layer : Layer) : Rect?
+      return nil unless abs.paintable?
+      x, w = paint_span(layer, origin.x, abs.x, abs.width.clamp(0.0, MAX_WIDGET_SPAN))
+      y, h = paint_span(layer, origin.y, abs.y, abs.height.clamp(0.0, MAX_WIDGET_SPAN))
+      return nil if w <= 0 || h <= 0
+      Rect.new((x - shift[0]).to_f64, (y - shift[1]).to_f64, w.to_f64, h.to_f64)
     end
 
-    # Collect widgets to render based on render mode (full vs selective)
-    # UNIFIED RENDERING: Always use per-widget textures (NEW path only)
-    # `walk` is the selective frame's walk of the layer; nil on a full render.
-    private def collect_widgets_to_render(layer : Layer, walk : Array(Widget)?) : Array(Widget)
-      # Pull/SlotBuffer: viewport_cache layers ALWAYS visit every visible cell (no dirty_widgets
-      # filtering). The per-slot skip in render_single_widget then decides re-render vs skip by the
-      # {rev, buffer_pos} key — correct-by-construction (a change to any cell can't be missed).
-      if walk.nil? || layer.viewport_cache
-        # Full render: collect widgets recursively from layer.widgets
-        all_widgets = [] of Widget
+    # Where what the buffer holds (the record) and what the widgets draw now differ: a widget that moved or resized
+    # (both shown rects), shows another part of itself (the parts the two shown rects do not share - unless its output
+    # changed too: both), appeared (what it shows) or left (what it showed), one whose
+    # output changed - another foreground (draw_foreground is not cached, so no version follows it), other primitives
+    # (output_changed?: judged by what it draws, the same instance and a rebuild's new one alike), or a CachePolicy::Never
+    # widget, whose output no version follows - and the strips a grow exposed. A pairing by place is only a pairing: an entry that
+    # meets no equal one damages its rect, and each old entry pairs once or counts as left, so a place hash that
+    # collides, or a mismatched pair, costs a repaint, never a stale pixel.
+    private def damage_between(record : Layer::DamageRecord, entries : Array(Layer::DamageEntry),
+                               extent : Size) : Array(Rect)
+      damage = [] of Rect
+      paired = Array(Bool).new(record.entries.size, false)
+      entries.each do |entry|
+        b = record.places[entry.place]?
+        if b.nil? || paired[b]
+          damage << entry.shown
+          next
+        end
+        paired[b] = true
+        before = record.entries[b]
+        if before.span != entry.span
+          damage << before.shown << entry.shown
+        elsif entry.widget.cache_policy == CachePolicy::Never || output_changed?(before, entry)
+          damage << entry.shown
+          damage << before.shown unless before.shown == entry.shown
+        elsif before.shown != entry.shown
+          # the same output on the same span, shown in another part: what both show is right already - only the
+          # parts that differ are damage (a recenter's moved widget at the buffer's edge: the part the move uncovered)
+          damage.concat(cut_away(entry.shown, before.shown)).concat(cut_away(before.shown, entry.shown))
+        end
+      end
+      record.entries.each_with_index { |before, b| damage << before.shown unless paired[b] }
+      if extent.width > record.extent.width
+        damage << Rect.new(record.extent.width, 0.0, extent.width - record.extent.width, extent.height)
+      end
+      if extent.height > record.extent.height
+        damage << Rect.new(0.0, record.extent.height, extent.width, extent.height - record.extent.height)
+      end
+      damage
+    end
 
-        # OPTIMIZATION: For viewport_cache layers, only collect VISIBLE widgets
-        # This reduces iteration from O(total) to O(visible) - huge win for large scroll content
-        # Skip culling when:
-        #   - NeedsLayout: widget bounds may be stale (zero size)
-        #   - buffer_just_cleared: buffer was recentered and needs full repopulation;
-        #     viewport culling would miss widgets in the cache_extent margin.
-        #     render_single_widget's own buffer-bounds check (lines 443-451) still
-        #     skips off-buffer widgets. Actual rendering stays O(appearing) because
-        #     the fast path (line 471) blits cached widget_backends without re-rendering.
-        if layer.viewport_cache && layer.state != WidgetState::NeedsLayout && !layer.buffer_just_cleared
-          # Calculate viewport bounds in content coordinates
-          # Viewport is at scroll_offset, with size layer.bounds.width/height
-          # Pull/SlotBuffer: cull to the BUFFER (viewport + cache_extent), not just the viewport —
-          # the buffer holds a margin of cells, and they must keep their backends (so a cell scrolled
-          # into view already has its cached texture). Bounded by the buffer size.
-          ce = layer.cache_extent
-          origin = layer.content_rect
-          viewport = Rect.new(
-            layer.scroll_offset.x + origin.x - ce, # Buffer left edge in content coords
-            layer.scroll_offset.y + origin.y - ce, # Buffer top edge in content coords
-            origin.width + 2.0 * ce,
-            origin.height + 2.0 * ce
-          )
-          layer.widgets.each do |widget|
-            collect_visible_widgets_recursive(widget, all_widgets, layer, viewport)
-          end
-        else
-          layer.widgets.each do |widget|
-            collect_all_widgets_recursive(widget, all_widgets, layer)
+    # Whether a paired widget draws something else now, judged by WHAT IT DRAWS (its primitives and foreground, by
+    # value): the same instance or a rebuild's new one alike - a version that moved says only that it may (a carried
+    # widget re-bound to a new owner re-derives the same primitives). The same instance at the same version drew
+    # nothing new: no compare. A moved version over the very same array (mutated in place) counts as changed - it
+    # costs a repaint, never a stale pixel. Sound because a primitive's pixels are a function of its value and the
+    # backend (RENDERING_LAWS): a backend-state change drops the record instead.
+    private def output_changed?(before : Layer::DamageEntry, entry : Layer::DamageEntry) : Bool
+      return true if before.foreground != entry.foreground
+      same = before.widget.same?(entry.widget)
+      return false if same && before.version == entry.version
+      return true if before.primitives.same?(entry.primitives)
+      before.primitives != entry.primitives
+    end
+
+    # Disjoint rects covering the damage: two merged where their bounding rect is no larger than both, the rest cut
+    # free of each other (an L of strips stays two pieces, and a widget under both is painted once in each);
+    # past DAMAGE_RECTS_MAX, or once they cover half the layer, their bounding rect
+    private def merge_damage(damage : Array(Rect), whole : Rect) : Array(Rect)
+      merged = cut_damage(damage, whole)
+      merged = [merged.reduce { |a, b| a.union(b) }] if damage_collapses?(merged, whole)
+      merged
+    end
+
+    # past DAMAGE_RECTS_MAX pieces, or once they cover half the layer
+    private def damage_collapses?(merged : Array(Rect), whole : Rect) : Bool
+      merged.size > DAMAGE_RECTS_MAX || merged.sum { |r| area(r) } * 2 > area(whole)
+    end
+
+    private def cut_damage(damage : Array(Rect), whole : Rect) : Array(Rect)
+      joined = [] of Rect
+      damage.each do |rect|
+        next unless r = overlap(rect, whole)
+        while (i = joined.index { |m| area(m.union(r)) <= area(m) + area(r) })
+          r = r.union(joined.delete_at(i))
+        end
+        joined << r
+      end
+      merged = [] of Rect
+      joined.each do |r|
+        pieces = [r]
+        merged.each { |m| pieces = pieces.flat_map { |piece| cut_away(piece, m) } }
+        merged.concat(pieces)
+      end
+      merged
+    end
+
+    # Repaint `rect` from the record, parent-first: each entry meeting it draws its primitives within the part it
+    # shows, and its foreground once its descendants' entries (up to `last`) have drawn. A rect test per entry; only
+    # what meets the rect is drawn (frame_damage_paint_visits).
+    private def paint_damage(entries : Array(Layer::DamageEntry), rect : Rect, layer : Layer,
+                             backend : RenderBackend) : Nil
+      open = [] of {Int32, Bool} # entries whose foreground is still to come, innermost last; whether each drew here
+      entries.each_with_index do |entry, i|
+        while (top = open.last?) && entries[top[0]].last < i
+          close_damage_entry(entries[top[0]], rect, layer, backend)
+          open.pop
+        end
+        drew = false
+        if part = overlap(entry.shown, rect)
+          LayerRenderer::FrameCounters.frame_damage_paint_visits &+= 1
+          unless entry.primitives.empty?
+            draw_damage_primitives(entry.primitives, entry, part, layer, backend)
+            LayerRenderer::FrameCounters.frame_widget_count &+= 1
+            LayerRenderer.painted_widgets << entry.widget
+            record_widget_disposition(entry.widget, :rendered)
+            {% if flag?(:cache_validation) %} LayerRenderer::Counters.cv_repaint_exposures &+= 1 if open.any?(&.[1]) {% end %}
+            drew = true
           end
         end
-
-        all_widgets
-      else
-        # Selective render: only dirty widgets, filtered from the frame's walk so parent-first order is kept (a child
-        # rendered before its parent would capture the wrong, old background).
-        dirty_set = layer.dirty_widgets
-        walk.select { |w| dirty_set.includes?(w) }
+        open << {i, drew}
       end
+      open.reverse_each { |(i, _)| close_damage_entry(entries[i], rect, layer, backend) }
     end
 
-    # Clear a layer's buffer to its background and record that the buffer is clean, so widgets capture a
-    # clean background rather than stale pixels (SFML keeps pre-clear content until display()).
-    private def perform_clear(layer : Layer, backend : RenderBackend) : Nil
-      backend.clear(layer.background_color)
-      layer.buffer_just_cleared = true
-      # viewport_cache: initialise/recenter buffer_origin, or an origin left at zero while scroll_offset
-      # is large composites the wrong viewport. Idempotent, so the second call site is harmless.
-      layer.recenter_origin!(backend.width, backend.height) if layer.viewport_cache
-      {% if flag?(:DEBUG_RENDER) %}
-        puts "  [CLEARED BUFFER to bg=#{layer.background_color}]"
-      {% end %}
+    private def close_damage_entry(entry : Layer::DamageEntry, rect : Rect, layer : Layer, backend : RenderBackend) : Nil
+      return if entry.foreground.empty?
+      part = overlap(entry.shown, rect) || return
+      draw_damage_primitives(entry.foreground, entry, part, layer, backend)
     end
 
-    # Consume a pending buffer-clear request. Returns whether it cleared, so the caller can widen the
-    # render to the whole layer. Called twice per frame — once with the other render-mode decisions, once
-    # after pre_render_flush (see there).
-    private def consume_needs_clear(layer : Layer, backend : RenderBackend) : Bool
-      return false unless layer.needs_clear
-      layer.needs_clear = false
-      perform_clear(layer, backend)
-      true
+    private def draw_damage_primitives(primitives : Array(DrawPrimitive), entry : Layer::DamageEntry, part : Rect,
+                                       layer : Layer, backend : RenderBackend) : Nil
+      span = entry.span
+      scaled = DrawPrimitive.scaled_primitives(primitives, layer.render_scale, span.width.to_i, span.height.to_i)
+      backend.push_clip(part)
+      backend.execute_primitives(scaled, span.x, span.y)
+      backend.pop_clip
+    end
+
+    # What of `a` lies outside `b`: up to four bands (above, below, then left and right of b within a's rows)
+    private def cut_away(a : Rect, b : Rect) : Array(Rect)
+      return [a] unless o = overlap(a, b)
+      [Rect.new(a.x, a.y, a.width, o.y - a.y),
+       Rect.new(a.x, o.bottom, a.width, a.bottom - o.bottom),
+       Rect.new(a.x, o.y, o.x - a.x, o.height),
+       Rect.new(o.right, o.y, a.right - o.right, o.height)].select { |r| r.width > 0 && r.height > 0 }
+    end
+
+    private def area(r : Rect) : Float64
+      r.width * r.height
+    end
+
+    # The part two rects share, nil when it has no area
+    private def overlap(a : Rect?, b : Rect) : Rect?
+      return nil unless a && (r = a.intersection(b))
+      r if r.width > 0 && r.height > 0
     end
 
     # Validate sibling bounds don't overlap (invariant check)
-    # INVARIANT (siblings no-overlap): Sibling widgets (same parent) must not have overlapping bounds
-    # This simplifies per-widget background memorization (no z-ordering conflicts)
+    # INVARIANT (siblings no-overlap): Sibling widgets (same parent) must not have overlapping bounds - a layout
+    # defect whatever the render model: siblings paint in order, so an overlap shows whichever painted last
     #
     # IMPORTANT: Touching is allowed! Graphics use half-open intervals [left, right):
     #   Widget A at x=100, width=51 fills pixels [100, 151) = {100, 101, ..., 150}
@@ -2490,13 +1922,13 @@ module CrymbleUI
     private def warn_sibling_overlaps(widgets : Array(Widget))
       printed = 0
       each_overlapping_sibling_pair(widgets) do |message|
-        Widget.increment_sibling_overlap_warnings
+        Widget::Counters.sibling_overlap_warnings &+= 1
         printed += 1
         if printed <= WARN_OVERLAP_PRINT_CAP
           STDERR.puts "WARNING #{message}"
         elsif printed == WARN_OVERLAP_PRINT_CAP + 1
           STDERR.puts "WARNING (siblings no-overlap): …further overlaps this render suppressed " \
-                      "(see Widget.sibling_overlap_warnings for the total)"
+                      "(see Widget::Counters.sibling_overlap_warnings for the total)"
         end
       end
     end
@@ -2560,340 +1992,5 @@ module CrymbleUI
 
     # Origin computation moved to `Layer#compute_buffer_origin` — the sole writer, always-whole +
     # always-fitting, with the quantization grid preserved. See src/core/layer.cr.
-
-    # Extract a (w×h) region of `backend` anchored at (x, y) into a fresh temp backend.
-    #
-    # The caller owns the returned backend and MUST dispose it. Both the scroll blit-shift and the
-    # column/row resize blit-shift use this to translate a block of cached pixels without re-rendering.
-    #
-    # IMPORTANT: this uses blit() (full-texture draw with a negative offset) NOT blit_region() (partial
-    # texture with texture_rect): SFML's FBO→FBO blit_region applies Y-flip handling (flipped_src_y +
-    # scale(-1) + position offset) that mis-positions large-region copies (7e79842). blit() sidesteps
-    # this because SFML orients full-texture sprites automatically; the negative offset (-x, -y) clips
-    # the source so only the requested region lands in temp.
-    private def extract_backend_region(backend : RenderBackend, x : Int32, y : Int32, w : Int32, h : Int32) : RenderBackend
-      temp = create_widget_backend(w, h)
-      temp.blit(backend, -x, -y)
-      temp.display # Required for SFML: update texture snapshot before reading back
-      temp
-    end
-
-    # Translate a viewport_cache buffer for a column/row resize instead of clearing + re-compositing.
-    # A resize is a PARTITIONED translation: content before the boundary is fixed, the resized line
-    # re-renders, and content after the boundary slides by `delta_px` — with buffer_origin UNCHANGED.
-    # Because scroll and buffer_origin don't move, the single-writer invariant + composite-fit hold for
-    # free; the one hard rule is that this path writes NOTHING to buffer_origin.
-    #
-    # Reuses the same temp-backend region shift as the scroll path (extract_backend_region). Keeps
-    # buffer_just_cleared = false so viewport culling + the per-slot skip stay on: only the resized
-    # line's cells (disposed by the VM) and any newly-appearing edge cells re-render.
-    private def handle_content_resize_shift(layer : Layer, backend : RenderBackend, rs : ResizeShift) : Nil
-      # (resize_shift already nulled by the caller — this consumes it this frame.)
-      buf_w = backend.width
-      buf_h = backend.height
-      delta = rs.delta_px
-      origin = layer.buffer_origin
-      horizontal = rs.axis.horizontal?
-      axis_extent = horizontal ? buf_w : buf_h
-
-      # Convert the NEW boundary (layer-local) to buffer coords via the one reader (buffer_origin). The
-      # buffer still holds the PRE-resize pixels, so the shifted block sits at boundary - delta there
-      # (buffer_origin is unchanged during a resize).
-      new_boundary_buf = rs.boundary_local_px - (horizontal ? origin.x.to_i : origin.y.to_i) # snap-exempt: whole-by-construction (writer-guarded)
-      old_boundary_buf = new_boundary_buf - delta
-
-      # Extract the buffer block PAST the (old) boundary and paint it back shifted by delta. For a widen
-      # (delta > 0) the block slides toward the far edge. The temp backend is mandatory: SFML/TestBackend
-      # cannot self-blit with overlap.
-      src = old_boundary_buf.clamp(0, axis_extent)
-      span = axis_extent - src
-      if span > 0 && delta != 0
-        if horizontal
-          temp = extract_backend_region(backend, src, 0, span, buf_h)
-          backend.blit(temp, src + delta, 0)
-        else
-          temp = extract_backend_region(backend, 0, src, buf_w, span)
-          backend.blit(temp, 0, src + delta)
-        end
-        temp.dispose
-
-        # Clear the strips the shift leaves stale (to the layer bg; the resized line + newly-exposed
-        # cells re-render over their parts). Two sources of stale pixels:
-        #  - the boundary grid gap [new_boundary - gap, new_boundary): the resized line paints only to
-        #    (right - gap) and the shifted block starts at new_boundary, so its trailing gap must be bg;
-        #  - the band the block VACATED: a WIDEN (delta>0) vacates [old_boundary, new_boundary) just
-        #    behind the block (union with the gap → width max(delta, gap)); a SHRINK (delta<0) vacates the
-        #    far edge [axis_extent + delta, axis_extent) it slid away from (newly-exposed cells re-render).
-        if delta > 0
-          clear_axis_strip(backend, horizontal, new_boundary_buf - Math.max(delta, rs.gap_px), new_boundary_buf, buf_w, buf_h, layer.background_color)
-        else
-          clear_axis_strip(backend, horizontal, new_boundary_buf - rs.gap_px, new_boundary_buf, buf_w, buf_h, layer.background_color)
-          clear_axis_strip(backend, horizontal, axis_extent + delta, axis_extent, buf_w, buf_h, layer.background_color)
-        end
-        backend.display # refresh snapshot so re-rendering edge cells capture correct background
-      end
-
-      LayerRenderer.frame_blit_shift_count += 1 # overlap-preserving translate (cheaper than a clear)
-
-      # Slot partition (mirror handle_viewport_cache_scroll's three-way): a cell PAST the boundary whose
-      # OLD pixels were fully inside the copied block [src, axis_extent) was faithfully moved by delta →
-      # shift its slot stamp so it stays skippable. A cell only PARTIALLY in the block (clipped at the far
-      # buffer edge — e.g. a shrink pulls a right-margin cell in from off-buffer) had its pixels NOT fully
-      # copied → dispose so it re-renders fresh. The resized line's cells were already disposed by the VM
-      # (nil backend). Cells before the boundary did not move → untouched. buffer_origin is unchanged, so
-      # a shifted slot needs only the axis translation (contrast scroll, which also moves buffer_origin).
-      # Process ALL cells (texture-backed AND backendless direct cells): the slot is the validity key. A
-      # cell with no stamped slot no-ops (shift_slot/invalidate_slot are nil-safe). Slot keys via
-      # slot_axis — the SAME arithmetic the render stamp uses (was term-wise ties-even rounds, which
-      # diverge from the stamp at fractional coords → mis-classified boundary cells).
-      content_origin = layer.content_rect
-      layer.widgets.each do |widget|
-        wabs = widget.absolute_bounds
-        new_pos = horizontal ? slot_axis(wabs.x, content_origin.x, origin.x) : slot_axis(wabs.y, content_origin.y, origin.y)
-        next if new_pos < new_boundary_buf # before the boundary → not shifted
-        extent = PixelSnap.cover(horizontal ? wabs.width : wabs.height)
-        old_pos = new_pos - delta # the cell was repositioned by shift_bounds; its pixels were at old_pos
-        # Faithful iff the cell's NOW-VISIBLE destination pixels were all sourced from the copied block
-        # [src, axis_extent). A WIDEN slides toward the far edge, so a right-clipped cell's visible part
-        # still comes from copied pixels (old_pos >= src suffices); a SHRINK pulls cells toward the origin,
-        # so a cell whose old footprint ran past the far edge has un-copied pixels and must re-render.
-        if old_pos >= src && (delta > 0 || old_pos + extent <= axis_extent)
-          widget.shift_slot(horizontal ? delta : 0, horizontal ? 0 : delta) # faithfully moved (texture OR direct) → move the slot
-        else
-          # partially clipped at the far buffer edge → pixels not faithfully copied → dispose any texture
-          # and drop the slot so it re-renders fresh.
-          if widget.widget_backend
-            widget.widget_backend = nil
-            widget.background_backend = nil
-            LayerRenderer.frame_boundary_cells_invalidated += 1
-          end
-          widget.invalidate_slot
-        end
-      end
-    end
-
-    # Clear a background strip along one axis of a viewport_cache buffer: [from, to) on the axis, full
-    # span on the other. Clamps to the buffer. Used to bg-fill the bands a resize blit-shift leaves stale.
-    private def clear_axis_strip(backend : RenderBackend, horizontal : Bool, from : Int32, to : Int32, buf_w : Int32, buf_h : Int32, color : Color) : Nil
-      limit = horizontal ? buf_w : buf_h
-      a = from.clamp(0, limit)
-      b = to.clamp(0, limit)
-      return if b <= a
-      if horizontal
-        backend.fill_rect(Rect.new(a.to_f64, 0.0, (b - a).to_f64, buf_h.to_f64), color)
-      else
-        backend.fill_rect(Rect.new(0.0, a.to_f64, buf_w.to_f64, (b - a).to_f64), color)
-      end
-    end
-
-    # Handle viewport_cache buffer scroll: check if viewport moved beyond cached region
-    # Returns true if buffer was recentered and needs full render of visible widgets
-    #
-    # Design (Hybrid approach):
-    # - Buffer = viewport + 2×cache_extent (margin on each side)
-    # - Small scroll (within cache_extent): Just move viewport, no re-render needed
-    # - Large scroll (beyond buffer bounds): Recenter buffer
-    #   - Blit-shift: if overlap exists, shift overlapping content → O(edge_cells)
-    #   - Full recenter: no overlap → clear everything → O(all_visible_cells)
-    #
-    # The viewport position within buffer = scroll_offset - buffer_origin
-    # Valid range: [0, 0] to [buffer_width - viewport_width, buffer_height - viewport_height]
-    private def handle_viewport_cache_scroll(layer : Layer, backend : RenderBackend) : Bool
-      # Fast path: the viewport still fits the buffer at the live origin. The predicate is DERIVED from
-      # the one composite reader (viewport_sample_origin), so "gate says fits" ⟺ "composite won't clamp" —
-      # they cannot diverge. Replaces the former float+0.5-eps test, which mismatched the composite's
-      # ceil-based clamp and left a 1px band unrecentered.
-      return false if layer.viewport_fits_buffer?(backend.width, backend.height)
-
-      # Viewport moved outside buffer bounds - need to recenter buffer to a whole, fitting origin.
-      new_origin = layer.compute_buffer_origin(backend.width, backend.height)
-      old_origin = layer.buffer_origin
-
-      buf_w = backend.width
-      buf_h = backend.height
-
-      # Compute overlap between old and new buffer regions in content space
-      overlap_left = Math.max(old_origin.x, new_origin.x)
-      overlap_top = Math.max(old_origin.y, new_origin.y)
-      overlap_right = Math.min(old_origin.x + buf_w, new_origin.x + buf_w)
-      overlap_bottom = Math.min(old_origin.y + buf_h, new_origin.y + buf_h)
-
-      overlap_w = (overlap_right - overlap_left).to_i
-      overlap_h = (overlap_bottom - overlap_top).to_i
-
-      if overlap_w <= 0 || overlap_h <= 0
-        # No overlap → fall back to full recenter (clear everything, re-render all)
-        {% if flag?(:DEBUG_RENDER) %}
-          puts "  [VIEWPORT_CACHE FULL RECENTER] no overlap"
-          puts "    old_origin=#{old_origin} new_origin=#{new_origin}"
-        {% end %}
-
-        LayerRenderer.frame_full_recenter_count += 1 # no-overlap recenter (expensive path)
-        backend.clear(layer.background_color)
-        layer.recenter_origin!(backend.width, backend.height) # whole+fitting origin, asserted at source
-        layer.buffer_just_cleared = true
-
-        if owner = layer.owner_widget
-          if owner.responds_to?(:clear_all_widget_backends)
-            owner.clear_all_widget_backends
-          end
-        end
-
-        return true # Full render needed
-      end
-
-      # Blit-shift: copy overlap to temp, clear, restore at new position
-      # This preserves cached content for overlap cells → only edge cells need rendering
-      src_x = (overlap_left - old_origin.x).to_i # snap-exempt: whole-by-construction (origins + overlap whole)
-      src_y = (overlap_top - old_origin.y).to_i # snap-exempt: whole-by-construction (origins + overlap whole)
-      dest_x = (overlap_left - new_origin.x).to_i # snap-exempt: whole-by-construction (origins + overlap whole)
-      dest_y = (overlap_top - new_origin.y).to_i # snap-exempt: whole-by-construction (origins + overlap whole)
-
-      {% if flag?(:DEBUG_RENDER) %}
-        puts "  [VIEWPORT_CACHE BLIT-SHIFT] overlap=#{overlap_w}x#{overlap_h}"
-        puts "    old_origin=#{old_origin} new_origin=#{new_origin}"
-        puts "    src=(#{src_x},#{src_y}) dest=(#{dest_x},#{dest_y})"
-      {% end %}
-
-      {% if flag?(:cache_validation) %}
-        # Blit-shift validation: capture pre-shift overlap pixels for comparison
-        pre_shift_pixels = if CacheValidation.enabled?(:blit_shift) && overlap_w > 0 && overlap_h > 0
-                             backend.capture_region_pixels(src_x, src_y, overlap_w, overlap_h)
-                           else
-                             nil
-                           end
-      {% end %}
-
-      # Extract the overlap region into a temp backend, then restore it at the new position.
-      temp = extract_backend_region(backend, src_x, src_y, overlap_w, overlap_h)
-
-      # Clear buffer and restore overlap at new position
-      backend.clear(layer.background_color)
-      backend.blit(temp, dest_x, dest_y)
-      temp.dispose
-
-      # Update buffer_origin to new position
-      LayerRenderer.frame_blit_shift_count += 1 # overlap-preserving recenter (cheaper than full recenter)
-      layer.recenter_origin!(backend.width, backend.height, new_origin) # reuse the origin computed for the overlap math
-
-      # Update texture snapshot so edge cells can capture correct background
-      # (SFML texture is stale until display() - without this, blit_region reads old content)
-      backend.display
-
-      {% if flag?(:cache_validation) %}
-        # Blit-shift validation: compare pre-shift source pixels with post-shift destination pixels
-        # If blit_region is correct, these must be pixel-identical (pure copy)
-        if pre_shift_pixels
-          validate_blit_shift(layer, backend, pre_shift_pixels, overlap_w, overlap_h, dest_x, dest_y)
-        end
-      {% end %}
-
-      # Invalidate the cached backends of cells that were partially clipped at the old buffer
-      # boundary. After blit-shift, these cells take the fast path (valid primitive cache,
-      # existing widget_backend), but the fast-path blit reproduces the old truncated pixel
-      # count from the clipped position. Force the full render path by clearing widget_backend
-      # so they get a fresh backend with correct blit dimensions at the new position.
-      #
-      # CRITICAL: also clear background_backend. A boundary-clipped cell captured its
-      # background while partially OUTSIDE the old buffer, so the clipped edge of that cached
-      # background is transparent. On re-render the full path RESTORES the cached background
-      # (size unchanged → no re-capture), re-imprinting the transparent clipped edge as a thin
-      # seam at the old buffer boundary — visible once a column resize shifts a cell across the
-      # boundary and you scroll into it (cells composite over the layer background rather than
-      # painting their own, so a transparent captured edge shows through). Nulling it forces a
-      # fresh capture from the recentered buffer, matching clear_all_widget_backends.
-      # Pull/SlotBuffer LOCKSTEP: the blit-shift moved the OVERLAP block by (dest-src) buffer
-      # pixels. A cell FULLY inside that copied block had its pixels faithfully moved → shift its slot
-      # stamp by the same delta so it stays skippable. A cell NOT fully inside (boundary-clipped,
-      # newly-exposed, or scrolled-out) had its pixels NOT faithfully moved → dispose its backend so it
-      # re-renders fresh (also fixes the boundary background seam — see comment above).
-      shift_dx = dest_x - src_x
-      shift_dy = dest_y - src_y
-      # Process ALL cells (texture-backed AND backendless direct cells): the slot, not the texture, is
-      # the validity key. A backendless cell whose slot has never been stamped (never rendered / off-
-      # buffer) no-ops in every branch (shift_slot/invalidate_slot are nil-safe), so this is safe over the
-      # whole widget list. Slot keys via slot_axis at the OLD origin (pre-recenter — the buffer still
-      # holds pre-shift pixels); the render stamp next frame uses the recentered origin, related by
-      # exactly the (dest - src) shift applied below.
-      content_origin = layer.content_rect
-      layer.widgets.each do |widget|
-        wabs = widget.absolute_bounds
-        ob_x = slot_axis(wabs.x, content_origin.x, old_origin.x)
-        ob_y = slot_axis(wabs.y, content_origin.y, old_origin.y)
-        w_w = PixelSnap.cover(wabs.width)
-        w_h = PixelSnap.cover(wabs.height)
-        fully_in_overlap = ob_x >= src_x && ob_y >= src_y &&
-                           ob_x + w_w <= src_x + overlap_w && ob_y + w_h <= src_y + overlap_h
-        fully_in_old_buffer = ob_x >= 0 && ob_y >= 0 && ob_x + w_w <= buf_w && ob_y + w_h <= buf_h
-        if fully_in_overlap
-          # pixels faithfully moved by the shift → keep the slot (texture OR direct), move it in lockstep.
-          widget.shift_slot(shift_dx, shift_dy)
-        elsif fully_in_old_buffer
-          # pixels present in the old buffer but not copied to the new position → drop the slot: a texture
-          # cell then re-blits its cached backend at the new position (cheap), a backendless direct cell
-          # re-renders there. Keep any backend.
-          widget.invalidate_slot
-        else
-          # partially clipped at the old boundary → any cached pixels are truncated → dispose the texture
-          # (if any) and drop the slot so it re-renders fresh (also fixes the boundary background seam).
-          if widget.widget_backend
-            widget.widget_backend = nil
-            widget.background_backend = nil
-            LayerRenderer.frame_boundary_cells_invalidated += 1
-          end
-          widget.invalidate_slot
-        end
-      end
-
-      # Notify owner to prepare for blit-shift (e.g., VirtualMatrix forces cell update
-      # so edge cells for the newly exposed buffer strip get created)
-      if owner = layer.owner_widget
-        if owner.responds_to?(:prepare_backends_for_blit_shift)
-          owner.prepare_backends_for_blit_shift(layer)
-        end
-      end
-
-      # Return true → full_render with viewport culling (buffer_just_cleared stays false).
-      # Overlap cells: have valid widget_backend + background_backend → fast path (cheap blit)
-      # Edge cells: nil widget_backend → full render path → rendered normally
-      # Boundary cells: widget_backend cleared above → full render path → fresh blit
-      # Key insight: background_backend content (solid bg_color) is position-independent,
-      # so old background stays valid after buffer shift.
-      true
-    end
-
-    {% if flag?(:cache_validation) %}
-      # Validate blit-shift: the pre-shift source pixels must exactly match
-      # the post-shift destination pixels. This verifies that blit_region
-      # performed a lossless copy during buffer recenter.
-      private def validate_blit_shift(layer : Layer, backend : RenderBackend,
-                                       pre_shift_pixels : Array(UInt32),
-                                       overlap_w : Int32, overlap_h : Int32,
-                                       dest_x : Int32, dest_y : Int32)
-        # Capture post-shift destination pixels
-        post_shift_pixels = backend.capture_region_pixels(dest_x, dest_y, overlap_w, overlap_h)
-
-        # Compare: pre-shift source should be identical to post-shift destination
-        mismatch_count, total, first_mismatch = CacheValidation.compare_pixels(
-          pre_shift_pixels, post_shift_pixels, overlap_w, overlap_h
-        )
-
-        if mismatch_count > 0 && first_mismatch
-          CacheValidation.record_failure(
-            CacheValidation::CacheLevel::BlitShift,
-            layer.id,
-            mismatch_count,
-            total,
-            first_mismatch
-          )
-        end
-      end
-    {% end %}
-
   end
-end
-
-# Flush profile data on exit
-at_exit do
-  CrymbleUI::LayerRenderer.flush_profile_data
 end

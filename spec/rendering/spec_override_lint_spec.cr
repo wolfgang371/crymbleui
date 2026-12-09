@@ -85,6 +85,22 @@ describe "spec-suite override lint" do
       "use src_glob (spec_helper) so Windows paths are normalised: #{offenders.join("; ")}"
   end
 
+  it "registers no suite-wide hook from a spec file" do
+    # `Spec.before_each` and its kin register on Spec's ROOT context, wherever they are written - inside a describe
+    # too - so a file that silences warnings "for this file" silences them for every example in the binary. The plain
+    # `before_each` / `after_each` inside the describe is the file-local form. spec_helper's hooks are global on purpose.
+    hook = /\bSpec\.(?:before|after|around)_(?:each|all|suite)\b/
+    offenders = spec_files.reject { |path| path == "spec/spec_helper.cr" }.flat_map do |path|
+      File.read_lines(path).each_with_index.compact_map do |line, i|
+        code = line.gsub(/"(?:[^"\\]|\\.)*"/, %q("")).split('#').first
+        "#{path}:#{i + 1}" if code.matches?(hook)
+      end.to_a
+    end
+    offenders.should eq([] of String),
+      "these hooks run for the whole binary - use plain before_each / after_each inside the describe: " \
+      "#{offenders.join("; ")}"
+  end
+
   it "does not REPLACE a production method by reopening its type" do
     # Adding a test-only accessor to a reopened class is fine and common (`..._for_spec`).
     # Replacing a method the production type already defines is what silences a real surface.

@@ -413,24 +413,32 @@ describe "VirtualMatrix blit-shift with demo config" do
     end
     renderer.settle_rendering(app)
 
-    # Now do a single scroll step that triggers blit-shift
-    # Record widgets rendered during this step
-    CrymbleUI::LayerRenderer.reset_frame_counters
-    renderer.reset_counters
+    # The step measured is the one that RECENTERS the content buffer (its buffer_origin moves) - found by stepping, not
+    # assumed: a step that only scrolls inside the buffer may paint nothing at all, and a bound on it proves nothing.
+    # The recenter keeps the overlap by a move of the layer's pixels and repaints only what the move uncovered,
+    # never the whole viewport.
+    recenter_widgets = nil
+    20.times do
+      matrix = app.find("blit_grid").as(CrymbleUI::VirtualMatrix)
+      origin = matrix.content_layer.not_nil!.buffer_origin
+      CrymbleUI::LayerRenderer.reset_frame_counters
+      renderer.reset_counters
+      matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
+      renderer.render_frame(app)
+      matrix = app.find("blit_grid").as(CrymbleUI::VirtualMatrix)
+      if matrix.content_layer.not_nil!.buffer_origin != origin
+        recenter_widgets = CrymbleUI::LayerRenderer::FrameCounters.frame_widget_count
+        break
+      end
+    end
+    blit_shift_widgets = recenter_widgets.should_not be_nil # instrument: a wheel step recentered the buffer
 
-    matrix = app.find("blit_grid").as(CrymbleUI::VirtualMatrix)
-    matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
-    renderer.render_frame(app)
-
-    blit_shift_widgets = CrymbleUI::LayerRenderer.frame_widget_count
-
-    # Blit-shift should render only edge cells (new cells at the scroll boundary),
-    # not ALL visible cells. At 1400×900 viewport with 23px rows:
-    # ~38 visible rows × ~13 visible cols ≈ 494 cells for full recenter.
-    # Blit-shift should render much fewer (only the 1-2 new edge rows × cols).
-    # If this exceeds 200, blit-shift optimization is broken or not triggering.
+    # A recenter paints the cells the move uncovered (positive control: the frame painted at all), and only those
+    # edge cells, not ALL visible cells. At 1400x900 with 23px rows ~38 visible rows x ~13 visible cols = ~494
+    # cells for a full repaint; the edge strip is a few rows x cols. Over 200 means the overlap was not kept.
+    blit_shift_widgets.should be > 0
     blit_shift_widgets.should be <= 200,
-      "Blit-shift frame rendered #{blit_shift_widgets} widgets — " \
+      "Recenter frame rendered #{blit_shift_widgets} widgets — " \
       "expected <=200 (edge cells only, not full viewport of ~494 cells)"
   end
 end
@@ -449,7 +457,7 @@ class ColorFillCell < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     w = constraints.max_width.finite? ? constraints.max_width : 100.0
     h = constraints.max_height.finite? ? constraints.max_height : 20.0
     CrymbleUI::Size.new(w, h)
@@ -609,6 +617,7 @@ describe "VirtualMatrix blit-shift pixel correctness" do
 
     # Sample the CENTER of each visible row's cell at col 0
     wrong_pixels = [] of {Int32, CrymbleUI::Color, CrymbleUI::Color}
+    matched = 0 # positive control: pixels that showed their row's colour (an all-background read must fail)
     (first_visible_row..last_visible_row).each do |row|
       content_y = row * row_height + row_height // 2  # Center of cell vertically
       content_x = col_width // 2                       # Center of col 0 cell
@@ -629,11 +638,13 @@ describe "VirtualMatrix blit-shift pixel correctness" do
       # (if we hit the 3px gap between cells). Skip background-colored pixels.
       next if pixel == bg_color
 
+      matched += 1 if pixel == expected_color
       unless pixel == expected_color
         wrong_pixels << {row, pixel, expected_color}
       end
     end
 
+    matched.should be > 0, "no sampled pixel showed its row's colour - the read saw nothing painted"
     wrong_pixels.should be_empty,
       "Pixel content wrong after blit-shift (#{wrong_pixels.size} rows): " \
       "#{wrong_pixels.first(5).map { |w| "row #{w[0]}: got #{w[1]} expected #{w[2]}" }.join(", ")}. " \
@@ -685,6 +696,7 @@ describe "VirtualMatrix blit-shift pixel correctness" do
     last_visible_row = {last_visible_row, 49}.min
 
     wrong_pixels = [] of {Int32, CrymbleUI::Color, CrymbleUI::Color}
+    matched = 0 # positive control: pixels that showed their row's colour (an all-background read must fail)
     (first_visible_row..last_visible_row).each do |row|
       content_y = row * row_height + row_height // 2
       content_x = col_width // 2
@@ -701,11 +713,13 @@ describe "VirtualMatrix blit-shift pixel correctness" do
       bg_color = content_layer.background_color
       next if pixel == bg_color
 
+      matched += 1 if pixel == expected_color
       unless pixel == expected_color
         wrong_pixels << {row, pixel, expected_color}
       end
     end
 
+    matched.should be > 0, "no sampled pixel showed its row's colour - the read saw nothing painted"
     wrong_pixels.should be_empty,
       "Pixel content wrong after round-trip blit-shift (#{wrong_pixels.size} rows): " \
       "#{wrong_pixels.first(5).map { |w| "row #{w[0]}: got #{w[1]} expected #{w[2]}" }.join(", ")}. " \
@@ -753,6 +767,7 @@ describe "VirtualMatrix blit-shift pixel correctness" do
     first_visible_col = (scroll_x / col_width).to_i
 
     wrong_pixels = [] of {Int32, CrymbleUI::Color, CrymbleUI::Color}
+    matched = 0 # positive control: pixels that showed their row's colour (an all-background read must fail)
     (first_visible_row..last_visible_row).each do |row|
       content_y = row * row_height + row_height // 2
       content_x = first_visible_col * col_width + col_width // 2
@@ -769,11 +784,13 @@ describe "VirtualMatrix blit-shift pixel correctness" do
       bg_color = content_layer.background_color
       next if pixel == bg_color
 
+      matched += 1 if pixel == expected_color
       unless pixel == expected_color
         wrong_pixels << {row, pixel, expected_color}
       end
     end
 
+    matched.should be > 0, "no sampled pixel showed its row's colour - the read saw nothing painted"
     wrong_pixels.should be_empty,
       "Pixel content wrong after horizontal blit-shift (#{wrong_pixels.size} rows): " \
       "#{wrong_pixels.first(5).map { |w| "row #{w[0]}: got #{w[1]} expected #{w[2]}" }.join(", ")}. " \
@@ -781,45 +798,88 @@ describe "VirtualMatrix blit-shift pixel correctness" do
   end
 end
 
-# Blit-shift boundary cell invalidation tests.
+# Blit-shift boundary cells.
 #
-# After blit-shift, cells that were partially clipped at the old buffer boundary
-# need their widget_backend invalidated (set to nil) so the full render path
-# creates a fresh backend. Without this, the fast-path blit can reproduce
-# truncated rendering from the old clipped position (SFML-specific, but the
-# invalidation logic is testable headlessly).
+# A cell the buffer cut at its edge before a recenter (partly inside the old buffer) must show WHOLE after it: the
+# part the old buffer could not hold is painted, not left as the truncated old rendering. Stated by the buffer's
+# pixels, so it holds of what keeps the overlap (a move of the layer's pixels plus the uncovered strips repainted).
+
+# The buffer pixels of a content-space rect, whole pixels inside both the rect and the buffer; yields each with
+# whether it lay inside `old` (a buffer's content-space rect).
+private def bs_each_buffer_pixel(layer : CrymbleUI::Layer, rect : CrymbleUI::Rect, old : CrymbleUI::Rect, &)
+  buffer = layer.backend.not_nil!.as(CrymbleUI::Testing::TestRenderBackend)
+  ox = layer.buffer_origin.x.to_i
+  oy = layer.buffer_origin.y.to_i
+  x0 = {rect.x.ceil.to_i, ox}.max
+  x1 = {(rect.x + rect.width).floor.to_i, ox + buffer.width}.min
+  y0 = {rect.y.ceil.to_i, oy}.max
+  y1 = {(rect.y + rect.height).floor.to_i, oy + buffer.height}.min
+  (y0...y1).each do |cy|
+    (x0...x1).each do |cx|
+      inside_old = cx >= old.x && cx < old.x + old.width && cy >= old.y && cy < old.y + old.height
+      yield buffer.get_pixel(cx - ox, cy - oy), inside_old
+    end
+  end
+end
+
 describe "VirtualMatrix blit-shift boundary cell invalidation" do
-  it "invalidates widget_backends of cells at old buffer boundary", tags: "slow" do
+  {% for axis in [:vertical, :horizontal] %}
+  it "shows a cell the old buffer cut at its edge whole after a {{axis.id}} recenter", tags: "slow" do
     renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
     app = ColorRowBlitShiftApp.new
     app.build_tree
     renderer.settle_rendering(app)
 
-    matrix = app.find("color_grid").as(CrymbleUI::VirtualMatrix)
-    content_layer = matrix.content_layer.not_nil!
-    initial_origin = content_layer.buffer_origin
-
-    # Scroll to trigger blit-shift
     center = CrymbleUI::Vec2.new(400.0, 300.0)
-    CrymbleUI::LayerRenderer.reset_frame_counters
-    7.times do
+    straddlers = {} of {Int32, Int32} => CrymbleUI::Color
+    old = nil
+    12.times do
       matrix = app.find("color_grid").as(CrymbleUI::VirtualMatrix)
-      matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center)
+      layer = matrix.content_layer.not_nil!
+      buffer = layer.backend.not_nil!
+      before = CrymbleUI::Rect.new(layer.buffer_origin.x, layer.buffer_origin.y, buffer.width.to_f64, buffer.height.to_f64)
+      # the cells the buffer holds only in part before this frame (content space; each fills its rect with its row's colour)
+      cut = {} of {Int32, Int32} => CrymbleUI::Color
+      matrix.active_cells.each do |key, w|
+        next unless w.render_layer.same?(layer) && (cell = w.as?(ColorFillCell))
+        r = w.bounds
+        inside = r.x >= before.x && r.y >= before.y && r.x + r.width <= before.x + before.width &&
+                 r.y + r.height <= before.y + before.height
+        meets = r.x < before.x + before.width && r.x + r.width > before.x && r.y < before.y + before.height && r.y + r.height > before.y
+        cut[key] = cell.fill_color if meets && !inside
+      end
+      matrix.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), center{% if axis == :horizontal %}, shift: true{% end %})
       renderer.render_frame(app)
+      matrix = app.find("color_grid").as(CrymbleUI::VirtualMatrix)
+      if matrix.content_layer.not_nil!.buffer_origin != before.position
+        straddlers = cut
+        old = before
+        break
+      end
     end
+    old = old.should_not be_nil # instrument: a wheel step recentered the content buffer
     renderer.settle_rendering(app)
 
     matrix = app.find("color_grid").as(CrymbleUI::VirtualMatrix)
-    content_layer = matrix.content_layer.not_nil!
-
-    # Verify blit-shift was triggered
-    content_layer.buffer_origin.should_not eq(initial_origin),
-      "Buffer origin didn't change — blit-shift NOT triggered"
-
-    # Verify boundary cells were detected and invalidated
-    CrymbleUI::LayerRenderer.frame_boundary_cells_invalidated.should be > 0,
-      "No boundary cells invalidated after blit-shift — invalidation logic didn't run"
+    layer = matrix.content_layer.not_nil!
+    straddlers.empty?.should be_false # instrument: cells straddled the old buffer's edge
+    wrong = [] of String
+    shown_cut_part = 0 # positive control: pixels of a straddler OUTSIDE the old buffer were read
+    checked = 0
+    straddlers.each do |key, colour|
+      w = matrix.active_cells[key]? || next # one that left the grid has nothing to show
+      next unless w.render_layer.same?(layer)
+      bs_each_buffer_pixel(layer, w.bounds, old) do |pixel, inside_old|
+        checked += 1
+        shown_cut_part += 1 unless inside_old
+        wrong << "#{key} got #{pixel}" unless pixel == colour
+      end
+    end
+    checked.should be > 0
+    shown_cut_part.should be > 0
+    wrong.should be_empty, "#{wrong.size} pixels of cells the old buffer cut show another colour: #{wrong.first(5).join(", ")}"
   end
+  {% end %}
 
   it "renders correct pixels at the overlap boundary after vertical blit-shift", tags: "slow" do
     renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
@@ -865,6 +925,7 @@ describe "VirtualMatrix blit-shift boundary cell invalidation" do
     # of the cell that crosses the boundary. These are the pixels that would be
     # garbled without the invalidation fix.
     wrong_pixels = [] of {Int32, Int32, CrymbleUI::Color, CrymbleUI::Color}
+    matched = 0 # positive control: pixels that showed their row's colour (an all-background read must fail)
     bg_color = content_layer.background_color
 
     # Check a few rows around the boundary
@@ -884,11 +945,13 @@ describe "VirtualMatrix blit-shift boundary cell invalidation" do
       next if pixel == bg_color  # grid spacing
 
       expected_color = adapter.color_for_row(row)
+      matched += 1 if pixel == expected_color
       unless pixel == expected_color
         wrong_pixels << {row, buffer_y, pixel, expected_color}
       end
     end
 
+    matched.should be > 0, "no sampled pixel showed its row's colour - the read saw nothing painted"
     wrong_pixels.should be_empty,
       "Pixels wrong at overlap boundary (#{wrong_pixels.size}): " \
       "#{wrong_pixels.first(3).map { |w| "row #{w[0]} buf_y=#{w[1]}: got #{w[2]} expected #{w[3]}" }.join(", ")}. " \
@@ -937,6 +1000,7 @@ describe "VirtualMatrix blit-shift boundary cell invalidation" do
     boundary_col = boundary_content_x // col_width
 
     wrong_pixels = [] of {Int32, Int32, CrymbleUI::Color, CrymbleUI::Color}
+    matched = 0 # positive control: pixels that showed their row's colour (an all-background read must fail)
     bg_color = content_layer.background_color
 
     (first_row..last_row).each do |row|
@@ -954,11 +1018,13 @@ describe "VirtualMatrix blit-shift boundary cell invalidation" do
       next if pixel == bg_color
 
       expected_color = adapter.color_for_row(row)
+      matched += 1 if pixel == expected_color
       unless pixel == expected_color
         wrong_pixels << {row, buffer_x, pixel, expected_color}
       end
     end
 
+    matched.should be > 0, "no sampled pixel showed its row's colour - the read saw nothing painted"
     wrong_pixels.should be_empty,
       "Pixels wrong at horizontal overlap boundary (#{wrong_pixels.size}): " \
       "#{wrong_pixels.first(3).map { |w| "row #{w[0]} buf_x=#{w[1]}: got #{w[2]} expected #{w[3]}" }.join(", ")}. " \

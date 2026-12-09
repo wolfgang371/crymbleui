@@ -9,7 +9,7 @@ require "../../src/widgets/window"
 # The earlier spec used TWO renderers (narrow then a FRESH wide one) — a fresh renderer
 # first-renders the inner hstack at the wide size, so nothing is ever stale. This drives ONE
 # renderer across a real resize (render narrow → resize → render wide), so the inner hstack's
-# fill_rect cached at the narrow width is reused on its grown widget_backend. If the primitive
+# fill_rect cached at the narrow width would be repainted over its grown span. If the primitive
 # cache is not invalidated on the widen, the right-edge strip composites as the window background.
 
 private def build_demo2

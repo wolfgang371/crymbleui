@@ -13,7 +13,7 @@ module CrymbleUI
         reactive_property text : String
         theme_property color, text_default # live theme color (nil = follow Theme.current; explicit wins)
         reactive_property background_color : Color?
-        reactive_property padding : Float64 = 0.0, layout: true
+        reactive_property padding : Float64 = 0.0
 
         def initialize(
             text : String,
@@ -36,8 +36,9 @@ module CrymbleUI
             text
         end
 
-        # Measure the text size using proper text measurement
-        def measure(constraints : BoxConstraints) : Size
+        # Measure the text size using proper text measurement (a measure of the same string at the same revision and
+        # font answers from the held answer: Widget#answer_query's memo)
+        def perform_measure(constraints : BoxConstraints) : Size
             text_size = measure_text(text, font_size)
             width = text_size.width + padding * 2
             height = text_size.height + padding * 2
@@ -48,28 +49,24 @@ module CrymbleUI
         end
 
         # Layout the text at the given position
-        def perform_layout(constraints : BoxConstraints, position : Vec2)
-            size = measure(constraints)
-            @bounds = Rect.new(position, size)
-        end
+        include LeafLayout
 
         # Generate primitives for rendering
         # Primitives are in widget-local coordinates (0,0 origin)
         # Renderer will add widget.bounds offset when drawing
         def to_primitives(bounds : Rect) : Array(DrawPrimitive)
-            {% if flag?(:DEBUG_TEXT) %}
-                puts "[TEXT RENDER] '#{text}' #{path_id} bounds=(#{bounds.width.round(1)}x#{bounds.height.round(1)}) color=(#{color.r},#{color.g},#{color.b},#{color.a})"
-            {% end %}
-
             primitives do
-                if bg = background_color
-                    fill_background(bounds, bg)
-                end
+                # each field read once (a read in a node registers it both ways)
+                bg = background_color
+                pad = padding
+                label = text
+                scale = font_scale
+                fill_background(bounds, bg) if bg
                 # Anchored as a BLOCK: measure_text reserves a slot per line now, and
                 # anchoring that taller box by a single line's centring would leave a gap
                 # above and hang the last line out of a box exactly tall enough to hold it.
                 # Identical to vcentered_text_y for a single line, at every box height.
-                text_y = vcentered_block_y(bounds.height - padding * 2, TextLines.count(text), font_scale, padding)
+                text_y = vcentered_block_y(bounds.height - pad * 2, TextLines.count(label), scale, pad)
                 # Say so where the label is cut, BEFORE the clip so the band sits behind the
                 # glyphs — but ONLY when this Text paints its own background.
                 #
@@ -81,18 +78,18 @@ module CrymbleUI
                 # never on screen and the band could land below 3:1 — invisible, which is worse
                 # than absent. A widget that cannot see its backdrop does not get to claim a
                 # contrast floor, so it draws no marker.
-                if bg = background_color
+                if bg
                     mark_clipped_text(
-                        clipped_text_bands(Rect.new(padding, text_y, bounds.width - padding * 2, font_size),
-                            0.0, measure_text(text, font_size).width),
+                        clipped_text_bands(Rect.new(pad, text_y, bounds.width - pad * 2, font_size),
+                            0.0, measure_text(label, font_size).width),
                         on: bg)
                 end
                 # X-only clip to the text's own box. At the default padding of 0.0 the box IS
                 # the bounds and this is a no-op; with padding it stops a long label running
                 # into the gutter it reserved. Y stays unclipped — the glyphs may legitimately
                 # overhang a box shorter than the font. The background above is outside it.
-                clipped(Rect.new(padding, 0.0, bounds.width - padding * 2, bounds.height), within: Rect.new(0.0, 0.0, bounds.width, bounds.height)) do
-                    draw_text(text, Vec2.new(padding, text_y), color, font_scale)
+                clipped(Rect.new(pad, 0.0, bounds.width - pad * 2, bounds.height), within: Rect.new(0.0, 0.0, bounds.width, bounds.height)) do
+                    draw_text(label, Vec2.new(pad, text_y), color, scale)
                 end
             end
         end

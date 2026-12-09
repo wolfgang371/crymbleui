@@ -1,5 +1,5 @@
 # The web flavour's conformance program: ONE crymble-ui app, built in both flavours, that draws the same cases into
-# backends from the running renderer's create_widget_backend (native: CrSFMLBackend; web: WebBackend) and into the
+# backends from the running renderer's create_scratch_backend (native: CrSFMLBackend; web: WebBackend) and into the
 # window, and prints what it reads back - one `CONF {...}` JSON line per case, then `CONF-END <count>`.
 # tools/wasm/conformance.sh runs both and diff.mjs compares them.
 #
@@ -15,7 +15,7 @@ require "../../../src/crymble-ui"
 {% end %}
 
 module CrymbleUI
-  # The two things a case needs from the renderer beyond create_widget_backend: compositing a backend into the
+  # The two things a case needs from the renderer beyond create_scratch_backend: compositing a backend into the
   # window as the compositor does, and reading the window back before it is presented.
   class WindowRenderer
     def conformance_composite(backend : RenderBackend, dest_x : Int32, dest_y : Int32, opacity : Float64,
@@ -94,7 +94,7 @@ module Conformance
   end
 
   def self.backend(w = W, h = H, clear = PAPER) : CrymbleUI::RenderBackend
-    b = renderer.create_widget_backend(w, h)
+    b = renderer.create_scratch_backend(w, h)
     b.clear(clear)
     b
   end
@@ -139,20 +139,9 @@ module Conformance
     b.blit(src, 5, 7)
     src.dispose
   end
-  # blit_region's contract: the source rows [src_y, src_y + h) land top-down at dest_y (TestRenderBackend's copy).
-  add_contract("blit_region", "blit_region", ->(b : CrymbleUI::RenderBackend) do
-    b.fill_rect(R.new(3.0, 4.0, 5.0, 15.0), INK)
-    b.fill_rect(R.new(8.0, 4.0, 13.0, 5.0), RED)
-    nil
-  end) do |b|
-    src = backend(30, 20)
-    src.fill_rect(R.new(0.0, 0.0, 15.0, 20.0), INK)
-    src.fill_rect(R.new(15.0, 0.0, 15.0, 7.0), RED)
-    src.display
-    b.blit_region(src, 10, 2, 18, 15, 3, 4)
-    src.dispose
-  end
-  add_contract("blit_region self-overlapping", "blit_region", ->(b : CrymbleUI::RenderBackend) do
+  # copy_within's contract: the rect's pixels move by (dx, dy) as they were before the move, overlap allowed, past
+  # any clip in force; what the destination does not cover keeps its pixels.
+  add_contract("copy_within overlapping, under a clip", "copy_within", ->(b : CrymbleUI::RenderBackend) do
     b.fill_rect(R.new(2.0, 2.0, 20.0, 6.0), INK)
     b.fill_rect(R.new(2.0, 8.0, 20.0, 6.0), RED)
     b.fill_rect(R.new(7.0, 5.0, 20.0, 6.0), INK)
@@ -162,7 +151,9 @@ module Conformance
     b.fill_rect(R.new(2.0, 2.0, 20.0, 6.0), INK)
     b.fill_rect(R.new(2.0, 8.0, 20.0, 6.0), RED)
     b.display
-    b.blit_region(b, 2, 2, 20, 12, 7, 5)
+    b.push_clip(R.new(0.0, 0.0, 4.0, 4.0))
+    b.copy_within(R.new(2.0, 2.0, 20.0, 12.0), 5, 3)
+    b.pop_clip
   end
   add("push_clip fractional", "push_clip") do |b|
     b.push_clip(R.new(5.5, 3.2, 20.1, 10.7))
@@ -182,13 +173,41 @@ module Conformance
     b.pop_clip
     b.fill_rect(R.new(2.0, 2.0, 30.0, 20.0), INK)
   end
-  add("clear under a suspended clip", "clear") do |b|
-    b.push_clip(R.new(10.0, 10.0, 10.0, 10.0))
-    b.suspend_clip
-    b.clear(C.new(250, 240, 200, 255))
-    b.resume_clip
+  add("clear_region, inside and across a clip", "clear_region") do |b| # a damage rect's clear
     b.fill_rect(R.new(0.0, 0.0, W.to_f, H.to_f), INK)
+    b.clear_region(R.new(4.0, 4.0, 12.0, 8.0), C.new(250, 240, 200, 255))
+    b.push_clip(R.new(20.0, 10.0, 10.0, 10.0))
+    b.clear_region(R.new(16.0, 6.0, 20.0, 20.0), C.new(0, 0, 0, 0))
     b.pop_clip
+  end
+  add("clear under a clip", "clear") do |b|
+    b.push_clip(R.new(10.0, 10.0, 10.0, 10.0))
+    b.clear(C.new(250, 240, 200, 255)) # a clip limits a clear too (SFML's scissor, the canvas clip)
+    b.fill_rect(R.new(0.0, 0.0, 14.0, 14.0), INK)
+    b.pop_clip
+  end
+
+  add("execute_primitive, each kind at an offset", "execute_primitive") do |b| # the one dispatcher, a layer's
+    [CrymbleUI::FillRect.new(R.new(1.0, 1.0, 12.0, 8.0), INK),
+     CrymbleUI::DrawRect.new(R.new(14.0, 1.0, 14.0, 10.0), RED, 2.0),
+     CrymbleUI::DrawLine.new(V.new(1.0, 14.0), V.new(28.0, 14.0), INK, 2.0),
+     CrymbleUI::PushClip.new(R.new(0.0, 16.0, 20.0, 10.0)),
+     CrymbleUI::FillTriangle.new(V.new(2.0, 18.0), V.new(30.0, 18.0), V.new(10.0, 28.0), RED),
+     CrymbleUI::PopClip.new,
+     CrymbleUI::DrawCircle.new(V.new(36.0, 20.0), 6.0, INK, true)].each do |primitive|
+      b.execute_primitive(primitive, 3.0, 2.0)
+    end
+  end
+
+  add("execute_primitives, a list of kinds at an offset", "execute_primitives") do |b| # every list a layer, an overlay
+    b.execute_primitives([CrymbleUI::FillRect.new(R.new(2.0, 1.0, 10.0, 9.0), RED), # and the validator draws, shifted alike
+                          CrymbleUI::DrawRect.new(R.new(14.0, 2.0, 12.0, 8.0), INK, 2.0),
+                          CrymbleUI::DrawLine.new(V.new(1.0, 13.0), V.new(26.0, 15.0), INK, 2.0),
+                          CrymbleUI::PushClip.new(R.new(0.0, 16.0, 18.0, 9.0)),
+                          CrymbleUI::FillTriangle.new(V.new(2.0, 17.0), V.new(28.0, 17.0), V.new(9.0, 28.0), RED),
+                          CrymbleUI::PopClip.new,
+                          CrymbleUI::DrawCircle.new(V.new(34.0, 20.0), 5.0, INK, false)] of CrymbleUI::DrawPrimitive,
+      4.0, 3.0)
   end
 
   # Window cases: translucent ink on a transparent backend (the cursor overlay's real alphas, 60 and 100) and an
@@ -240,18 +259,32 @@ module Conformance
       nil
     end)
   {% end %}
-  # shapes straight onto the window (render_primitives - an overlay's path) - a polygon on the window, unlike one on
-  # a backend, is not y-flipped (the tie rule)
+  # The window cases draw OFF ties: on the window a pixel centre exactly on an edge is decided by the GL implementation
+  # (drivers disagree, and the page's canvas follows PixelSnap.fill_edge), and crymbleui draws no such edge there itself
+  # (its border: the case below). A raw primitive is drawn as handed, so these place no edge (a line's rect: y1 -
+  # width / 2 and its length) and no vertex on a .5, in x as in y.
+  # shapes straight onto the window (render_primitives - an overlay's path)
   WINDOW_CASES << WindowCase.new("window-direct line and triangle", "Normal", -> do
-    renderer.render_primitives([CrymbleUI::DrawLine.new(V.new(4.0, 5.0), V.new(60.0, 5.0), RED),
-                                CrymbleUI::DrawLine.new(V.new(70.5, 3.0), V.new(70.5, 40.0), INK, 3.0),
-                                CrymbleUI::FillTriangle.new(V.new(10.5, 50.5), V.new(40.0, 20.5), V.new(55.5, 50.5), INK)] of CrymbleUI::DrawPrimitive)
+    renderer.render_primitives([CrymbleUI::DrawLine.new(V.new(4.0, 4.9), V.new(60.0, 4.9), RED),
+                                CrymbleUI::DrawLine.new(V.new(70.4, 3.1), V.new(70.4, 40.1), INK, 3.0),
+                                CrymbleUI::FillTriangle.new(V.new(10.4, 50.4), V.new(40.0, 20.4), V.new(55.4, 50.4), INK)] of CrymbleUI::DrawPrimitive)
     nil
   end)
   # a fill straight onto the window (render_primitives - an overlay's path), on fractional edges
   WINDOW_CASES << WindowCase.new("window-direct fill_rect fractional", "Normal", -> do
-    renderer.render_primitives([CrymbleUI::FillRect.new(R.new(10.5, 8.5, 20.0, 12.3), RED),
+    renderer.render_primitives([CrymbleUI::FillRect.new(R.new(10.4, 8.4, 20.0, 12.3), RED),
                                 CrymbleUI::FillRect.new(R.new(40.3, 20.7, 9.4, 7.5), INK)] of CrymbleUI::DrawPrimitive)
+    nil
+  end)
+  # a WindowPanel's chrome border, the renderer's own draw on the window (composite_layer_to_window), its panel at a
+  # fractional position and height: the border frames the composited layer on whole pixels (chrome_border_of)
+  WINDOW_CASES << WindowCase.new("window-direct panel border fractional", "Normal", -> do
+    panel = CrymbleUI::WindowPanel.new("conformance", 10.5, 8.5, 60.0, 30.5)
+    layer = CrymbleUI::Layer.new("conformance_panel", R.zero, owner_widget: panel)
+    layer.backend = backend(60, 31)
+    renderer.composite_layer_to_window(layer, nil)
+    layer.backend = nil # disposed
+    layer.unregister
     nil
   end)
   {% for blend in %w(Additive Subtractive) %}
@@ -263,12 +296,14 @@ module Conformance
     end)
   {% end %}
 
-  # Every drawing method of RenderBackend has a case: a method added without one fails the run.
-  NOT_DRAWING = %w(width height display clip_depth capture_region_pixels release_payload dispose suspend_clip assert_inside
-    resume_clip disposed? assert_live assert_live_other)
+  # Every public drawing op of RenderBackend has a case: an op added without one fails the run. (The protected paint_*
+  # each backend implements are what the ops call: covered through them.) composite draws into a window: the window
+  # cases cover it.
+  NOT_DRAWING = %w(width height display clip_depth device_clip capture_region_pixels get_pixels dispose disposed?
+    serial composite) # serial: the GPU ledger's identity of a surface
 
   def self.uncovered : Array(String)
-    methods = {{ CrymbleUI::RenderBackend.methods.map(&.name.stringify).uniq }}
+    methods = {{ CrymbleUI::RenderBackend.methods.select { |m| m.visibility == :public }.map(&.name.stringify).uniq }}
     methods.reject { |m| NOT_DRAWING.includes?(m) || CASES.any? { |c| c.covers == m } }
   end
 

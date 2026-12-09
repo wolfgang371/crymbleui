@@ -17,7 +17,7 @@ require "../../src/testing/test_render_backend"
 # a double-release raise would convert correct redundancy into a crash.
 
 private def fresh : CrymbleUI::Testing::TestRenderBackend
-  CrymbleUI::Testing::TestRenderBackend.new(20, 10)
+  CrymbleUI::Testing::TestRenderBackend.fixture(20, 10)
 end
 
 describe "disposed backend contract" do
@@ -67,7 +67,6 @@ describe "disposed backend contract" do
 
     dest.disposed?.should be_false, "the receiver must be live, or this proves nothing"
     expect_raises(CrymbleUI::DisposedBackendError, /source/) { dest.blit(source, 0, 0) }
-    expect_raises(CrymbleUI::DisposedBackendError, /source/) { dest.blit_region(source, 0, 0, 2, 2, 0, 0) }
   end
 
   it "raises when a LIVE source writes into a RELEASED target" do

@@ -50,15 +50,21 @@ private def unclipped_ink_columns(origin : Float64, font_size : Float64, chars :
   cols
 end
 
-# Columns of `widget`'s own backend that carry `color`, within row range `rows`.
+# What `widget` shows on its layer (shown_pixels: whatever the layer's model, a texture blitted into it or a damage
+# repaint; it raises on a layer with no buffer), checked to be its WHOLE span - uncut by an ancestor's clip and
+# unscaled - so a column index is the widget-local x the text box is measured in.
+private def shown_span(widget) : Array(Array(CrymbleUI::Color))
+  shown = shown_pixels(widget)
+  b = widget.absolute_bounds
+  shown.size.should eq(b.height.to_i)                    # instrument: the whole span, not a cut of it
+  shown.each(&.size.should(eq(b.width.to_i)))           # instrument: so index = widget-local x
+  shown
+end
+
+# Columns (widget-local) of what `widget` shows that carry `color`, within row range `rows`.
 private def columns_with(widget, color, rows) : Array(Int32)
-  cols = [] of Int32
-  wb = widget.widget_backend.as?(CrymbleUI::Testing::TestRenderBackend)
-  return cols unless wb
-  (0...wb.width).each do |x|
-    cols << x if rows.any? { |y| y < wb.height && wb.get_pixel(x, y) == color }
-  end
-  cols
+  shown = shown_span(widget)
+  (0...shown.first.size).select { |x| rows.any? { |y| y < shown.size && shown[y][x] == color } }
 end
 
 describe "TextInput clips its text to the text box on the X axis" do
@@ -82,9 +88,8 @@ describe "TextInput clips its text to the text box on the X axis" do
     text_width.should be > available_width
     # (2) the instrument would ink inside the probe region if nothing clipped it. This is the
     # check that catches a value whose stripe pattern simply misses the region.
-    wb = input.widget_backend.as(CrymbleUI::Testing::TestRenderBackend)
     reachable = unclipped_ink_columns(text_origin_x, input.font_size, CLIP_GUARD_VALUE.size)
-      .select { |x| x >= right_edge && x < wb.width }
+      .select { |x| x >= right_edge && x < bounds.width.to_i }
     reachable.should_not be_empty
 
     rows = (0...bounds.height.to_i)
@@ -106,9 +111,8 @@ describe "TextInput clips its text to the text box on the X axis" do
     border_x = (bounds.width - CrymbleUI::TextInput::BORDER_WIDTH).to_i
 
     input.focus_highlighted?.should be_false # never flashed: a TextInput shows focus by effectively_focused?, not the flash
-    wb = input.widget_backend.as(CrymbleUI::Testing::TestRenderBackend)
     mid_y = (bounds.height / 2.0).to_i
-    wb.get_pixel(border_x, mid_y).should eq(input.border_color)
+    shown_span(input)[mid_y][border_x].should eq(input.border_color)
   end
 
   it "leaves a value that fits untouched (the clip must not cut what already fits)" do

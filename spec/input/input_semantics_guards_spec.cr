@@ -29,7 +29,7 @@ private class RecordingDraggable < CrymbleUI::Widget
     @ends << dropped
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(100, 50)
   end
 
@@ -59,7 +59,7 @@ private class AcceptingTarget < CrymbleUI::Widget
     @drops += 1
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(200, 100)
   end
 
@@ -77,7 +77,7 @@ private class DragRoot < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(800, 600)
   end
 
@@ -107,7 +107,7 @@ private class OpenThing < CrymbleUI::Widget
     was
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(10, 10)
   end
 
@@ -122,7 +122,7 @@ end
 
 private def click(app, point : CrymbleUI::Vec2, button = CrymbleUI::MouseButton::Left)
   app.handle_mouse_down(point, button)
-  app.handle_mouse_up(point)
+  app.handle_mouse_up(point, button)
 end
 
 private def centre(w : CrymbleUI::Widget) : CrymbleUI::Vec2
@@ -270,20 +270,19 @@ describe "real input around a handler" do
     window.overlays.should be_empty
   end
 
-  # Mutations: drop the overlay-surface exemption (the first half goes red); skip closing
-  # dismissables on a mouse-down (the second half goes red).
-  it "keeps an open menu open on a click inside a popup, and closes it on a click elsewhere" do
+  # Mutations: drop the inside rule for menus (Widget#within? in App#close_all_menus: the first half goes red); skip
+  # closing dismissables on a mouse-down (the second half goes red).
+  it "keeps an open menu open on a click inside a popup dropped from it, and closes it on a click elsewhere" do
     renderer = CrymbleUI::Testing::TestRenderer.new(800, 600)
     app = TestApp.new
     window = CrymbleUI::Window.new("W", 800, 600)
     thing = OpenThing.new
     elsewhere = CrymbleUI::Button.new("elsewhere", id: "elsewhere") { }
+    window.add_child(elsewhere) # above the thing: the popup drops below it, over nothing else
     window.add_child(thing)
-    window.add_child(elsewhere)
     app.root_widget = window
     popup = CrymbleUI::Popup.new(width: 100.0, height: 40.0, id: "pop")
-    popup.target_x = 500.0
-    popup.target_y = 400.0
+    popup.anchor = thing # dropped from it, as a menu's dropdown is
     inside = CrymbleUI::Button.new("inside", id: "inside") { }
     popup.add_child(inside)
     window.add_overlay(popup)

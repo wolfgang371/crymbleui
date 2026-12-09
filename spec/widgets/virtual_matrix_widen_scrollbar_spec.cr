@@ -48,14 +48,25 @@ class WSTypeAdapter
   end
 end
 
-class WSTypeApp < CrymbleUI::App
-  def build : CrymbleUI::Widget
-    CrymbleUI::VirtualMatrix.new(adapter: WSTypeAdapter.new, id: "wst")
+# Its first column pinned (the scroll order's tail): content sizing holds it to its budget of the view
+class WSPinnedTypeAdapter < WSTypeAdapter
+  def get_scrollorder : {Array(Int32), Array(Int32)}
+    {(0...row_count).to_a, (1...col_count).to_a + [0]}
   end
 end
 
-private def typing_matrix(renderer)
-  app = WSTypeApp.new
+class WSTypeApp < CrymbleUI::App
+  def initialize(@pinned : Bool = false)
+    super()
+  end
+
+  def build : CrymbleUI::Widget
+    CrymbleUI::VirtualMatrix.new(adapter: @pinned ? WSPinnedTypeAdapter.new : WSTypeAdapter.new, id: "wst")
+  end
+end
+
+private def typing_matrix(renderer, pinned : Bool = false)
+  app = WSTypeApp.new(pinned)
   app.build_tree
   renderer.settle_rendering(app)
   m = app.find("wst").as(CrymbleUI::VirtualMatrix)
@@ -88,10 +99,11 @@ private def window_pixels(renderer) : Array(UInt32)
   b.capture_region_pixels(0, 0, b.width, b.height)
 end
 
-describe "VirtualMatrix content sizing → scrollbars, without a layout" do
+describe "VirtualMatrix content sizing → scrollbars, at once (no frame layout waited for)" do
   # The drag path below already owns this oracle. The TYPING path — a cell grown by
-  # fit_cell_to_content, which is what every keystroke does while the mode is on — has no layout at
-  # all, and today nothing tells the ScrollView its content grew. Measured before the fix: 8320
+  # fit_cell_to_content, which is what every keystroke does while the mode is on — runs in no frame
+  # layout, so the lines it moves lay the matrix out in place (its own layout, where it was laid out).
+  # Before that existed nothing told the ScrollView its content grew. Measured before the fix: 8320
   # pixels differ, rows 384..399, i.e. exactly the 16px strip where the horizontal bar belongs.
   it "a column grown by content sizing renders the scrollbar immediately (no Ctrl+0)" do
     renderer = CrymbleUI::Testing::TestRenderer.new(520, 400)
@@ -157,7 +169,7 @@ describe "VirtualMatrix content sizing → scrollbars, without a layout" do
 
     m.adapter.not_nil!.invalidate_all! # the announcement a consumer makes on a structural change
     m.pre_render_flush
-    # The adapter's own sizes are back, so the extents must have shrunk with them — no layout ran.
+    # The adapter's own sizes are back, so the extents must have shrunk with them — by the flush, no frame layout ran.
     sv.content_size.width.should be < before
   end
 
@@ -176,17 +188,17 @@ describe "VirtualMatrix content sizing → scrollbars, without a layout" do
 
     second.should be > first # the second change is in, not just the first
 
-    # And the no-layout value is already the settled one: a refresh that had published stale totals
+    # And the flush's value is already the settled one: a refresh that had published stale totals
     # would be corrected here, and the two would differ.
-    without_layout = sv.content_size.width
+    at_flush = sv.content_size.width
     app.root.try(&.mark_needs_layout)
     renderer.settle_rendering(app)
-    sv.content_size.width.should eq(without_layout)
+    sv.content_size.width.should eq(at_flush)
   end
 
   it "the toggle-off handover leaves the extents describing the sizes it handed over" do
     # Switching the mode off hands the fitted sizes to the adapter as the user's own and
-    # reads them straight back. The extents must follow that read, with no layout — otherwise the
+    # reads them straight back. The extents must follow that read at once, in the flush — otherwise the
     # bar describes a grid the user is no longer looking at.
     renderer = CrymbleUI::Testing::TestRenderer.new(520, 400)
     app, m = typing_matrix(renderer)
@@ -203,24 +215,38 @@ describe "VirtualMatrix content sizing → scrollbars, without a layout" do
     sv.content_size.width.should eq(fitted) # the handed-over sizes, not the adapter's defaults
   end
 
-  it "costs no matrix layout per keystroke, and the control leg proves the counter can move" do
-    # "Zero layouts" is already true today, so on its own it would stay green on a mis-wired
-    # counter. The Ctrl+0 leg is what makes the zero mean something.
+  it "costs one matrix layout per keystroke that moves the lines, none for one that does not" do
+    # What the extents, the bars, the sticky bands and the rulers make of the lines is the matrix's layout: a
+    # keystroke that moves them lays the matrix out in place, once - and one that writes the lines but leaves them
+    # where they were, none. That one is a pinned column at its budget: a wider value sizes the column wider and the
+    # budget takes it back (fit_pinned_cols). The counter is the root's layouts (the matrix is the root); the Ctrl+0
+    # leg is what makes the zero mean something.
     renderer = CrymbleUI::Testing::TestRenderer.new(520, 400)
-    app, m = typing_matrix(renderer)
+    app, m = typing_matrix(renderer, pinned: true)
 
-    CrymbleUI::Widget.reset_layout_count
+    CrymbleUI::Widget::Counters.layout_count = 0
     5.times { |i| m.fit_cell_to_content(0, 1, 200.0 + i * 100.0, 20.0, 1); m.pre_render_flush }
     renderer.render_frame(app)
-    typing_layouts = renderer.layout_count
+    moving_layouts = renderer.layout_count
 
-    CrymbleUI::Widget.reset_layout_count
+    m.fit_cell_to_content(0, 0, 5000.0, 20.0, 1) # the pinned column up to its budget
+    m.pre_render_flush
+    renderer.render_frame(app)
+    capped = m.get_col_width(0)
+    CrymbleUI::Widget::Counters.layout_count = 0
+    3.times { |i| m.fit_cell_to_content(0, 0, 6000.0 + i * 1000.0, 20.0, 1); m.pre_render_flush }
+    renderer.render_frame(app)
+    still_layouts = renderer.layout_count
+    m.get_col_width(0).should eq(capped) # the budget held the column where it was
+
+    CrymbleUI::Widget::Counters.layout_count = 0
     app.root.try(&.mark_needs_layout)
     renderer.settle_rendering(app)
     control_layouts = renderer.layout_count
 
-    control_layouts.should be > 0    # the instrument can move...
-    typing_layouts.should eq(0)      # ...and typing does not move it
+    control_layouts.should be > 0  # the instrument can move...
+    moving_layouts.should eq(5)    # ...once a keystroke that moves the lines...
+    still_layouts.should eq(0)     # ...and never for one that does not
   end
 end
 

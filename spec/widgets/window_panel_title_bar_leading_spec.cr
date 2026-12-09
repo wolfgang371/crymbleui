@@ -8,7 +8,7 @@ class LeadingTestWidget < CrymbleUI::Widget
         super(id: id)
     end
 
-    def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
         CrymbleUI::Size.new(constraints.max_width, constraints.max_height)
     end
 

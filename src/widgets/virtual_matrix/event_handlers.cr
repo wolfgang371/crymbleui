@@ -26,12 +26,7 @@ module CrymbleUI
       end
 
       if new_offset != old_offset
-        {% if flag?(:DEBUG_BLIT) %}
-          File.open("/tmp/blit_trace.log", "a") do |f|
-            f.puts ">>> MOUSE_WHEEL: (#{old_offset.x.round(1)},#{old_offset.y.round(1)}) → (#{new_offset.x.round(1)},#{new_offset.y.round(1)}) delta=(#{delta.x},#{delta.y})"
-          end
-        {% end %}
-        self.scroll_offset = new_offset  # custom setter: Source.set + apply_scroll
+        self.scroll_offset = new_offset # served by the layout it causes
       end
 
       if shift
@@ -101,18 +96,14 @@ module CrymbleUI
       self
     end
 
-    # Forward trigger_click to the proxy-focused cell widget.
-    # hit_test returns VirtualMatrix (self), so App.handle_mouse_up calls
-    # trigger_click on us — we must forward to the cell (Button, Checkbox, etc.).
-    def trigger_click
-      if proxy = @proxy_focused_widget
-        proxy.trigger_click
-        # Re-assert focus: proxy widgets (e.g., TextInput.on_click) may call
-        # request_focus which steals keyboard focus from VirtualMatrix.
-        request_focus
-      else
-        super
-      end
+    # A click on the grid is a click on the cell holding its proxy (hit_test returns the grid, so App's release
+    # clicks the grid): forwarded through the cell's own trigger_click, its enabled gate.
+    def on_click
+      return unless proxy = proxy_focused_widget
+      proxy.trigger_click # its own gate: a cell disabled while it holds the proxy does not act
+      # Take the keyboard back: a proxy (TextInput#on_click) takes it on its click - a hand-back, no reveal (the
+      # clicked cell is shown under the pointer)
+      request_focus(reveal: false)
     end
 
     # === INTERACTIVE RESIZE ===
@@ -153,7 +144,7 @@ module CrymbleUI
       # band, a scrolling line's only where it shows past the band.
       if show_rulers && sy < ruler_h
         band_right = ruler_w + sticky_col_width_pixels
-        (0...@cols).each do |c|
+        (0...@cols.get).each do |c|
           x, pitch = painted_col(c)
           edge = x + pitch
           next if c >= sticky_col_count && edge < band_right
@@ -167,7 +158,7 @@ module CrymbleUI
 
       if show_rulers && sx < ruler_w
         band_bottom = ruler_h + sticky_row_height_pixels
-        (0...@rows).each do |r|
+        (0...@rows.get).each do |r|
           y, pitch = painted_row(r)
           edge = y + pitch
           next if r >= sticky_row_count && edge < band_bottom
@@ -196,46 +187,44 @@ module CrymbleUI
       bring_containing_panel_to_front
       request_focus
       # Every press, whatever the button or the place: its release must put back what it found.
-      @source_before_press = @drag_source_provisional ? nil : @drag_source_cell
+      @source_before_press = drag_source_provisional? ? nil : drag_source_cell
       @press_in_progress = true
-      # Right-click: move cursor to clicked cell, then bubble for context menu
+      # What the press makes the grid do - move its cursor, start a resize, arm a cell drag, activate a cell - is its
+      # act, through the gate: a disabled grid does none of it. A right-press then bubbles for the context menu, which
+      # is no act of the grid (its cursor moved first, when it acts: the menu is about the cell pressed).
+      act { press(point, button) }
+      super(point, button) if button == MouseButton::Right
+      true
+    end
+
+    # A press at `point` (the grid's own space): a right-press moves the cursor to the cell; a left one starts a
+    # resize at a line's edge, activates the cell a second press on it double-clicks, or moves the cursor there and
+    # arms a cell drag
+    private def press(point : Vec2, button : MouseButton) : Nil
+      # The hit test reads the scroll the viewport shows: a view scroll not yet served (a scrollbar click this
+      # frame) is served first
+      flush_scroll
+      # Right-click: move cursor to clicked cell (on_mouse_down bubbles it for the context menu)
       if button == MouseButton::Right
         content_point = point
-        if sv = @content_scroll_view
-          @scroll_offset.set(sv.scroll_offset)
-        end
         if cell = point_to_cell(content_point)
           set_cursor_from_cell(cell)
           mark_needs_render
         end
-        super(point, button)
-        return true
+        return
       end
+      return unless button.left? # a middle press is no gesture of the grid's
 
       content_point = point
-
-      # Sync scroll offset from ScrollView (user may have scrolled via scrollbar)
-      if sv = @content_scroll_view
-        @scroll_offset.set(sv.scroll_offset)
-      end
 
       # Check resize edge first
       if edge = detect_resize_edge(content_point)
         self.resize_axis = edge[0]
         self.resize_index = edge[1]
         @resize_pending_shift_px = 0 # fresh gesture: the buffer matches the current sizes
-        sx = content_point.x - absolute_bounds.x
-        sy = content_point.y - absolute_bounds.y
-        if edge[0] == ResizeAxis::Col
-          grid_x = sx - ruler_col_width_pixels
-          self.resize_start_mouse = grid_x + (grid_x >= sticky_col_width_pixels ? scroll_offset.x : 0.0)
-          self.resize_start_size = get_col_width(edge[1])
-        else
-          grid_y = sy - ruler_row_height_pixels
-          self.resize_start_mouse = grid_y + (grid_y >= sticky_row_height_pixels ? scroll_offset.y : 0.0)
-          self.resize_start_size = get_row_height(edge[1])
-        end
-        return true
+        self.resize_start_mouse = resize_pointer(content_point)
+        self.resize_start_size = edge[0] == ResizeAxis::Col ? get_col_width(edge[1]) : get_row_height(edge[1])
+        return
       end
 
       if cell = point_to_cell(content_point)
@@ -245,65 +234,105 @@ module CrymbleUI
         # chance (e.g. drill-down into aggregate cells); if it returns true the
         # activation is handled and proxy forwarding is skipped. Otherwise fall
         # back to proxy forwarding (opens ComboBox, edit mode, etc.).
-        if double_click?(cell)
-          @last_click_time = Time.instant - 1.hour  # prevent triple-click
-          handled = @on_cell_activate.try(&.call({row, col})) || false
-          unless handled
-            if proxy = @proxy_focused_widget
-              proxy.on_mouse_up(Vec2.zero)
-            end
-          end
+        if @first_click.press(cell, double_click_interval)
+          proxy_listener.try(&.on_mouse_up(Vec2.zero)) unless activate_cell({row, col})
         else
           set_cursor_from_cell({row, col})
           mark_needs_render
-          @last_click_time = Time.instant
-          @last_click_cell = {row, col}
           # Set drag source for potential cell drag (DragManager detects threshold).
           # Flag it provisional: DragManager reads it to build the ghost, but the
           # decal stays hidden until on_drag_start commits it — otherwise a plain
           # click would flash the salmon highlight for the mouse-press duration.
           if adapter = @adapter
             if adapter.cell_has_content?(row, col)
-              @drag_source_cell = {row, col}
-              @drag_source_provisional = true
+              @drag_source_cell.set({row, col})
+              @drag_source_provisional.set(true)
             else
-              @drag_source_cell = nil
+              @drag_source_cell.set(nil)
             end
           end
         end
       end
-      true
     end
 
+    # A cell's activation (on_cell_activate - a double-click, Enter or Space on the cell, a typed char) is that
+    # cell's act, through its gate: a disabled cell activates nothing, an enabled grid around it notwithstanding. The
+    # widget at `rc` (a merged region's) answers; a cell with none instantiated, the grid. True when the app took it.
+    private def activate_cell(rc : {Int32, Int32}) : Bool
+      handled = false
+      (widget_showing(rc) || self).act { handled = @on_cell_activate.try(&.call(rc)) || false }
+      handled
+    end
+
+    # The resize gesture's pointer along its axis, in the RESIZED LINE's space: the coordinate less the line's basis
+    # (resize_basis). The line's space moves with the grid: a wheel step, another widget re-laying the grid out mid-drag
+    # move the line under a pointer at rest, and the size follows (the edge stays under the pointer). Only what the
+    # drag's own layout moves is taken out, by moving the anchor with it (grow_with_lines).
+    private def resize_pointer(point : Vec2) : Float64
+      (resize_axis == ResizeAxis::Col ? point.x : point.y) - resize_basis
+    end
+
+    # Where the resized line's space starts on the gesture's axis, in window coordinates: the grid's origin past the
+    # ruler, less the painted scroll when the line scrolls - the line decides, as painted_col / painted_row paint it,
+    # never where the pointer is (the sticky band it would be compared with is the very extent a sticky line's drag
+    # changes)
+    private def resize_basis : Float64
+      if resize_axis == ResizeAxis::Col
+        absolute_bounds.x + ruler_col_width_pixels - (resize_index < sticky_col_count ? 0.0 : painted_scroll.x)
+      else
+        absolute_bounds.y + ruler_row_height_pixels - (resize_index < sticky_row_count ? 0.0 : painted_scroll.y)
+      end
+    end
+
+    # A resize in progress follows the mouse - the grid's act, as its start: a grid disabled mid-resize resizes no
+    # further (its release still ends it)
     def on_mouse_move(point : Vec2)
       return unless resize_axis != ResizeAxis::None
+      act { follow_resize(point) }
+    end
 
-      content_x = point.x
-      content_y = point.y
-      sx = content_x - absolute_bounds.x
-      sy = content_y - absolute_bounds.y
-
-      if resize_axis == ResizeAxis::Col
-        grid_x = sx - ruler_col_width_pixels
-        current = grid_x + (grid_x >= sticky_col_width_pixels ? scroll_offset.x : 0.0)
-        delta_pixels = current - resize_start_mouse
-        new_width = (resize_start_size + delta_pixels / frame_height).clamp(MIN_COL_WIDTH, Float64::MAX)
-        set_col_width_for_drag(resize_index, new_width)
+    # A grid sized by its lines (its measure reads them) grows with them, at once (grow_with_lines). Any other grid's
+    # move stays in flight: its sizes are applied (cheap), the per-move work - sticky/corner geometry, cell reflow -
+    # is deferred to pre_render_flush, so a fast (~125 Hz) drag coalesces to ONE update per frame instead of
+    # re-laying-out the whole grid on every event (the 99%-CPU resize bug).
+    private def follow_resize(point : Vec2) : Nil
+      if sized_by_lines?
+        grow_with_lines(point)
       else
-        grid_y = sy - ruler_row_height_pixels
-        current = grid_y + (grid_y >= sticky_row_height_pixels ? scroll_offset.y : 0.0)
-        delta_pixels = current - resize_start_mouse
-        new_height = (resize_start_size + delta_pixels / frame_height).clamp(MIN_ROW_HEIGHT, Float64::MAX)
-        set_row_height_for_drag(resize_index, new_height)
+        size_resized_line(resize_pointer(point))
+        @pending_resize_update = true
       end
-
-      # The new size is applied above (cheap). Defer the expensive per-move work —
-      # sticky/corner geometry, cell reflow, ruler invalidation — to pre_render_flush
-      # so a fast (~125 Hz) drag coalesces to ONE update per frame instead of
-      # re-laying-out the whole grid on every event (the 99%-CPU resize bug).
-      @pending_resize_update = true
       mark_needs_render
-      mark_cursor_overlay_dirty
+    end
+
+    # The resized line at the press size plus the pointer's travel in the line's space
+    private def size_resized_line(pointer : Float64) : Nil
+      delta_pixels = pointer - resize_start_mouse
+      if resize_axis == ResizeAxis::Col
+        set_col_width_for_drag(resize_index, {resize_start_size + delta_pixels / frame_height, MIN_COL_WIDTH}.max)
+      else
+        set_row_height_for_drag(resize_index, {resize_start_size + delta_pixels / frame_height, MIN_ROW_HEIGHT}.max)
+      end
+    end
+
+    # A move of a grid sized by its lines commits them, as the release does, and is laid out at once - the grid, what
+    # its size moves (the row beside it, the column under it) and its own reflow - so that layout is the drag's alone:
+    # what it moves of the line's space, for the pointer where it rests on the window, is the drag's effect (its origin
+    # under its own growth: right-aligned, centred, a centred column holding it; a scroll its shrink clamps, its own or
+    # an ancestor view's), and the anchor moves by exactly that - never fed back as travel (counted, the column ran
+    # away from a pointer at rest, the row collapsed at twice its pace). Whatever else is due to be laid out is laid
+    # out first, before the pointer is read: another widget's re-layout moves the line under the pointer, as a wheel
+    # step does (a wheel's scroll is shown by the frame's flush, after this).
+    private def grow_with_lines(point : Vec2) : Nil
+      at = to_window(point)
+      top : Widget = self
+      each_ancestor { |up| top = up }
+      Widget.flush_pending_layouts(top)
+      pointer = resize_pointer(to_content(at))
+      size_resized_line(pointer)
+      commit_line_sizes                  # tells its measure (and its placement)...
+      Widget.flush_pending_layouts(self) # ...served now: the grid and what its size moves
+      self.resize_start_mouse -= pointer - resize_pointer(to_content(at))
     end
 
     # A double-click OPENS the editor, and it opens with the caret at the end of the value — which
@@ -323,23 +352,16 @@ module CrymbleUI
           adapter.custom_col_widths = @col_widths.dup
           adapter.custom_row_heights = @row_heights.dup
         end
-        # Re-lay-out THIS matrix so the finished resize renders identically to a Ctrl+0 full layout.
-        # A column/row resize can flip scrollbar visibility (the content now overflows the viewport),
-        # but the incremental drag path only updates pieces — content_size is a reconcile_property
-        # with no invalidation — so the horizontal scrollbar stays unrendered and the content area
-        # stale until a full layout (the user had to press Ctrl+0 to get a scrollbar). Calling
-        # perform_layout directly with the UNCHANGED bounds re-runs setup_scroll_view (→ the
-        # ScrollView re-evaluates + re-renders its scrollbars) and update_visible_cells (→ cells
-        # reflow into the now scrollbar-reduced content area). Unlike mark_needs_layout it does NOT
-        # go through App#prepare_layout, so it triggers neither an app-level layout nor a DSL rebuild
-        # — cell widget instances (and any in-progress edit) survive. can_skip_layout? would short-
-        # circuit the public layout() here (constraints are unchanged), so we call perform_layout.
-        perform_layout(BoxConstraints.tight(@bounds.size), @bounds.position)
-        # perform_layout above already did the reflow/geometry for the final sizes,
-        # so drop any pending per-frame flag; but the Dynamic ruler nodes read
-        # @cached_col_sizes (not a Source), so still invalidate them explicitly.
+        # The finished resize renders as a full layout would: a column/row resize can flip scrollbar visibility (the
+        # content now overflows the viewport), which the drag's incremental path leaves to the release. The release
+        # commits the sizes: that re-lays THIS matrix out once (a placement input of its layout) at its last
+        # constraints, in this frame: setup_scroll_view (the scrollbars re-evaluated) and update_visible_cells (the
+        # cells reflowed into the content area that is left), no rebuild - cell widget instances (and any edit in
+        # progress) survive. Its size moves nothing: a grid sized by its lines already stands at them (its moves
+        # committed), any other's size does not read them. That layout does the per-frame work at the final sizes,
+        # so the drag's pending flag goes (the rulers followed the drag's sizes through col_dims_rev / row_dims_rev).
+        commit_line_sizes
         @pending_resize_update = false
-        mark_ruler_widgets_dirty
         mark_needs_render
       end
       self.resize_axis = ResizeAxis::None
@@ -352,10 +374,9 @@ module CrymbleUI
     # after it (a click across a rebuild) may just have been handed the host's source by its build.
     private def end_press(source : Tuple(Int32, Int32)?) : Nil
       @press_in_progress = false
-      return if source == @drag_source_cell && !@drag_source_provisional
-      @drag_source_cell = source
-      @drag_source_provisional = false
-      mark_drag_overlay_dirty
+      return if source == drag_source_cell && !drag_source_provisional?
+      @drag_source_cell.set(source)
+      @drag_source_provisional.set(false)
     end
 
     # === FOCUS ===
@@ -378,8 +399,8 @@ module CrymbleUI
     # and re-establish proxy focus, which has to happen before the key is delivered. What they
     # cannot do is see where the caret ends up — the editor has not consumed the key yet — and with
     # cells that can exceed the viewport that is the difference between typing and typing blind.
-    # One wrapper each, rather than a call at every forward site: `on_key_down` alone has
-    # seven navigation snaps and five proxy forwards, several behind an early `return true`.
+    # One wrapper each, rather than a call at every forward site: `on_key_down` has a navigation
+    # snap and five proxy forwards, several behind an early `return true`.
     def on_key_down(key : SF::Keyboard::Key, control : Bool, shift : Bool, alt : Bool = false) : Bool
       handled = handle_key_down(key, control, shift, alt)
       snap_to_caret
@@ -387,21 +408,13 @@ module CrymbleUI
     end
 
     private def handle_key_down(key : SF::Keyboard::Key, control : Bool, shift : Bool, alt : Bool = false) : Bool
-      {% if flag?(:CURSOR_PERF) %}
-        _kd_start = Time.instant
-      {% end %}
-      # For editing keys (not navigation/tab), snap to cursor first.
-      # If the cursor cell was off-screen, this recreates it and
-      # re-establishes proxy focus via update_visible_cells.
-      case key
-      when SF::Keyboard::Key::Up, SF::Keyboard::Key::Down,
-           SF::Keyboard::Key::Left, SF::Keyboard::Key::Right,
-           SF::Keyboard::Key::Tab, SF::Keyboard::Key::Home,
-           SF::Keyboard::Key::End
-        # Navigation keys: handled below, snap_to_cursor called after move_cursor
-      else
-        snap_to_cursor(for_edit: true)
-      end
+      # The grid takes Tab and Shift+Tab: a Tab chord with Ctrl or Alt is no Tab, and nothing else here either.
+      return false if key == SF::Keyboard::Key::Tab && (control || alt)
+      # For editing keys (not navigation/tab), snap to cursor first: if the cursor cell was
+      # off-screen, this recreates it and re-establishes proxy focus via update_visible_cells.
+      # Navigation keys skip this; they snap after the move (move_cursor, then snap_to_cursor below).
+      direction = cursor_direction(key)
+      snap_to_cursor(for_edit: true) unless direction
 
       # Escape: the proxy gets first shot (TextInput: undo edit, ComboBox:
       # close popup). Panel-scoped Escape shortcuts (dialog close) are handled
@@ -409,7 +422,7 @@ module CrymbleUI
       # cut is an app-level concern (the owner's handle_escape) — the matrix no
       # longer carries cell-op vocabulary.
       if key == SF::Keyboard::Key::Escape
-        if proxy = @proxy_focused_widget
+        if proxy = proxy_listener
           # Every forward below passes `alt` through unchanged. The matrix has no opinion on
           # what a modifier means — that is the editor's to interpret — and dropping it here
           # made a chord that arrives correctly all the way from the renderer
@@ -420,9 +433,9 @@ module CrymbleUI
         return true
       end
 
-      # Proxy focus forwarding: if a focusable cell widget has proxy focus,
+      # Proxy focus forwarding: if a cell widget listens through the proxy,
       # forward events to it (except arrows in QuickEntry and Tab)
-      if proxy = @proxy_focused_widget
+      if proxy = proxy_listener
         case key
         when SF::Keyboard::Key::Up, SF::Keyboard::Key::Down,
              SF::Keyboard::Key::Left, SF::Keyboard::Key::Right
@@ -450,9 +463,7 @@ module CrymbleUI
           # App-level activation (e.g. drill-down) gets priority over the
           # proxy's default Enter/Space handler. If on_cell_activate returns
           # true, skip proxy forward entirely.
-          if @on_cell_activate.try(&.call(cursor_rc))
-            return true
-          end
+          return true if activate_cell(cursor_rc)
           if proxy.on_key_down(key, control, shift, alt)
             return true
           end
@@ -462,13 +473,13 @@ module CrymbleUI
             # full-edit (F2-style) — it does NOT move the cursor (arrow keys do
             # accept-and-move in QuickEntry). This also kills the old
             # cursored-but-un-proxied dead cell (typing silently ignored). Space
-            # is TEXT (a separate TextEntered forwarded by on_text_input); consume
-            # so it never falls through to grid activation.
-            if key == SF::Keyboard::Key::Enter
-              clear_proxy_focus   # commit the edit + drop the now-stale proxy
-              update_proxy_focus  # re-arm the same cursor cell in QuickEntry
-              mark_needs_render
-            end
+            # is TEXT (a separate TextEntered forwarded by on_text_input): the grid
+            # declines its key, as a focused text field does - KeyboardDispatch offers a
+            # declined Space to no shortcut, and lets its text type.
+            return false unless key == SF::Keyboard::Key::Enter
+            clear_proxy_focus   # end the proxy edit: the field declined Enter, its teardown is the grid's
+            update_proxy_focus  # re-arm the same cursor cell in QuickEntry
+            mark_needs_render
             return true
           end
           proxy.trigger_click
@@ -478,60 +489,29 @@ module CrymbleUI
         end
       end
 
-      # Grid navigation
+      # Grid navigation. Tab is the spreadsheet round-robin: it advances the cell cursor (wrapping end-of-row to the
+      # next row, last cell back to {0,0}), Shift+Tab reverses. The matrix consumes Tab and stays focused — it never
+      # cycles focus out (FocusManager#handle_tab_key only cycles when the focused widget declines; a Tab here has no
+      # Ctrl, see above).
+      return false unless direction
+      # Alt+Left / Alt+Right: let shortcut manager handle (e.g., history navigation)
+      return false if alt && (direction == :left || direction == :right)
+      move_cursor(direction, control, shift)
+      snap_to_cursor
+      mark_needs_render
+      true
+    end
+
+    # The keys that move the cell cursor, each with the direction move_cursor takes
+    private def cursor_direction(key : SF::Keyboard::Key) : Symbol?
       case key
-      when SF::Keyboard::Key::Tab
-        # Spreadsheet round-robin: Tab advances the cell cursor (wrapping
-        # end-of-row to the next row, last cell back to {0,0}), Shift+Tab
-        # reverses. The matrix consumes Tab and stays focused — it never
-        # cycles focus out (FocusManager#handle_tab_key only cycles when the
-        # focused widget declines).
-        move_cursor(:tab, shift: shift)
-        snap_to_cursor
-        mark_needs_render
-        true
-      when SF::Keyboard::Key::Up
-        move_cursor(:up, control, shift)
-        snap_to_cursor
-        mark_needs_render
-        {% if flag?(:CURSOR_PERF) %}
-          _kd_ms = (Time.instant - _kd_start).total_milliseconds
-          File.open("/tmp/cursor_perf_tut22.log", "a") { |f| f.puts "KEY_UP: #{_kd_ms.round(2)}ms cursor=#{cursor_rc} scroll=#{scroll_offset.y.round(1)} active_cells=#{@active_cells.size} rows=#{@rows} cols=#{@cols}" }
-        {% end %}
-        true
-      when SF::Keyboard::Key::Down
-        move_cursor(:down, control, shift)
-        snap_to_cursor
-        mark_needs_render
-        {% if flag?(:CURSOR_PERF) %}
-          _kd_ms = (Time.instant - _kd_start).total_milliseconds
-          File.open("/tmp/cursor_perf_tut22.log", "a") { |f| f.puts "KEY_DOWN: #{_kd_ms.round(2)}ms cursor=#{cursor_rc} scroll=#{scroll_offset.y.round(1)} active_cells=#{@active_cells.size} rows=#{@rows} cols=#{@cols}" }
-        {% end %}
-        true
-      when SF::Keyboard::Key::Left
-        return false if alt  # Alt+Left: let shortcut manager handle (e.g., history navigation)
-        move_cursor(:left, control, shift)
-        snap_to_cursor
-        mark_needs_render
-        true
-      when SF::Keyboard::Key::Right
-        return false if alt  # Alt+Right: let shortcut manager handle
-        move_cursor(:right, control, shift)
-        snap_to_cursor
-        mark_needs_render
-        true
-      when SF::Keyboard::Key::Home
-        move_cursor(:home, control, shift)
-        snap_to_cursor
-        mark_needs_render
-        true
-      when SF::Keyboard::Key::End
-        move_cursor(:end, control, shift)
-        snap_to_cursor
-        mark_needs_render
-        true
-      else
-        false
+      when .up?    then :up
+      when .down?  then :down
+      when .left?  then :left
+      when .right? then :right
+      when .home?  then :home
+      when .end?   then :end
+      when .tab?   then :tab
       end
     end
 
@@ -552,20 +532,25 @@ module CrymbleUI
       # App-level activation (e.g. drill-down on aggregate cells) takes
       # priority over edit mode. If on_cell_activate returns true, the first
       # typed character opens the drilled view instead of seeding edit text.
-      if @on_cell_activate.try(&.call(cursor_rc))
-        return true
-      end
+      return true if activate_cell(cursor_rc)
 
-      # Proxy focus forwarding: forward text to the proxy-focused cell widget
-      if proxy = @proxy_focused_widget
+      # Proxy focus forwarding: forward text to the cell listening through the proxy
+      if proxy = proxy_listener
         proxy.on_text_input(char)
         return true
       end
 
-      # NOT "unhandled input". A focused matrix with instantiated cells has a destination for a
-      # character by construction, so reaching here means a precondition was violated — and the bare
-      # `false` this replaces turned that into silently lost user keystrokes rather than a visible
-      # failure. An empty cell set (no rows/cols, zero-size viewport) is the one legitimate case.
+      # A cell that takes no keyboard - read-only (a Text, a file list's Size column) or disabled, also one disabled
+      # while it holds the proxy - takes no text, like any such widget: ignored
+      if (cell = cursor_cell[0]) && !cell.takes_keyboard?
+        return false
+      end
+
+      # NOT "unhandled input". A cell taking the keyboard at the cursor holds the proxy by construction, so reaching
+      # here with cells instantiated means a precondition was violated: such a cell that never got the
+      # proxy, or no cell at the cursor at all. The bare `false` this replaces turned that into silently lost
+      # user keystrokes rather than a visible failure. An empty cell set (no rows/cols, zero-size viewport) is
+      # the one legitimate case.
       assert(@active_cells.empty?,
         "VirtualMatrix '#{id || "unnamed"}' received text at cursor #{cursor_rc} with " \
         "#{@active_cells.size} active cells but no proxy target — the character would be discarded")
@@ -576,7 +561,7 @@ module CrymbleUI
 
     # Draggable: ghost bounds = drag bounding box (spans the full multi-cell region)
     def drag_ghost_bounds : Rect?
-      src = @drag_source_cell || return nil
+      src = drag_source_cell || return nil
       adapter = @adapter || return nil
       # Window space (the ghost is drawn by the window): the drag box where it is painted in the matrix
       # (painted_rect - its visible part, a header's as placed), moved to where the matrix itself is painted
@@ -604,7 +589,7 @@ module CrymbleUI
     # has: DragManager may ask after a data change shrank the grid (a rebuild during the press), and a
     # stale coordinate is no drag.
     def get_drag_data : DragData?
-      if src = @drag_source_cell
+      if src = drag_source_cell
         if (adapter = @adapter) && adapter_has_cell?(adapter, src)
           name = adapter.cell_get_name(src[0], src[1])
           CellDragData.new(src[0], src[1], name, source_path: drag_path, owner_key: @drag_owner_key)
@@ -628,16 +613,15 @@ module CrymbleUI
       # while the button was held - takes the gesture over: its drag end puts back the committed source it
       # has now (the host's word, as built).
       unless @press_in_progress
-        @source_before_press = @drag_source_provisional ? nil : @drag_source_cell
+        @source_before_press = drag_source_provisional? ? nil : drag_source_cell
         @press_in_progress = true
       end
       # The drag crossed the threshold — the source is now committed, so its
       # decal may paint (it was provisional through the mouse-down candidate).
       if data.is_a?(CellDragData)
-        @drag_source_cell = {data.row, data.col}
+        @drag_source_cell.set({data.row, data.col})
       end
-      @drag_source_provisional = false
-      mark_drag_overlay_dirty
+      @drag_source_provisional.set(false)
     end
 
     # A drag ends without a mouse-up, so its press ends here. Dropped nowhere, the committed source the
@@ -645,8 +629,7 @@ module CrymbleUI
     # record - the host re-arms its source through on_cell_drop_handler.
     def on_drag_end(data : DragData, dropped : Bool)
       end_press(dropped ? nil : @source_before_press) if @press_in_progress
-      @drag_target_cell = nil
-      mark_drag_overlay_dirty
+      @drag_target_cell.set(nil)
     end
 
     # DropTarget: a cell of this grid's own, or another owner's where a cross handler takes it. A cell from
@@ -673,11 +656,7 @@ module CrymbleUI
     # accepts_drop? - a drag move, and once a frame while a drag is over it (DragManager#follow_pointer).
     private def drag_path : String
       segments = [] of String
-      node : Widget? = self
-      while node
-        segments << (node.id || id_less_segment(node))
-        node = node.parent
-      end
+      each_ancestor(self_too: true) { |node| segments << (node.id || id_less_segment(node)) }
       segments.reverse.join("/")
     end
 
@@ -711,17 +690,13 @@ module CrymbleUI
     end
 
     # Also called once a frame while the pointer is still (DragManager#follow_pointer): the overlay
-    # re-renders only when the cell under the pointer changed.
+    # re-renders only when the cell under the pointer changed (the Source's equality gate).
     def on_drag_over(data : DragData, position : Vec2)
-      cell = point_to_cell(position)
-      return if cell == @drag_target_cell
-      @drag_target_cell = cell
-      mark_drag_overlay_dirty
+      @drag_target_cell.set(point_to_cell(position))
     end
 
     def on_drag_leave(data : DragData)
-      @drag_target_cell = nil
-      mark_drag_overlay_dirty
+      @drag_target_cell.set(nil)
     end
   end
 end

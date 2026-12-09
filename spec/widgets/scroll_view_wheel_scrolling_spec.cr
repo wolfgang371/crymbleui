@@ -42,7 +42,7 @@ describe "ScrollView Mouse Wheel Scrolling" do
     renderer.render_frame(app)
 
     # Manually set scroll to middle position
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 100.0))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, 100.0)
     middle_offset = scroll_view.scroll_offset.y
 
     # Scroll up (positive delta = scroll up)
@@ -95,7 +95,7 @@ describe "ScrollView Mouse Wheel Scrolling" do
     max_scroll.should be > 0.0  # Sanity check: content is larger than viewport
 
     # Set scroll beyond maximum
-    scroll_view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, max_scroll + 100.0))
+    scroll_view.scroll_offset = CrymbleUI::Vec2.new(0.0, max_scroll + 100.0)
 
     # Try to scroll down more (should clamp to max)
     scroll_view.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), CrymbleUI::Vec2.new(100.0, 100.0))

@@ -64,11 +64,11 @@ module CrymbleUI
     reactive_property checked : Bool
     reactive_property check_state : CheckState
     theme_property text_color, checkbox_text
-    reactive_property box_scale : Int32, layout: true # Relative scale like font_scale: -2, -1, 0, +1, +2
+    reactive_property box_scale : Int32 # Relative scale like font_scale: -2, -1, 0, +1, +2
     theme_property box_color, checkbox_box
     theme_property check_color, checkbox_check
     reactive_property background_color : Color?
-    reactive_property spacing : Float64, layout: true
+    reactive_property spacing : Float64
 
     # Dynamic effective box size (always scales with zoom via FontSizing)
     def effective_box_size : Float64
@@ -147,7 +147,7 @@ module CrymbleUI
     end
 
     # Measure checkbox size
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       # Width: box + spacing + text width
       box = effective_box_size
       text_width = measure_text(text, font_size).width
@@ -160,15 +160,12 @@ module CrymbleUI
     end
 
     # Layout the checkbox at the given position
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      size = measure(constraints)
-      @bounds = Rect.new(position, size)
-    end
+    include LeafLayout
 
     # Toggle checked state and fire callback.
     # Auto-toggles so Checkbox works without a user-provided block
     # (e.g. as a VirtualMatrix cell or standalone widget).
-    def trigger_click
+    def on_click
       self.checked = !checked
       @on_click.try &.call
     end
@@ -229,6 +226,9 @@ module CrymbleUI
       actual_box_color = focus_highlighted? ? box_color.highlight(focus_brightness) : box_color
       # Calculate text color (highlight when focus_highlighted for visible flash)
       actual_text_color = focus_highlighted? ? text_color.highlight(focus_brightness) : text_color
+      # Disabled: the label dims, as a disabled Button's text does - the box and its mark keep theirs, so an
+      # empty-label box stays visibly there and its state readable
+      actual_text_color = actual_text_color.dimmed unless chain_enabled?
 
       primitives do
         if bg = background_color

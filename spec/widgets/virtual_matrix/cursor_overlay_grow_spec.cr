@@ -2,31 +2,52 @@ require "../../spec_helper"
 require "../../../src/widgets/virtual_matrix"
 require "../../../src/testing/test_renderer"
 
-# follow-up: lock the cursor-overlay clear-on-grow behavior that was previously UNTESTED.
-# On a grow WITHIN its (over-allocated) backend, the cursor overlay layer must be CLEARED so its
-# CachePolicy::Never highlight band repaints over a clean buffer (no stale short band). This is the
-# generic Layer#clear_on_grow mechanism; without it the layer is not cleared on such a grow (the
-# former per-widget guard in setup_cursor_overlay_layer). Mechanism-level (clear happened), not a
-# fragile pixel probe — the additive highlight's pixel appearance is left to a live check.
-describe "VirtualMatrix cursor overlay: clear-on-grow" do
-  it "clears the cursor overlay layer on a grow within its backend" do
-    renderer = CrymbleUI::Testing::TestRenderer.new(600, 600)
-    app = TestApp.new
-    matrix = CrymbleUI::VirtualMatrix.new(rows: 40, cols: 4, id: "cur")
-    app.root_widget = matrix
-    matrix.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 300.0)), CrymbleUI::Vec2.zero)
-    renderer.settle_rendering(app)
+# A grow WITHIN the cursor overlay's (over-allocated) backend: the column band reaches the new bottom and the overlay
+# holds no stale band. The overlay paints only its current highlight region, so the newly exposed area must not keep
+# the old (shorter) band - the column cursor would stop short of the last row. Stated on the overlay's PIXELS against
+# a matrix laid out at the grown size from the start, whatever repaints it: the overlay widget's re-layout to the new
+# size touches its derived node, and its layer repaints that damage.
+private def cog_matrix(height : Float64) : {CrymbleUI::Testing::TestRenderer, TestApp, CrymbleUI::VirtualMatrix}
+  renderer = CrymbleUI::Testing::TestRenderer.new(600, 600)
+  app = TestApp.new
+  matrix = CrymbleUI::VirtualMatrix.new(rows: 40, cols: 4, id: "cur")
+  app.root_widget = matrix
+  matrix.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, height)), CrymbleUI::Vec2.zero)
+  renderer.settle_rendering(app)
+  {renderer, app, matrix}
+end
 
+private def cog_pixels(layer : CrymbleUI::Layer) : Array(CrymbleUI::Color)
+  b = layer.backend.as(CrymbleUI::Testing::TestRenderBackend)
+  b.get_pixels(0, 0, layer.bounds.width.to_i, layer.bounds.height.to_i) # snap-exempt: whole-pixel layer bounds
+end
+
+describe "VirtualMatrix cursor overlay: a grow within its backend" do
+  it "repaints the column band to the new bottom, the overlay = one laid out at the grown size" do
+    renderer, app, matrix = cog_matrix(300.0)
     overlay = matrix.cursor_overlay_layer.not_nil!
     backend = overlay.backend.as(CrymbleUI::Testing::TestRenderBackend)
-    before = backend.clear_count
+    old_h = overlay.bounds.height
 
-    # Grow a little — small enough to stay within the over-allocated backend (no recreate), so the
-    # ONLY thing that can clear the overlay is clear_on_grow (not the !backend_fits_bounds? branch).
+    # Grow a little - small enough to stay within the over-allocated backend (no recreate), so nothing a new backend
+    # brings (a fresh, cleared surface) can make the overlay right
     matrix.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(400.0, 310.0)), CrymbleUI::Vec2.zero)
     renderer.render_frame(app)
 
-    overlay.backend.should be(backend)            # same backend object → not recreated → the clear is clear_on_grow's
-    (backend.clear_count - before).should be >= 1 # …and it was cleared
+    overlay.backend.should be(backend) # instrument: the same backend object, not recreated
+    (overlay.bounds.height > old_h).should be_true # instrument: the overlay layer grew
+    # the column band (cursor {0, 0}: column 0, from the top to the data's bottom) reaches into the grown strip
+    x, w = matrix.painted_col(0)
+    probe_x = (x + w / 2.0).to_i
+    probe_y = (overlay.bounds.height - 3.0).to_i
+    (probe_y >= old_h).should be_true # instrument: the probe lies in the newly exposed strip
+    backend.get_pixel(probe_x, probe_y).not_nil!.a.should be > 0_u8 # positive control: the band is painted there
+    # ...and nowhere a stale pixel: the overlay against one laid out at 310 from the start
+    _r, _a, fresh = cog_matrix(310.0)
+    fresh_overlay = fresh.cursor_overlay_layer.not_nil!
+    fresh_overlay.bounds.should eq(overlay.bounds) # instrument: the same geometry
+    mine = cog_pixels(overlay)
+    theirs = cog_pixels(fresh_overlay)
+    mine.zip(theirs).count { |(a, b)| a != b }.should eq(0)
   end
 end

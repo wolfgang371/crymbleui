@@ -1,6 +1,7 @@
 require "../spec_helper"
 require "../../src/crymble-ui"
 require "../../src/testing/test_renderer"
+require "../../src/testing/scrolled_layer_space_scene"
 
 # A LAYER INSIDE SCROLLED CONTENT is painted in its owner's content space (its buffer does not change when an ancestor
 # scrolls - only the composite moves), placed where it is drawn, and clipped by every scroller around it. Read from the
@@ -18,7 +19,7 @@ class SlsSwatch < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@width, @height)
   end
 
@@ -103,7 +104,7 @@ private def nested_views(above = 100.0, inner_height = 60.0, panel_x = 20.0) : {
 end
 
 private def scroll(app, renderer, id : String, x : Float64, y : Float64) : Nil
-  app.find(id).not_nil!.as(CrymbleUI::ScrollView).set_scroll_offset_for_test(CrymbleUI::Vec2.new(x, y))
+  app.find(id).not_nil!.as(CrymbleUI::ScrollView).scroll_offset = CrymbleUI::Vec2.new(x, y)
   renderer.settle_rendering(app)
 end
 
@@ -126,7 +127,7 @@ class SlsFill < CrymbleUI::Widget
     super(id: nil)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(constraints.max_width.finite? ? constraints.max_width : 40.0,
       constraints.max_height.finite? ? constraints.max_height : 10.0)
   end
@@ -175,7 +176,7 @@ class SlsBox < CrymbleUI::Widget
     add_child(child)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@width, @height)
   end
 
@@ -194,12 +195,12 @@ end
 class SlsScrollingFlush < CrymbleUI::LayerBox
   property arm : CrymbleUI::ScrollView? = nil
 
-  def pre_render_flush
-    super
-    if view = @arm
-      @arm = nil
-      view.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 20.0))
-    end
+  def pre_render_flush : Bool
+    ran = super
+    return ran unless view = @arm
+    @arm = nil
+    view.scroll_offset = CrymbleUI::Vec2.new(0.0, 20.0)
+    true
   end
 end
 
@@ -239,6 +240,18 @@ private def cell_pixel(renderer, grid, row, col, outer_scroll : CrymbleUI::Vec2)
 end
 
 describe "a layer inside scrolled content" do
+  # The real-GPU parity sweep's scene (CONFIG D, scrolled_layer_space), at the sweep's geometry and pace: what the
+  # sweep reads in the SFML window, read here in the headless one - every premise holds, and every probe; and no act
+  # of it is vacuous: skipped, its step fails.
+  it "holds the parity sweep's scrolled layer space scene at the sweep's geometry" do
+    scene = CrymbleUI::Testing::ScrolledLayerSpaceScene.scene
+    CrymbleUI::Testing::ParityScene.failures(scene, *CrymbleUI::Testing::ParityScene.twin(scene)).flatten.should be_empty
+  end
+
+  it "fails a step of the parity sweep's scrolled layer space scene whose act was skipped" do
+    CrymbleUI::Testing::ParityScene.vacuous_acts(CrymbleUI::Testing::ScrolledLayerSpaceScene.scene).should be_empty
+  end
+
   it "repaints its content where it is laid out after an ancestor scrolled" do
     app, renderer = nested_views
     inner = app.find("inner").not_nil!
@@ -254,15 +267,24 @@ describe "a layer inside scrolled content" do
   # A layer renders at its owner's content position exactly as laid out - not recovered from its window position
   # (content - scroll + scroll loses the last bit for some values; at whole or quarter pixels and 0.1 scroll steps
   # it never moved a pixel, so this is asserted on the origin itself).
+  #
+  # The owner's position is SYNTHETIC: written off the 1/256 layout grid through the raw `bounds=` after the last
+  # settle, so no layout pass puts it back on the grid. A laid-out position is on the grid, where the round trip is
+  # exact by construction and the sweep below would find nothing lossy; this write is the only source left that
+  # still exercises the path. The loss of power, stated: the example no longer shows that a real layout can produce
+  # such a position - only that the render origin is taken from the owner's position, not recovered from the
+  # window position, whatever that position is.
   it "keeps a scrolled layer's render origin exactly where its owner is laid out" do
-    app, _ = nested_views(panel_x: 19.8572680088178)
+    app, _ = nested_views
     inner = app.find("inner").not_nil!.as(CrymbleUI::ScrollView)
     outer = app.find("outer").not_nil!.as(CrymbleUI::ScrollView)
     layer = inner.layer.not_nil!
+    b = inner.bounds
+    inner.bounds = CrymbleUI::Rect.new(b.x + 0.8572680088178, b.y, b.width, b.height) # synthetic, off the grid
     lossy = 0
     (1..400).each do |k|
       s = k * 0.6180339887498949
-      outer.set_scroll_offset_for_test(CrymbleUI::Vec2.new(s, 0.0))
+      outer.scroll_offset = CrymbleUI::Vec2.new(s, 0.0)
       x = inner.absolute_bounds.x
       lossy += 1 unless (x - s) + s == x
       layer.content_rect.x.should eq(x)
@@ -737,7 +759,7 @@ describe "a layer inside scrolled content" do
     cell_pixel(renderer, grid, row, 1, CrymbleUI::Vec2.new(0.0, 60.0)).should eq(CELL)
   end
 
-  # The walks a frame takes (parent-chain steps: Widget.absolute_bounds_count) over four nested views in a scrolled
+  # The walks a frame takes (parent-chain steps: Widget::Counters.absolute_bounds_count) over four nested views in a scrolled
   # view, against HEAD before content-space layers, counted the same way (per step in every geometry walk) -
   # measured 909 steady, 2742 for an outer scroll, 3533 for a raise (repainting everything). Every layer's window
   # position now takes two walks (content rect, enclosing scroll) and the composite clip one per phase; a size is
@@ -763,12 +785,12 @@ describe "a layer inside scrolled content" do
     end
     steps = ->(change : -> Nil) do
       change.call
-      CrymbleUI::Widget.reset_absolute_bounds_count
+      CrymbleUI::Widget::Counters.absolute_bounds_count = 0
       renderer.render_frame(app)
-      CrymbleUI::Widget.absolute_bounds_count
+      CrymbleUI::Widget::Counters.absolute_bounds_count
     end
     steps.call(->{ nil })
-    (steps.call(->{ app.find("outer").not_nil!.as(CrymbleUI::ScrollView).set_scroll_offset_for_test(CrymbleUI::Vec2.new(6.0, 30.0)) }) <= 2742).should be_true
+    (steps.call(->{ app.find("outer").not_nil!.as(CrymbleUI::ScrollView).scroll_offset = CrymbleUI::Vec2.new(6.0, 30.0) }) <= 2742).should be_true
     (steps.call(->{ nil }) <= 909).should be_true
     (steps.call(->{ app.find("p").not_nil!.as(CrymbleUI::WindowPanel).bring_to_front }) <= 3533).should be_true
   end

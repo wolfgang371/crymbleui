@@ -18,10 +18,8 @@ class ComboBoxZoomTestApp < CrymbleUI::App
       id: "combo"
     )
 
-    vstack.children << combo
-    combo.parent = vstack
-    window.children << vstack
-    vstack.parent = window
+    vstack.add_child(combo)
+    window.add_child(vstack)
 
     window
   end

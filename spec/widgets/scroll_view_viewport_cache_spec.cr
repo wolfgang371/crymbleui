@@ -156,7 +156,7 @@ describe "ScrollView viewport_cache integration" do
       renderer.primitive_count.should be < 50  # Much less than full re-render
     end
 
-    it "wipes textures for widgets that scroll out of viewport" do
+    it "holds no surface for widgets that scroll out of viewport" do
       renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
       app = TestApp.new
       window = CrymbleUI::Window.new("Test", 400, 300)
@@ -169,26 +169,29 @@ describe "ScrollView viewport_cache integration" do
       window.add_child(scroll_view)
       app.root_widget = window
 
-      renderer.render_frame(app)
-
-      # Get first button
+      renderer.settle_rendering(app)
       first_button = vstack.children.first
+      viewport = scroll_view.content_layer.not_nil!.bounds
+      first_button.viewport_bounds.intersects(viewport).should be_true # instrument: it is visible at first
+      shown_at_start = vstack.children.count(&.viewport_bounds.intersects(viewport))
 
-      # First button should have widget_backend initially (it's visible)
-      first_button.widget_backend.should_not be_nil
-
-      # Scroll down a lot (first button should scroll out)
+      # Scroll down step by step, a frame each (the first button and many after it scroll out). What the
+      # content holds is counted on the GPU ledger: no widget surface at all (the layer repaints damage) -
+      # never one per widget scrolled past.
+      CrymbleUI::GpuWork.reset
       50.times do
         scroll_view.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -1.0), CrymbleUI::Vec2.new(200.0, 150.0))
+        renderer.render_frame(app)
       end
-      renderer.render_frame(app)
-
-      # First button should have widget_backend wiped (it's out of viewport)
-      first_button.widget_backend.should be_nil
+      first_button.viewport_bounds.intersects(viewport).should be_false # instrument: it scrolled out
+      passed = vstack.children.count { |c| c.viewport_bounds.bottom < viewport.top }
+      passed.should be > shown_at_start # instrument: more widgets left than the viewport holds
+      held = CrymbleUI::GpuWork.surfaces_created - CrymbleUI::GpuWork.surfaces_released
+      held.should be <= 2, "#{held} more surfaces held after #{passed} widgets scrolled out" # a realloc's slack
     end
 
     # REMOVED: Superficial test "re-renders widgets that scroll back INTO viewport"
-    # Only checked widget_backend != nil, not visual correctness
+    # Only checked that a per-widget surface existed, not visual correctness
     # Replaced with pixel-based tests below
   end
 
@@ -1043,9 +1046,11 @@ describe "ScrollView viewport_cache integration" do
   end
 
   describe "pure container cache bug" do
-    it "pure containers (VStack/HStack) do not have widget_backend" do
-      # Pure containers with no visual primitives should never create widget_backend.
-      # Creating and blitting uninitialized textures would cause artifacts.
+    it "pure containers (VStack/HStack) get no surface and paint nothing" do
+      # Pure containers with no visual primitives should never get a surface of their own: creating and
+      # blitting an uninitialized texture would cause artifacts. Asked whatever the layer's model: no surface
+      # the size of a container is made (the census), and the gaps between the buttons, where only the
+      # containers lie, show the layer's own background after the scroll round trip.
       renderer = CrymbleUI::Testing::TestRenderer.new(400, 300)
       app = TestApp.new
       window = CrymbleUI::Window.new("Test", 400, 300)
@@ -1070,27 +1075,47 @@ describe "ScrollView viewport_cache integration" do
       renderer.settle_rendering(app)
 
       # Scroll down and back up (triggers cache path for returning widgets)
+      CrymbleUI::Testing::TestRenderBackend.census_start
+      deepest = 0.0
       10.times do
         scroll_view.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, -3.0), CrymbleUI::Vec2.new(200.0, 150.0))
         renderer.render_frame(app)
+        deepest = {deepest, scroll_view.scroll_offset.y}.max
       end
       10.times do
         scroll_view.on_mouse_wheel(CrymbleUI::Vec2.new(0.0, 3.0), CrymbleUI::Vec2.new(200.0, 150.0))
         renderer.render_frame(app)
       end
+      created = CrymbleUI::Testing::TestRenderBackend.census_take.reject(&.scratch)
+      deepest.should be > 0.0                      # instrument: it scrolled...
+      scroll_view.scroll_offset.y.should eq(0.0) # ...and came back
 
-      # KEY ASSERTION: Pure containers should NOT have widget_backend
-      # If they do, we're wasting memory and risking artifact bugs
-      vstack.widget_backend.should be_nil
+      # KEY ASSERTION: no surface was made for a pure container
+      # If one was, we're wasting memory and risking artifact bugs
+      containers = [vstack.as(CrymbleUI::Widget)] + vstack.children
+      sizes = containers.map { |c| {c.bounds.width.round.to_i, c.bounds.height.round.to_i} }.to_set
+      created.select { |b| sizes.includes?({b.width, b.height}) }.should be_empty
 
-      # Check HStacks too
-      hstacks_with_backend = vstack.children.count { |c| c.widget_backend != nil }
-      hstacks_with_backend.should eq(0)
+      # ...and the containers paint nothing: a column in each gap between two buttons of a visible row shows
+      # the content layer's background, over the row's whole height
+      layer = scroll_view.content_layer.not_nil!
+      gaps = 0
+      vstack.children.each do |row|
+        row.children.each_cons_pair do |a, b|
+          shown = shown_pixels(row)
+          next if shown.empty? # a row its ancestors cut away entirely
+          x = ((a.bounds.right + b.bounds.x) / 2 - row.bounds.x).to_i
+          next unless x < shown.first.size
+          shown.each { |line| line[x].should eq(layer.background_color) }
+          gaps += 1
+        end
+      end
+      gaps.should be > 0 # instrument: gaps were read
     end
   end
 
   describe "visual correctness - no missing rows" do
-    it "all rows in viewport range are visible (no gaps)", tags: "slow" do
+    it "all rows in viewport range are visible (no gaps)" do
       # BUG: Screenshot shows rows 14-15 missing between rows 4-13 and 16-17
       # This test creates unique-colored rows and verifies NO gaps exist
       renderer = CrymbleUI::Testing::TestRenderer.new(400, 400)

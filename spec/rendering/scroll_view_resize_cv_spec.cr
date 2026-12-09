@@ -23,7 +23,7 @@ private class CvCell < CrymbleUI::Widget
     super(id: id)
   end
 
-  def measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
     CrymbleUI::Size.new(@w, @h)
   end
 
@@ -82,7 +82,7 @@ describe "ScrollView viewport-cache coherency across scroll + resize (cv)" do
     renderer, app, _panel, sv = make_cv_scrollview
     cl = sv.content_layer.not_nil!
 
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(cl.cache_extent + 40.0, cl.cache_extent + 40.0))
+    sv.scroll_offset = CrymbleUI::Vec2.new(cl.cache_extent + 40.0, cl.cache_extent + 40.0)
     renderer.render_frame(app)
     renderer.settle_rendering(app)
 
@@ -93,7 +93,7 @@ describe "ScrollView viewport-cache coherency across scroll + resize (cv)" do
     renderer, app, panel, sv = make_cv_scrollview
     cl = sv.content_layer.not_nil!
 
-    sv.set_scroll_offset_for_test(CrymbleUI::Vec2.new(cl.cache_extent + 20.0, cl.cache_extent + 20.0))
+    sv.scroll_offset = CrymbleUI::Vec2.new(cl.cache_extent + 20.0, cl.cache_extent + 20.0)
     renderer.render_frame(app)
 
     right = panel.x + panel.width

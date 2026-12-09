@@ -6,6 +6,13 @@ require "../../src/widgets/window"
 class ClosablePanelApp < CrymbleUI::App
     state show_panel : Bool = true
 
+    # The window's clear colour: a fixture colour, so "the panel is gone" is "this colour shows there"
+    BACKGROUND = CrymbleUI::Color.new(30, 90, 60, 255)
+
+    def app_background_color : CrymbleUI::Color?
+        BACKGROUND
+    end
+
     def build : CrymbleUI::Widget
         window("Test", 400, 300) do
             if @show_panel
@@ -24,21 +31,25 @@ describe "Closed panel ghost rendering" do
         app.build_tree
         renderer.settle_rendering(app)
 
-        # Record pixel at title bar area while panel is open
-        pixel_open = renderer.backend.get_pixel(75, 55)
+        # The window background shows away from the panel; the open panel's title bar and body (the ghost a
+        # still-composited closed panel leaves) both differ from it
+        background = ClosablePanelApp::BACKGROUND
+        renderer.backend.get_pixel(350, 280).should eq(background)
+        background.should_not eq(CrymbleUI::Theme.current.panel_background)
+        renderer.backend.get_pixel(75, 55).should_not eq(background)
+        renderer.backend.get_pixel(150, 150).should_not eq(background)
 
-        # Close via X button (@closed = true, panel stays in tree)
+        # Close it the way a user does: click its X button (the panel stays in the tree, closed)
         panel = app.find("panel").not_nil!.as(CrymbleUI::WindowPanel)
-        panel.close
-        app.rebuild
-        renderer.render_frame(app)
+        x_button = panel.close_button_rect
+        renderer.mouse_down(x_button.x + x_button.width / 2, x_button.y + x_button.height / 2)
+        renderer.mouse_up(x_button.x + x_button.width / 2, x_button.y + x_button.height / 2)
+        renderer.settle_rendering(app) # the close requests a rebuild
 
-        # Panel still in tree but closed
-        new_panel = app.find("panel").not_nil!.as(CrymbleUI::WindowPanel)
-        new_panel.closed.should be_true
+        app.find("panel").not_nil!.as(CrymbleUI::WindowPanel).closed.should be_true
 
-        # Pixel at panel area should NOT be the panel's title bar color anymore
-        pixel_closed = renderer.backend.get_pixel(75, 55)
-        pixel_closed.should_not eq(pixel_open)
+        # Where the panel was, the window shows its plain background: no title bar, no body
+        renderer.backend.get_pixel(75, 55).should eq(background)
+        renderer.backend.get_pixel(150, 150).should eq(background)
     end
 end

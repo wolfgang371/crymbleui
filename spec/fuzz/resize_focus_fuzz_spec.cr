@@ -155,11 +155,13 @@ describe "FUZZ: resize + focus invariants (prototype)" do
     root = CrymbleUI::VStack.new(spacing: 0.0, padding: 0.0)
     root.add_child(above)
     root.add_child(matrix)
+    # In a Window, as every app's tree is: a combo with no window above it raises when it opens
+    window = CrymbleUI::Window.new("combo", 600, 400)
+    window.add_child(root)
     renderer = CrymbleUI::Testing::TestRenderer.new(600, 400)
     app = TestApp.new
-    app.root_widget = root
+    app.root_widget = window
     app.build_tree
-    root.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(600.0, 400.0)), CrymbleUI::Vec2.zero)
     renderer.render_frame(app)
     fm = CrymbleUI::Widget.focus_manager
 
@@ -189,11 +191,13 @@ describe "FUZZ: resize + focus invariants (prototype)" do
     root.add_child(above)
     root.add_child(matrix)
     root.add_child(below)
+    # In a Window, as every app's tree is: a combo with no window above it raises when it opens
+    window = CrymbleUI::Window.new("fuzz", 600, 500)
+    window.add_child(root)
     renderer = CrymbleUI::Testing::TestRenderer.new(600, 500)
     app = TestApp.new
-    app.root_widget = root
+    app.root_widget = window
     app.build_tree
-    root.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(600.0, 500.0)), CrymbleUI::Vec2.zero)
     renderer.render_frame(app)
     fm = CrymbleUI::Widget.focus_manager
     siblings = [above, below] of CrymbleUI::Widget

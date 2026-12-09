@@ -4,13 +4,13 @@ require "../../../src/testing/test_renderer"
 
 # FUNCTIONAL ruler-render harness.
 #
-# cv-coherency EXCLUDES sticky layers (its immediate-mode validator mis-positions them), and the other
-# ruler specs assert dirty_widgets.size — an INTERNAL proxy that can't tell "ruler re-rendered correctly"
-# from "stale cached pixels blitted." This harness closes that gap: it samples the ruler's RENDERED backend
-# region before and after a scroll. The column ruler scrolls with X (labels shift), the row ruler with Y. A
+# cv-coherency EXCLUDED sticky layers while they kept the texture path (its immediate-mode validator
+# mis-positions them there), and the other ruler specs once asserted only that a band was MARKED — an INTERNAL
+# proxy that can't tell "ruler re-rendered correctly" from "stale cached pixels shown." This harness closes that
+# gap: it samples the ruler's RENDERED backend region before and after a scroll. The column ruler scrolls with X (labels shift), the row ruler with Y. A
 # correct re-render SHIFTS the labels/borders → the sampled region DIFFERS; the ruler-desync bug (stale
 # cache, no re-render) leaves it IDENTICAL. This is the guard that makes it safe to land the rulers'
-# auto-capture (Dynamic + on_dirty) — without it, dirty_widgets.size==1 can pass while the pixels are stale.
+# auto-capture (Dynamic + on_dirty) — without it, a band marked for render can pass while the pixels are stale.
 
 private def setup_ruler_matrix(vw = 400.0, vh = 300.0)
   matrix = CrymbleUI::VirtualMatrix.new(rows: 40, cols: 40, id: "ruler_harness")
@@ -21,10 +21,11 @@ private def setup_ruler_matrix(vw = 400.0, vh = 300.0)
   {matrix, app}
 end
 
-# 2 sticky header rows + cols (mirrors ruler_cursor_nav). With sticky cells, a scroll triggers
-# reposition_sticky_cells → mark_needs_clear_and_render (render-all), which WIPES the auto-capture enqueue —
-# so the rulers must re-render via render-all here, not via dirty_widgets. This is the case the
-# dirty_widgets.size specs couldn't validate functionally.
+# 2 sticky header rows + cols (mirrors ruler_cursor_nav). With sticky cells, a scroll runs
+# reposition_sticky_cells, which marks the bands themselves (a render mark whose record diff repaints what changed; on
+# the texture path, since removed, a clear-and-render-all that WIPED the auto-capture enqueue). The ruler must show the
+# scrolled labels - by its own repaint as damage, never by a mark alone. This is the case the mark-only specs couldn't
+# validate functionally.
 class StickyRulerHarnessAdapter
   include CrymbleUI::Widgets::VirtualMatrix::MatrixAdapter
 

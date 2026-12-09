@@ -100,7 +100,7 @@ describe "Scroll Navigation Bugs" do
 
       # Scroll the view down so btn0 is no longer visible
       # Simulate keyboard-triggered scroll (e.g., focus moved to btn15)
-      vscroll.set_scroll_offset_for_test(CrymbleUI::Vec2.new(0.0, 400.0))
+      vscroll.scroll_offset = CrymbleUI::Vec2.new(0.0, 400.0)
 
       # BUG: btn0 should no longer be hovered since it's off-screen
       # Currently this fails because hover isn't cleared on scroll
@@ -192,6 +192,36 @@ describe "Scroll Navigation Bugs" do
     end
   end
 
+  describe "Nested ScrollViews" do
+    # The NEAREST scroll view above the focused widget decides its arrows. Mutation: the outermost one (down would be
+    # blocked, right would leave the inner view).
+    it "a vertical view inside a horizontal one takes up/down and keeps left/right" do
+      window = CrymbleUI::Window.new("Test", 900, 400)
+      outer = CrymbleUI::ScrollView.new(direction: CrymbleUI::ScrollDirection::Horizontal, id: "outer")
+      row = CrymbleUI::HStack.new(spacing: 10.0)
+      inner = CrymbleUI::ScrollView.new(direction: CrymbleUI::ScrollDirection::Vertical, id: "inner")
+      column = CrymbleUI::VStack.new(spacing: 5.0)
+      top = CrymbleUI::Button.new("Top", id: "top") { }
+      below = CrymbleUI::Button.new("Below", id: "below") { }
+      column.add_child(top)
+      column.add_child(below)
+      inner.set_content(column)
+      row.add_child(inner)
+      row.add_child(CrymbleUI::Button.new("Beside", id: "beside") { })
+      outer.set_content(row)
+      window.add_child(outer)
+      window.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(900.0, 400.0)), CrymbleUI::Vec2.zero)
+
+      fm = CrymbleUI::FocusManager.new
+      CrymbleUI::Widget.focus_manager = fm
+      fm.focus(top)
+      fm.navigate(:right, root: window)
+      fm.focused_widget.should eq(top), "right is across the inner (vertical) view: it stays"
+      fm.navigate(:down, root: window)
+      fm.focused_widget.should eq(below), "down is along the inner view"
+    end
+  end
+
   describe "Direction-restricted ScrollView navigation" do
     it "only allows up/down in vertical ScrollView" do
       window, vscroll, _, _, vbuttons, _, _ = create_three_panel_layout
@@ -273,6 +303,32 @@ describe "Scroll Navigation Bugs" do
       fm.navigate(:right, root: window)
       fm.focused_widget.should eq(both_buttons[1][2]), "cursor-right in Both ScrollView should work"
     end
+
+    # The view's axes block an arrow across them even where its own content has a widget that way. Mutation: a
+    # view that allows every arrow (the content's neighbour would take the focus).
+    {% for spec in [{"Vertical", "HStack", :right, :left}, {"Horizontal", "VStack", :down, :up}] %}
+      it "a {{ spec[0].id }} view keeps {{ spec[2].id }} and {{ spec[3].id }} out though its content has a neighbour there" do
+        window = CrymbleUI::Window.new("Test", 900, 400)
+        view = CrymbleUI::ScrollView.new(direction: CrymbleUI::ScrollDirection::{{ spec[0].id }}, id: "view")
+        stack = CrymbleUI::{{ spec[1].id }}.new(spacing: 5.0)
+        first = CrymbleUI::Button.new("First", id: "first") { }
+        second = CrymbleUI::Button.new("Second", id: "second") { }
+        stack.add_child(first)
+        stack.add_child(second)
+        view.set_content(stack)
+        window.add_child(view)
+        window.layout(CrymbleUI::BoxConstraints.tight(CrymbleUI::Size.new(900.0, 400.0)), CrymbleUI::Vec2.zero)
+
+        fm = CrymbleUI::FocusManager.new
+        CrymbleUI::Widget.focus_manager = fm
+        fm.focus(first)
+        fm.navigate({{ spec[2] }}, root: window)
+        fm.focused_widget.should eq(first), "{{ spec[2].id }} is across the view: it stays"
+        fm.focus(second)
+        fm.navigate({{ spec[3] }}, root: window)
+        fm.focused_widget.should eq(second), "{{ spec[3].id }} is across the view: it stays"
+      end
+    {% end %}
 
     it "stays at edges without crossing panels" do
       window, vscroll, hscroll, both, vbuttons, hbuttons, both_buttons = create_three_panel_layout

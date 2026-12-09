@@ -71,12 +71,13 @@ private def scroll_to(renderer, app, m, x : Float64, y : Float64) : Nil
 end
 
 # Where a cell's FIRST line of text is painted, in the matrix's space (a content cell paints a whole
-# scroll away from its box, which lives in content space).
+# scroll away from its box, which lives in content space). Read from the primitives the cell DRAWS: a fresh
+# to_primitives would re-place its ink and overwrite the placement its widget remembers for the repaint predictor.
 private def ink_y(m, key) : Float64
   w = m.active_cells[key]
   content = key[0] >= m.sticky_row_count && key[1] >= m.sticky_col_count
   w.absolute_bounds.y - (content ? m.painted_scroll.y : 0.0) +
-    w.to_primitives(w.bounds).select(CrymbleUI::DrawText).first.position.y
+    w.get_primitives(w.bounds).select(CrymbleUI::DrawText).first.position.y
 end
 
 private def number_y(m, row : Int32) : Float64?

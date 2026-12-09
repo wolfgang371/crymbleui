@@ -3,8 +3,8 @@ require "../../src/testing/test_renderer"
 
 # The vanishing-widget bug, pinned behaviorally on the PUBLIC device_pixel_span seam:
 # a widget spanning layer-local [-0.5, 0.5) genuinely covers device pixel 0, but
-# truncate-both-edges computed span 0 — and render_single_widget drops any widget
-# with width <= 0, so a 1px hairline scrolled half past the top/left edge VANISHED
+# truncate-both-edges computed span 0 — and the renderer drops any widget with a
+# device span of width <= 0, so a 1px hairline scrolled half past the top/left edge VANISHED
 # at fractional zoom. Floor-both-edges (PixelSnap.span) yields the correct 1.
 
 describe "device_pixel_span" do

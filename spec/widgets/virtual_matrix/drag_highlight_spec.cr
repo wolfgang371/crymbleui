@@ -56,7 +56,7 @@ describe "VirtualMatrix drag highlight" do
       _r, _app, matrix = build_probe_matrix
       matrix.on_mouse_down(CrymbleUI::Vec2.new(80.0, 50.0))
       # Source is set (so DragManager can build the ghost) but PROVISIONAL.
-      matrix.@drag_source_cell.should_not be_nil
+      matrix.drag_source_cell.should_not be_nil
       matrix.drag_source_provisional?.should be_true
       drag_decals(matrix).size.should eq(0)
     end
@@ -75,7 +75,7 @@ describe "VirtualMatrix drag highlight" do
       renderer, _app, matrix = build_probe_matrix
       renderer.mouse_down(80.0, 50.0)
       renderer.mouse_up(80.0, 50.0)
-      matrix.@drag_source_cell.should be_nil
+      matrix.drag_source_cell.should be_nil
       drag_decals(matrix).size.should eq(0)
     end
   end
@@ -126,10 +126,10 @@ describe "VirtualMatrix drag highlight" do
     it "paints an OPAQUE fill and takes see-through from layer opacity, not fill alpha" do
       renderer, app, matrix = build_probe_matrix
       matrix.drag_source_cell = {2, 1}
-      matrix.mark_drag_overlay_dirty
+      matrix.mark_drag_overlay_dirty # a host's cut and its public signal (Embrace's cut makes both calls)
       renderer.settle_rendering(app)
       layer = matrix.drag_overlay_layer.not_nil!
-      rect = drag_decals(matrix).first
+      rect = drag_decals(matrix).first # instrument: the decal is emitted (first raises on none)
       lx = (rect.bounds.x + rect.bounds.width / 2).to_i
       ly = (rect.bounds.y + rect.bounds.height / 2).to_i
       # A semi-transparent fill on a Normal-blend RT is the bug: the GPU premultiplies
@@ -152,7 +152,7 @@ describe "VirtualMatrix drag highlight" do
         CrymbleUI::Theme.set({{theme}})
         renderer, app, matrix = build_probe_matrix
         matrix.drag_source_cell = {2, 1}
-        matrix.mark_drag_overlay_dirty
+        matrix.mark_drag_overlay_dirty # a host's cut and its public signal
         renderer.settle_rendering(app)
 
         layer = matrix.drag_overlay_layer.not_nil!

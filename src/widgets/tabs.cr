@@ -40,7 +40,7 @@ module CrymbleUI
       owner.try { |t| t.active == @index } || false
     end
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       text_size = measure_text(@text, font_size)
       # + the inset, so an inactive tab keeps its full text height while sitting lower.
       constraints.constrain(Size.new(
@@ -49,9 +49,7 @@ module CrymbleUI
       ))
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      @bounds = Rect.new(position, measure(constraints))
-    end
+    include LeafLayout
 
     # Three signals, deliberately redundant, because one was not enough — the first version paired
     # a structurally correct idea (the active tab merges into its page) with the loudest colour in
@@ -98,6 +96,7 @@ module CrymbleUI
         # Both labels read on their own background; panel_title_text is white, which was legible
         # on the old saturated fill and would be invisible on this one.
         label_color = is_active ? text_color : text_color.with_alpha(170)
+        label_color = label_color.dimmed unless chain_enabled? # a disabled Tabs' headers dim, as a Button's text
         draw_text(@text, Vec2.new(PADDING_X, vcentered_text_y(bottom + top, font_scale)), label_color, font_scale)
       end
     end
@@ -113,20 +112,14 @@ module CrymbleUI
     def takes_activation_keys? : Bool
       true
     end
-
-    def trigger_click
-      on_click
-    end
   end
 
   # A strip of tabs over a set of pages: one page is shown, the rest are BUILT BUT HIDDEN.
   #
   # "Hidden" means kept in the tree with zero bounds, the rule TreeNode already follows for
-  # collapsed children — and here it is load-bearing beyond rendering. Shortcuts are registered
-  # at BUILD time into the ShortcutManager, scoped to the panel, and dispatch resolves
-  # panel -> shortcut -> handler without consulting visibility. Building pages lazily would
-  # therefore silently disarm every shortcut the hidden page declared, and would hide its
-  # widgets from `find` (and so from every headless test). Both are pinned by tabs_spec.
+  # collapsed children: a hidden page's widgets stay findable (and so reachable by every headless
+  # test), and they do not act - as in Qt, a widget that is not shown fires no shortcut and takes
+  # no keyboard (Widget#acts? reads shows?). Both are pinned by tabs_spec.
   #
   # `active` is a reconciling reactive property: embrace rebuilds its whole tree on all sorts of
   # events, and the tab the user is on must survive that.
@@ -139,15 +132,13 @@ module CrymbleUI
     # OWN bottom edge, so a zero height would put it along the top of the strip and invert the
     # whole effect — the tabs would look as if they hung from a rail instead of standing on one.
     # (Measured: it really did come out 0 high until this asked.)
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       strip = parent.try(&.parent)
       height = strip.try(&.children.compact_map(&.as?(TabHeader)).map(&.measure(constraints).height).max?) || 0.0
       constraints.constrain(Size.new(0.0, height))
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      @bounds = Rect.new(position, measure(constraints))
-    end
+    include LeafLayout
 
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
       primitives do
@@ -164,30 +155,22 @@ module CrymbleUI
   # framed body there is nothing for the active tab to merge INTO, which is why the first version
   # had to lean entirely on colour.
   class TabPage < VStack
-    # NO to_primitives, deliberately — a PURE container, the rule TreeNode states and explains:
-    # a container that paints its own area over-paints the children a selective re-render did not
-    # touch. The body boundary Wolfgang asked for has to come from something that is not the
-    # children's own parent; drawing it here was tried and is not it.
+    # NO to_primitives: a pure container. The body boundary comes from the TabEdge leaves, not from the
+    # page painting its own area.
   end
 
   # One edge of the body box: a leaf that fills ITSELF with the border colour, one pixel thick.
   #
-  # Thin on purpose, and it is the whole design. Anything that COVERS the body — the page itself,
-  # a parent, or a sibling laid over it — blits its full area over any child a selective
-  # re-render did not touch, and the toolbar disappears for the length of a resize drag. Measured
-  # three times: with a custom to_primitives, with VStack's own supported `background_color`, and
-  # with a transparent full-area overlay. An edge covers only the pixels it means to paint, so
-  # there is nothing left to over-paint.
+  # Thin on purpose: an edge covers only the pixels it means to paint, and a sibling laid over the body
+  # would break the sibling no-overlap law.
   class TabEdge < Widget
     include PrimitiveBuilder
 
-    def measure(constraints : BoxConstraints) : Size
+    def perform_measure(constraints : BoxConstraints) : Size
       constraints.constrain(Size.new(constraints.max_width, constraints.max_height))
     end
 
-    def perform_layout(constraints : BoxConstraints, position : Vec2)
-      @bounds = Rect.new(position, measure(constraints))
-    end
+    include LeafLayout
 
     def to_primitives(bounds : Rect) : Array(DrawPrimitive)
       primitives do
@@ -196,6 +179,7 @@ module CrymbleUI
     end
   end
 
+  # A page moved away (add_child of it elsewhere, or remove_child) leaves its header behind: unsupported for now.
   class Tabs < Widget
     # Tabs touch: their own side borders divide them, the way a row of tabs actually looks.
     STRIP_SPACING = 0.0
@@ -204,7 +188,7 @@ module CrymbleUI
     # Which page is shown. `layout` because swapping pages changes what occupies the box, and
     # `reconcile` because embrace rebuilds its whole tree on all sorts of events and the tab the
     # user is on must survive that (the same reason TreeNode#expanded reconciles).
-    reactive_property active : Int32 = 0, layout: true, reconcile: true
+    reactive_property active : Int32 = 0, reconcile: true
 
     getter strip : HStack
     @baseline : Expanded
@@ -250,37 +234,62 @@ module CrymbleUI
       pages[active]?
     end
 
-    # The strip, the active page and the frame - the hidden pages stay built (their shortcuts fire) but are no
-    # Tab stops.
-    def shown_children : Array(Widget)
-      hidden = pages.reject(&.same?(active_page))
-      @children.reject { |c| hidden.any?(&.same?(c)) }
+    # The strip, the active page and the frame - the hidden pages stay built (findable) but do not act (Widget#acts?:
+    # no shortcut of theirs fires, none of theirs is a Tab stop). O(1): page i is child i + 1, after the strip.
+    def shows?(child : Widget) : Bool
+      child.same?(@strip) || @edges.any?(&.same?(child)) || child.same?(@children[active + 1]?)
     end
 
-    def measure(constraints : BoxConstraints) : Size
-      strip_size = @strip.measure(BoxConstraints.loose(Size.new(constraints.max_width, constraints.max_height)))
-      page_constraints = BoxConstraints.loose(Size.new(
-        constraints.max_width,
-        Math.max(0.0, constraints.max_height - strip_size.height)
-      ))
-      page_size = active_page.try(&.measure(page_constraints)) || Size.new(0.0, 0.0)
+    # The width first; then the strip is measured with the constraint perform_layout gives it (`strip_constraints`:
+    # tight at the width), and the page in the PAGE BOX it is laid out in - inset by the border on its left, right
+    # and below, TIGHT (see perform_layout): as wide as the box less 2 BORDER, and its height within what the box
+    # leaves under the strip less the border below.
+    def perform_measure(constraints : BoxConstraints) : Size
+      page = active_page
       # Take the WHOLE width when there is a box to fill, the way a tab container should: the
       # strip is a rail the pages hang under, and a rail that stops after the last tab reads as a
-      # row of buttons. Falls back to the natural width only when the width is unbounded.
-      natural_width = Math.max(strip_size.width, page_size.width)
-      width = constraints.max_width.finite? ? Math.max(constraints.max_width, natural_width) : natural_width
-      constraints.constrain(Size.new(width, strip_size.height + page_size.height))
+      # row of buttons. Falls back to the natural width only when the width is unbounded: the strip's and the
+      # page's natural widths, each asked with the width unbounded.
+      width = if constraints.max_width.finite?
+                constraints.max_width
+              else
+                strip_natural = @strip.measure(BoxConstraints.new(max_height: constraints.max_height))
+                page_height = page_extent(constraints.max_height, strip_natural.height)
+                natural = page.try(&.measure(BoxConstraints.new(max_height: page_height)))
+                Math.max(strip_natural.width, (natural.try(&.width) || 0.0) + BORDER * 2)
+              end
+      width = constraints.constrain(Size.new(width, 0.0)).width
+      sh = @strip.measure(strip_constraints(width, constraints)).height
+      page_width = Math.max(0.0, width - BORDER * 2)
+      page_size = page.try(&.measure(BoxConstraints.new(
+        min_width: page_width, max_width: page_width,
+        min_height: page_extent(constraints.min_height, sh), max_height: page_extent(constraints.max_height, sh)
+      ))) || Size.new(0.0, 0.0)
+      constraints.constrain(Size.new(width, sh + page_size.height + BORDER))
     end
 
-    def min_intrinsic_height(width : Float64) : Float64
-      sh = @strip.measure(BoxConstraints.loose(Size.new(width, Float64::MAX))).height
-      sh + (active_page.try(&.min_intrinsic_height(width)) || 0.0)
+    # The strip's constraint, in measure and layout alike: TIGHT at the Tabs' width, within its height bound
+    private def strip_constraints(width : Float64, constraints : BoxConstraints) : BoxConstraints
+      BoxConstraints.new(min_width: width, max_width: width, min_height: 0.0, max_height: constraints.max_height)
     end
 
-    def min_intrinsic_width(height : Float64) : Float64
+    # A Tabs extent less the strip and the border below: the page box's (INFINITY stays unbounded)
+    private def page_extent(extent : Float64, strip_height : Float64) : Float64
+      Math.max(0.0, extent - strip_height - BORDER)
+    end
+
+    # The page's floor in the page box (2 BORDER narrower), plus the strip and the border below
+    def perform_min_intrinsic_height(width : Float64) : Float64
+      sh = @strip.measure(BoxConstraints.loose(Size.new(width, Float64::INFINITY))).height
+      sh + (active_page.try(&.min_intrinsic_height(Math.max(0.0, width - BORDER * 2))) || 0.0) + BORDER
+    end
+
+    # The page's floor at the page box's height, plus the border on each side; at least the strip
+    def perform_min_intrinsic_width(height : Float64) : Float64
+      strip = @strip.measure(BoxConstraints.loose(Size.new(Float64::INFINITY, height)))
       Math.max(
-        @strip.measure(BoxConstraints.loose(Size.new(Float64::MAX, height))).width,
-        active_page.try(&.min_intrinsic_width(height)) || 0.0
+        strip.width,
+        (active_page.try(&.min_intrinsic_width(page_extent(height, strip.height))) || 0.0) + BORDER * 2
       )
     end
 
@@ -291,10 +300,7 @@ module CrymbleUI
       # Width TIGHT, not loose: the strip must span the whole box so its trailing Expanded has
       # room to carry the baseline past the last tab. Laid out loosely it shrank to the tabs and
       # the filler came out zero wide — measured, and the baseline example holds it.
-      @strip.layout(
-        BoxConstraints.new(min_width: size.width, max_width: size.width, min_height: 0.0, max_height: size.height),
-        Vec2.new(0.0, 0.0)
-      )
+      @strip.layout(strip_constraints(size.width, constraints), Vec2.new(0.0, 0.0))
       sh = @strip.bounds.height
 
       shown = active_page

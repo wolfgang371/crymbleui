@@ -5,26 +5,22 @@ module CrymbleUI
   # Handles Tab/Shift-Tab focus cycling
   # Order: top-to-bottom, left-to-right (reading order)
   class FocusCycler
-    # The Tab stops of `scope` - focusable, enabled, shown - in reading order: (y, x). A WindowPanel is a wall for
-    # every walk but its own: from a panel Tab never leaves it, from the window body it never enters one.
+    # The Tab stops of `scope` - widgets that take the keyboard (Widget#takes_keyboard?), shown - in reading order:
+    # (y, x). A WindowPanel is a wall for every walk but its own: from a panel Tab never leaves it, from the window
+    # body it never enters one. Cost O(n + focusables * depth) (each stop's takes_keyboard? walks its chain): with a
+    # tree's depth ~ log n that is O(n log n), CREDO-tolerated - classified so, no per-node cache kept for it.
     def collect_focusable_widgets(scope : Widget) : Array(Widget)
       focusables = [] of Widget
       collect_recursive(scope, scope, focusables)
 
       # Sort by reading order: primary Y (top-to-bottom), secondary X (left-to-right).
-      # PAINTED position, not laid-out: "reading order" is what the user sees, and widgets on
-      # either side of a scrolled view are only comparable once both are in window space.
-      focusables.sort_by! do |widget|
-        bounds = widget.viewport_bounds
-        # Use integers for stable sorting (avoid float precision issues)
-        {bounds.y.to_i, bounds.x.to_i}
-      end
-
+      focusables.sort_by! { |widget| reading_key(widget) }
       focusables
     end
 
-    # Find next widget in tab order
-    # Returns nil if focusables is empty
+    # The stop after (forward) or before `current` in `focusables` (reading order), wrapping; nil if there is none.
+    # A current that is no stop - the holder disabled while it held the keyboard - is placed by where it sits, so
+    # Tab moves on from there (ahead of a stop at its very place).
     def find_next(
       current : Widget?,
       focusables : Array(Widget),
@@ -33,28 +29,33 @@ module CrymbleUI
       return focusables.first? if current.nil?
       return nil if focusables.empty?
 
-      current_index = focusables.index(current)
-      return focusables.first? if current_index.nil?
+      index = if at = focusables.index(current)
+                forward ? at + 1 : at - 1
+              else
+                key = reading_key(current)
+                after = focusables.index { |widget| reading_key(widget) >= key } || focusables.size
+                forward ? after : after - 1
+              end
+      focusables[index % focusables.size]
+    end
 
-      if forward
-        next_index = (current_index + 1) % focusables.size
-      else
-        next_index = (current_index - 1 + focusables.size) % focusables.size
-      end
-
-      focusables[next_index]
+    # PAINTED position, not laid-out: "reading order" is what the user sees, and widgets on either side of a scrolled
+    # view are only comparable once both are in window space. Integers, for a stable sort (no float noise).
+    private def reading_key(widget : Widget) : {Int32, Int32}
+      bounds = widget.viewport_bounds
+      {bounds.y.to_i, bounds.x.to_i}
     end
 
     private def collect_recursive(widget : Widget, scope : Widget, result : Array(Widget))
       return if widget.is_a?(WindowPanel) && !widget.same?(scope)
-      result << widget if widget.focusable? && widget.enabled?
+      result << widget if widget.takes_keyboard?
 
       # Don't recurse into focus scope widgets (e.g., VirtualMatrix)
       # Their children are managed internally, not part of the tab order
       return if widget.is_focus_scope?
 
-      widget.shown_children.each do |child|
-        collect_recursive(child, scope, result)
+      widget.children.each do |child|
+        collect_recursive(child, scope, result) if widget.shows?(child)
       end
     end
   end

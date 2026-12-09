@@ -5,8 +5,7 @@
 //   (the amount: FreeType's hinting draws the desktop's glyphs bolder - measured 10.5 % at 14 px, 2.3 % at 16)
 //   metrics    width, offsets and reference height within 1 px; line spacing (a two-line height) exact
 //   contract   each flavour against what RenderBackend's contract says (drawn with fills), within 1 per channel;
-//              the web flavour must hold it, a native deviation is reported (CrSFMLBackend#blit_region samples a
-//              flipped band - tracked in crymble-ui's backlog; its one caller is the cache validator)
+//              the web flavour must hold it, a native deviation is reported
 // and every case shows something on both sides (a blank or a wrongly read backend cannot pass by agreeing).
 // A composite case compares colour only: the window's alpha is never shown.
 // KNOWN_GAPS are measured differences, pinned to their exact values - any change in them fails too.
