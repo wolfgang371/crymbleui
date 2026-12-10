@@ -19,7 +19,7 @@ ORP_EXTENSIONS = %w(.cr .sh .py .mjs .js .md .jsonl .json .yml .html .txt)
 # Each a substring - a compound of one (create_widget_backend, relinquish_background_backend) is caught by it - but
 # a word of ORP_WORDS, matched only as a whole identifier, since a live name contains it (cv_validated_before,
 # bypass_ids, clear_whole_row). A line naming two where one contains the other reports the longer.
-ORP_WORDS   = %w(cv_validate pass_id clear_whole perform_clear grew? under_repaint repainted_pass containing_layer
+ORP_WORDS = %w(cv_validate pass_id clear_whole perform_clear grew? under_repaint repainted_pass containing_layer
   DirtyTracking WidgetFastPath BlitPlan declare_shared)
 ORP_DELETED = %w(widget_backend background_backend render_single_widget suspend_clip resume_clip repaints_damage
   dirty_widgets cv_validate immediate_mode_only texture_path_renders frame_background_captures
@@ -144,7 +144,9 @@ describe "one render path" do
       files = orp_tree
       files.size.should be > 500 # instrument: it reads the tree
       files.keys.any?(&.starts_with?("src/rendering/")).should be_true
-      files.has_key?("CLAUDE.md").should be_true # and the docs (docs/plans excepted)
+      files.has_key?("docs/RENDERING_LAWS.md").should be_true # and the docs (docs/plans excepted), in a release too
+      claude = File.expand_path("../../CLAUDE.md", __DIR__)   # not in a release (export-ignore): read when it is there
+      files.has_key?("CLAUDE.md").should eq(File.exists?(claude))
       files.keys.any?(&.starts_with?("docs/plans/")).should be_false
       orp_hits(files).should eq([] of String)
     end
@@ -231,9 +233,9 @@ describe "one render path" do
       box = CrymbleUI::LayerBox.new(x: 0.0, y: 0.0, width: 40.0, height: 20.0, z_index: 1, id: "orp_box")
       orp_app(box)
       layer = box.layer.not_nil!
-      surface = layer.backend.not_nil! # instrument: the frame made it
+      surface = layer.backend.not_nil!                                       # instrument: the frame made it
       CrymbleUI::SurfaceCensus.strays.any?(&.same?(surface)).should be_false # a live layer's
-      layer.unregister # dropped: out of the registry, its surface never released
+      layer.unregister                                                       # dropped: out of the registry, its surface never released
       CrymbleUI::SurfaceCensus.strays.any?(&.same?(surface)).should be_true
       CrymbleUI::SurfaceCensus.retired_in_tree.any?(&.includes?("orp_box")).should be_true # and its owner is in the tree
       surface.dispose

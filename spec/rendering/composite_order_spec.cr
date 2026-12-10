@@ -199,7 +199,7 @@ describe "the composite order" do
     end
     p = app.find("p").not_nil!.viewport_bounds
     at = CrymbleUI::Vec2.new(p.x + 60.0, p.y + 80.0)
-    app.find("win_sv").not_nil!.viewport_bounds.contains_point(at).should be_true # instrument: the content lies under it
+    app.find("win_sv").not_nil!.viewport_bounds.contains_point(at).should be_true        # instrument: the content lies under it
     co_pixel(renderer, CrymbleUI::Vec2.new(p.right + 30.0, p.y + 80.0)).should eq(INNER) # the content, uncovered
     co_pixel(renderer, at).should eq(NAVY)
     within?(app.root.not_nil!.hit_test(at), app.find("p").not_nil!).should be_true
@@ -306,9 +306,9 @@ describe "the composite order" do
     tree, parent_menu, sub = popups
     t = tree.viewport_bounds
     co_pixel(renderer, CrymbleUI::Vec2.new(t.x + 10.0, t.y + 10.0)).should eq(INNER) # over the front panel
-    overlap_tm = CrymbleUI::Vec2.new(160.0, 190.0)                                      # tree popup under the menu
+    overlap_tm = CrymbleUI::Vec2.new(160.0, 190.0)                                   # tree popup under the menu
     co_pixel(renderer, overlap_tm).should eq(GREY)
-    overlap_ms = CrymbleUI::Vec2.new(210.0, 210.0)                                      # menu under the submenu
+    overlap_ms = CrymbleUI::Vec2.new(210.0, 210.0) # menu under the submenu
     co_pixel(renderer, overlap_ms).should eq(INNER2)
     within?(app.root.not_nil!.hit_test(overlap_ms), sub).should be_true
     within?(app.root.not_nil!.hit_test(overlap_tm), parent_menu).should be_true
@@ -416,7 +416,7 @@ describe "the composite order" do
     m = app.find("back_menu").not_nil!.viewport_bounds
     at = CrymbleUI::Vec2.new(m.right - 10.0, m.center.y)
     app.find("front").not_nil!.viewport_bounds.contains_point(at).should be_true # instrument
-    co_pixel(renderer, CrymbleUI::Vec2.new(at.x, at.y + 60.0)).should eq(NAVY) # the front panel's content
+    co_pixel(renderer, CrymbleUI::Vec2.new(at.x, at.y + 60.0)).should eq(NAVY)   # the front panel's content
     within?(app.root.not_nil!.hit_test(at), app.find("front").not_nil!).should be_true
     co_pixel(renderer, at).should_not eq(co_pixel(renderer, CrymbleUI::Vec2.new(m.x + 5.0, m.center.y))) # not the menubar
   end
@@ -436,7 +436,7 @@ describe "the composite order" do
     app.handle_mouse_down(grab)
     app.handle_mouse_move(into_bar)
     p.interaction_mode.should eq(CrymbleUI::InteractionMode::Dragging) # instrument
-    (p.y + p.title_bar_height).should be <= s.y # while dragging (the release re-constrains anyway)
+    (p.y + p.title_bar_height).should be <= s.y                        # while dragging (the release re-constrains anyway)
     app.handle_mouse_up(into_bar)
   end
 
@@ -582,7 +582,9 @@ describe "the composite order" do
   # Every hit test that walks children walks them in the one order: none iterates its children by itself.
   it "leaves no hit test walking its children outside children_in_hit_order" do
     offenders = [] of String
-    src_glob("#{__DIR__}/../../src/**/*.cr").each do |path|
+    sources = src_glob("#{__DIR__}/../../src/**/*.cr")
+    sources.size.should be > 100 # instrument: it read the tree (a pattern that matches nothing finds nothing)
+    sources.each do |path|
       lines = File.read_lines(path)
       lines.each_with_index do |line, i|
         next unless line =~ /^(\s*)def hit_test\b/
@@ -654,7 +656,6 @@ describe "the composite order" do
     (checked > 10).should be_true # instrument: a rich scene
   end
 
-
   # A popup inside an opened popup is an overlay too: it composites right above its parent, not below it among the
   # popups of the tree.
   it "composites a popup nested in an opened popup above its parent" do
@@ -676,5 +677,4 @@ describe "the composite order" do
     popups[0].viewport_bounds.contains_point(at).should be_true # instrument: over the outer popup
     co_pixel(renderer, at).should eq(INNER)
   end
-
 end

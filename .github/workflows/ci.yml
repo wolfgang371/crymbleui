@@ -57,7 +57,12 @@ jobs:
       - name: Install SFML 3 build + runtime libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          # lld: Crystal links with it when it is installed, and the whole-suite spec binary NEEDS it. GNU ld 2.46
+          # numbers that binary's symbol versions past 15 bits (130,000 exported symbols; `readelf -V` shows 39698
+          # for GLIBC_2.3), the loader masks the index and refuses the binary before any spec runs ("symbol lookup
+          # error ... undefined symbol: __libc_start_main, version <a method's name>"). Development machines link
+          # with lld, so only this runner saw it.
+          sudo apt-get install -y --no-install-recommends lld \
             libgl1-mesa-dev libopenal1 libfreetype6 \
             libx11-6 libxrandr2 libxcursor1 libxi6 libudev1 \
             libvorbisfile3 libpcre2-dev libyaml-dev
@@ -175,7 +180,7 @@ jobs:
           [ -e /snap/bin/shards ] || sudo snap alias crystal.shards shards
           echo /snap/bin >> "$GITHUB_PATH"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends valgrind \
+          sudo apt-get install -y --no-install-recommends valgrind lld \
             libgl1-mesa-dev libopenal1 libfreetype6 \
             libx11-6 libxrandr2 libxcursor1 libxi6 libudev1 \
             libvorbisfile3 libpcre2-dev libyaml-dev
@@ -235,7 +240,7 @@ jobs:
       - name: Install SFML 3 build + runtime libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo apt-get install -y --no-install-recommends lld \
             libgl1-mesa-dev libopenal1 libfreetype6 \
             libx11-6 libxrandr2 libxcursor1 libxi6 libudev1 \
             libvorbisfile3 libpcre2-dev libyaml-dev

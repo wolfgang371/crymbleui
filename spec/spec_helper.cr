@@ -18,7 +18,7 @@ require "../src/testing/gui_test_helpers"
 require "../src/testing/test_renderer"
 require "../src/testing/x87_leak"
 require "../src/testing/x87_spec_hooks" # an example that leaves an unanswered x87 fault fails the run
-require "../src/testing/stalled_clock" # -Dstalled_clock: every read of the real clock finds a stall (the file says why)
+require "../src/testing/stalled_clock"  # -Dstalled_clock: every read of the real clock finds a stall (the file says why)
 require "../src/input/focus_manager"
 require "../src/widgets/virtual_matrix/adapter"
 # Shared spec helpers (spec/support/window_renderer_double.cr is required by its users: it links SFML)
@@ -59,7 +59,7 @@ require "../src/testing/app_release_spec_hooks"
 
 Spec.before_each do
   CrymbleUI::FontSizing.reset_zoom
-  CrymbleUI::Theme.set(:light)  # Ensure tests run with light theme
+  CrymbleUI::Theme.set(:light) # Ensure tests run with light theme
   # REPLACE (not clear) the clipboard: a fresh instance is the only way an example can
   # observe "nothing has been copied" (text == nil) instead of inheriting whatever a
   # previous example wrote — and `text=` takes a String, so nil is not assignable.
@@ -68,9 +68,9 @@ Spec.before_each do
   # (no `before_all`/describe-body capture) — it is replaced, and a captured one goes
   # silently dead, which reads as "the widget didn't copy".
   CrymbleUI::Widget.clipboard = CrymbleUI::Testing::TestClipboard.new
-  CrymbleUI::Layer.clear_registry  # Prevent orphaned layers from leaking between tests
-  CrymbleUI::WindowPanel.clear_registry  # Prevent orphaned panels from leaking between tests
-  CrymbleUI::Popup.clear_registry  # Prevent orphaned popups from leaking between tests
+  CrymbleUI::Layer.clear_registry       # Prevent orphaned layers from leaking between tests
+  CrymbleUI::WindowPanel.clear_registry # Prevent orphaned panels from leaking between tests
+  CrymbleUI::Popup.clear_registry       # Prevent orphaned popups from leaking between tests
   {% if flag?(:cache_validation) %}
     # Turn the dual renderer into a gate over the WHOLE suite. With
     # -Dcache_validation, every rendered frame compares the cached matrix buffer against
@@ -88,7 +88,6 @@ end
   end
 {% end %}
 
-
 # Source-scanning specs (lint tripwires, containment guards, "is this still the sole override?")
 # compare paths against "src/..." literals. Dir.glob hands back PLATFORM separators, so on Windows the
 # results come back as "src\\rendering\\layer_renderer.cr" and every such comparison fails; worse, a
@@ -97,7 +96,20 @@ end
 # on Linux). Glob with forward slashes and normalise what comes back - one owner, so the next
 # path-scanning spec cannot re-learn this the hard way.
 def src_glob(pattern : String) : Array(String)
-  Dir.glob(pattern).map(&.gsub('\\', '/')).sort
+  Dir.glob(glob_pattern(Path[pattern])).map(&.gsub('\\', '/')).sort
+end
+
+# The glob pattern `pattern` names, in "/" form: a pattern made of a native path (File.join, __DIR__,
+# File.expand_path) has backslashes on Windows, separators there, never meant as the escapes Dir.glob reads them as.
+# On Linux a backslash is a character of a name or an escape, and is kept.
+def glob_pattern(pattern : Path) : String
+  pattern.to_posix.to_s
+end
+
+# `file` relative to `root`, in "/" form - the key a lint compares with its "src/..." literals (relative_to gives
+# native separators: "src\core\widget.cr" on Windows)
+def tree_relative(file : Path, root : Path) : String
+  file.relative_to(root).to_posix.to_s
 end
 
 # Every popup lies in a window (Popup#placed_position asserts it): `popup` made an overlay of an 800x600 Window laid out
@@ -112,42 +124,42 @@ end
 # NOTE: Use only as LEAF widget (for controlled sizing). For testing container
 # nesting behavior, use real widgets (HStack, VStack, etc.) instead.
 class TestWidget < CrymbleUI::Widget
-    property measured_size : CrymbleUI::Size?
-    property click_count : Int32 = 0
+  property measured_size : CrymbleUI::Size?
+  property click_count : Int32 = 0
 
-    def initialize(id : String? = nil, label : String? = nil, @measured_size : CrymbleUI::Size? = nil)
-        super(id: id)
-        @label = label
+  def initialize(id : String? = nil, label : String? = nil, @measured_size : CrymbleUI::Size? = nil)
+    super(id: id)
+    @label = label
+  end
+
+  def label : String?
+    @label
+  end
+
+  def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
+    @measured_size || CrymbleUI::Size.new(100.0, 50.0)
+  end
+
+  def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
+    # Respect tight constraints (like real widgets do)
+    natural_size = measure(constraints)
+    width = constraints.min_width == constraints.max_width ? constraints.max_width : natural_size.width
+    height = constraints.min_height == constraints.max_height ? constraints.max_height : natural_size.height
+    @bounds = CrymbleUI::Rect.new(position.x, position.y, width, height)
+
+    # Layout children vertically
+    y_offset = 0.0
+    @children.each do |child|
+      child_constraints = CrymbleUI::BoxConstraints.loose(CrymbleUI::Size.new(@bounds.width, Float64::INFINITY))
+      child_size = child.measure(child_constraints)
+      child.layout(child_constraints, CrymbleUI::Vec2.new(position.x, position.y + y_offset))
+      y_offset += child_size.height
     end
+  end
 
-    def label : String?
-        @label
-    end
-
-    def perform_measure(constraints : CrymbleUI::BoxConstraints) : CrymbleUI::Size
-        @measured_size || CrymbleUI::Size.new(100.0, 50.0)
-    end
-
-    def perform_layout(constraints : CrymbleUI::BoxConstraints, position : CrymbleUI::Vec2)
-        # Respect tight constraints (like real widgets do)
-        natural_size = measure(constraints)
-        width = constraints.min_width == constraints.max_width ? constraints.max_width : natural_size.width
-        height = constraints.min_height == constraints.max_height ? constraints.max_height : natural_size.height
-        @bounds = CrymbleUI::Rect.new(position.x, position.y, width, height)
-
-        # Layout children vertically
-        y_offset = 0.0
-        @children.each do |child|
-            child_constraints = CrymbleUI::BoxConstraints.loose(CrymbleUI::Size.new(@bounds.width, Float64::INFINITY))
-            child_size = child.measure(child_constraints)
-            child.layout(child_constraints, CrymbleUI::Vec2.new(position.x, position.y + y_offset))
-            y_offset += child_size.height
-        end
-    end
-
-    def on_click
-        @click_count += 1
-    end
+  def on_click
+    @click_count += 1
+  end
 end
 
 # Concrete App implementation for testing

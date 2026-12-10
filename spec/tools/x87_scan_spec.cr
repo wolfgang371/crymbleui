@@ -35,9 +35,50 @@ private X87_SCAN_ON_WINDOWS = {{ flag?(:win32) }}
 
 private record X87ScanRun, code : Int32, output : String
 
+# The Git Bash that runs the wrapper on Windows, or nil. A bare `bash` there may find the WSL launcher (System32's
+# bash.exe, or the app alias under Microsoft\WindowsApps: "Windows Subsystem for Linux has no installed
+# distributions"). Derived, not configured: the bash of the git on PATH - `git --exec-path` (`git_exec_path`) names
+# <Git>/mingw64/libexec/git-core, and the nearest directory above it with bin\bash.exe is <Git>, whose bin\bash.exe is
+# the one a GitHub runner's `shell: bash` runs; else the first bash.exe in `path_entries` outside `system_root` (the
+# Windows directory) and outside a WindowsApps directory. `exists` answers whether a file is there.
+private def x87_git_bash(path_entries : Array(String), git_exec_path : String?, system_root : String?,
+                         exists : String -> Bool) : String?
+  if exec_path = git_exec_path.try(&.strip).presence
+    Path.windows(exec_path).parents.reverse_each do |dir|
+      bash = dir.join("bin", "bash.exe").to_s.gsub('/', '\\')
+      return bash if exists.call(bash)
+    end
+  end
+  windows = system_root.try(&.strip.presence).try { |root| "#{Path.windows(root).to_posix.to_s.downcase.rstrip('/')}/" }
+  path_entries.each do |entry|
+    next unless entry = entry.strip.presence
+    dir = Path.windows(entry)
+    posix = "#{dir.to_posix.to_s.downcase.rstrip('/')}/"
+    next if windows.try { |w| posix.starts_with?(w) } || posix.includes?("/windowsapps/")
+    bash = dir.join("bash.exe").to_s.gsub('/', '\\')
+    return bash if exists.call(bash)
+  end
+  nil
+end
+
+# The Git Bash of this machine (Windows), or a failure that says none was found - never a skip
+private def x87_bash : String
+  exec_path = begin
+    printed = IO::Memory.new
+    Process.run("git", ["--exec-path"], output: printed, error: Process::Redirect::Close).success? ? printed.to_s : nil
+  rescue IO::Error # no git on PATH
+    nil
+  end
+  path = ENV["PATH"]?.try(&.split(Process::PATH_DELIMITER)) || [] of String
+  x87_git_bash(path, exec_path, ENV["SystemRoot"]?, ->(file : String) { File.file?(file) }) ||
+    fail "no Git Bash to run #{X87_SCAN} under: no bin\\bash.exe above `git --exec-path` (#{exec_path.inspect}), and " \
+         "no bash.exe on PATH outside the Windows directory (#{ENV["SystemRoot"]?.inspect}) and WindowsApps, whose " \
+         "bash.exe is the WSL launcher. Install Git for Windows (its git on PATH)."
+end
+
 # Runs the wrapper with `args` from the project root: its exit code and its output (stdout and stderr together).
 # Waited for to its end: no verdict on how long a run took (load moves that). On Windows the wrapper runs
-# through bash: CreateProcess cannot execute a `#!` script. `memory_kib` caps the address space of the run (Linux
+# through Git Bash (x87_git_bash): CreateProcess cannot execute a `#!` script. `memory_kib` caps the address space of the run (Linux
 # only, `ulimit -v`), so a scan that blows up fails fast instead of pressing the machine; the scanner must already
 # be in the cache then, since the compiler does not build under such a cap.
 private def x87_scan(args : Array(String), memory_kib : Int32? = nil) : X87ScanRun
@@ -47,7 +88,7 @@ private def x87_scan(args : Array(String), memory_kib : Int32? = nil) : X87ScanR
     if memory_kib && X87_SCAN_ON_LINUX
       {"bash", ["-c", %(ulimit -v #{memory_kib} && exec "$0" "$@"), X87_SCAN, *args]}
     elsif X87_SCAN_ON_WINDOWS
-      {"bash", [X87_SCAN, *args]}
+      {x87_bash, [X87_SCAN, *args]}
     else
       {X87_SCAN, args}
     end
@@ -367,5 +408,37 @@ describe "crymble-x87-scan: a tail jump into an x87-returning function blocks th
         x87_scan_should_exit(x87_scan(args), 0, args)
       end
     end
+  end
+end
+
+# Windows-shaped inputs, so Linux runs the choice the Windows job makes
+describe "the Git Bash the wrapper runs under on Windows" do
+  runner_path = ["C:\\Windows\\system32", "C:\\Windows", "C:\\Program Files\\Git\\usr\\bin", "C:\\Program Files\\Git\\bin"]
+  exists_in = ->(files : Array(String)) { ->(file : String) { files.includes?(file) } }
+
+  it "is the bin\\bash.exe above the git on PATH (a GitHub runner: System32's bash.exe comes first on PATH)" do
+    files = ["C:\\Windows\\system32\\bash.exe", "C:\\Program Files\\Git\\usr\\bin\\bash.exe", "C:\\Program Files\\Git\\bin\\bash.exe"]
+    x87_git_bash(runner_path, "C:/Program Files/Git/mingw64/libexec/git-core\n", "C:\\Windows", exists_in.call(files))
+      .should eq("C:\\Program Files\\Git\\bin\\bash.exe")
+  end
+
+  it "without a git, is the first bash.exe on PATH outside the Windows directory (any case) and WindowsApps" do
+    path = ["C:\\WINDOWS\\System32", "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps", "D:\\msys64\\usr\\bin\\"]
+    files = ["C:\\WINDOWS\\System32\\bash.exe", "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe",
+             "D:\\msys64\\usr\\bin\\bash.exe"]
+    x87_git_bash(path, nil, "C:\\Windows", exists_in.call(files)).should eq("D:\\msys64\\usr\\bin\\bash.exe")
+  end
+
+  it "with a git that has no bash beside it, is the bash.exe on PATH" do
+    path = ["C:\\Windows\\system32", "C:\\tools\\git\\cmd", "C:\\msys64\\usr\\bin"]
+    files = ["C:\\Windows\\system32\\bash.exe", "C:\\msys64\\usr\\bin\\bash.exe"]
+    x87_git_bash(path, "C:/tools/git/libexec/git-core", "C:\\Windows", exists_in.call(files)).should eq("C:\\msys64\\usr\\bin\\bash.exe")
+  end
+
+  it "is none when only the WSL launchers are there: the run fails, saying so" do
+    path = ["C:\\Windows\\system32", "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps"]
+    files = ["C:\\Windows\\system32\\bash.exe", "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\bash.exe"]
+    x87_git_bash(path, nil, "C:\\Windows", exists_in.call(files)).should be_nil
+    x87_git_bash([] of String, "", nil, exists_in.call([] of String)).should be_nil
   end
 end

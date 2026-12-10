@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Live demo](https://img.shields.io/badge/demo-try%20it%20in%20your%20browser-2ea44f)](https://wolfgang371.github.io/crymbleui/)
 
-**Version 1.12.0**
+**Version 1.12.1**
 
 A nice and fast GUI framework for Crystal.
 Declarative and reactive.
@@ -30,7 +30,7 @@ Its first line of code emerged 2.11.2025, 19:46.
 
 Currently it has:
 - src/: ~46208 LOC
-- spec/: ~129914 LOC
+- spec/: ~130006 LOC
 
 ## Used by
 
@@ -2516,10 +2516,10 @@ end
 ### Tutorial 30: Fitted - a clock that follows the window
 A clock whose digits grow and shrink with the window: `fitted { }` shows its one child scaled to the space it is given, and no widget inside knows about it. The text is rasterised at a whole size (crisp at any size; the largest at which it stays within its box), and a click lands where it is drawn.
 
-
+![Tutorial 30: Fitted - a clock that follows the window](screenshots/tutorial-30.png)
 
 <details>
-<summary>The app under test - <code>tutorials/tutorial-30.cr</code></summary>
+<summary>View source code</summary>
 
 ```crystal
 require "../src/crymble-ui"
@@ -2559,64 +2559,6 @@ CrymbleUI.run(ClockApp.new)
 ```
 
 </details>
-
-The spec that drives it, headless - `spec/tutorials/tutorial_30_spec.cr`, part of the test suite. It requires the app above and acts on it by widget id:
-
-```crystal
-require "../spec_helper"
-require "../../src/testing/driver"
-require "../../tutorials/tutorial-30"
-require "../support/scaled_text_fonts"
-
-describe ClockApp do
-  it "shows the time and ticks every second" do
-    time = Time.local(2026, 10, 10, 12, 0, 0)
-    ui = CrymbleUI::Testing::Driver.new(ClockApp.new(-> { time }), 360, 160)
-    ui.text("clock").should eq("12:00:00")
-
-    time += 1.second
-    ui.advance(1.0)
-    ui.text("clock").should eq("12:00:01")
-  end
-
-  # What the user sees of it: the clock is as wide as the space it is given, centred there, and
-  # follows the window when it is resized.
-  it "draws the clock across the width it is given, and follows the window" do
-    ui = CrymbleUI::Testing::Driver.new(ClockApp.new(-> { Time.local(2026, 10, 10, 12, 0, 0) }), 360, 160)
-    {360, 520}.each do |width|
-      ui.renderer.resize(width, 160)
-      ui.app.root.not_nil!.mark_needs_layout
-      ui.settle
-      box = ui.find("clock_box").viewport_bounds
-      clock = ui.find("clock").viewport_bounds
-      clock.width.should be_close(box.width, 0.5) # a wide clock: the width binds
-      clock.center.y.should be_close(box.center.y, 0.5)
-      box.width.should be_close(width - CrymbleUI::Window::CONTENT_PADDING * 2, 0.5)
-    end
-  end
-
-  # A real font's advances are not linear in the size: the clock, measured at 14 px and drawn at round(14 * f),
-  # ran past its box and was clipped at the right edge. Under a font whose advances round per size (as a hinted
-  # real font's do) its ink - measured with that font at the size the layer drew it - lies within the clock's box.
-  it "draws the clock within its box at every window size, under a font whose advances round per size" do
-    font = RoundedAdvanceFont.new
-    stx_with_font(font) do
-      ui = CrymbleUI::Testing::Driver.new(ClockApp.new(-> { Time.local(2026, 10, 10, 20, 41, 16) }), 360, 160)
-      {
-        {360, 160}, {590, 160}, {590, 400}, {800, 400}, {1200, 300}, {1400, 900},
-      }.each do |(width, height)|
-        ui.renderer.resize(width, height)
-        ui.app.root.not_nil!.mark_needs_layout
-        ui.settle
-        fitted = ui.find("clock_box")
-        drawn = stx_repaint(ui.app, ui.renderer, fitted)
-        drawn.map(&.text).should eq(["20:41:16"])
-        stx_assert_within_image(fitted, drawn, font)
-      end
-    end
-  end
-end
-```
 
 ---
 

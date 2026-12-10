@@ -89,14 +89,18 @@ describe "CrymbleUI::Testing.own_executable" do
   it "is the only place spec code names its own executable" do
     root = File.expand_path("../..", __DIR__)
     needles = {"executable" + "_path", "PROGRAM" + "_NAME", "/proc/self" + "/exe"}
-    allowed = File.join(root, "src/testing/own_executable.cr")
+    scanned = 0
     found = %w(spec src/testing tools).flat_map do |dir|
-      src_glob(File.join(root, dir, "**", "*.{cr,sh}")).reject(&.==(allowed)).flat_map do |file|
+      src_glob(File.join(root, dir, "**", "*.{cr,sh}")).flat_map do |file|
+        scanned += 1
+        relative = tree_relative(Path[file], Path[root]) # "src/...", on Windows too
+        next [] of String if relative == "src/testing/own_executable.cr"
         File.read_lines(file).each_with_index.compact_map do |line, i|
-          "#{file.lchop(root + "/")}:#{i + 1}" if !line.lstrip.starts_with?('#') && needles.any? { |n| line.includes?(n) }
+          "#{relative}:#{i + 1}" if !line.lstrip.starts_with?('#') && needles.any? { |n| line.includes?(n) }
         end.to_a
       end
     end
+    scanned.should be > 500 # instrument: it read the tree (a pattern that matches nothing finds nothing)
     found.should be_empty
   end
 end

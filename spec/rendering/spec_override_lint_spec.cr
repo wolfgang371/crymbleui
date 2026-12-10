@@ -85,6 +85,19 @@ describe "spec-suite override lint" do
       "use src_glob (spec_helper) so Windows paths are normalised: #{offenders.join("; ")}"
   end
 
+  # Windows-shaped inputs, so Linux runs what the Windows job meets: a root from File.expand_path has backslashes, a
+  # path from src_glob has slashes, and relative_to answers in native separators
+  it "makes a glob pattern in / form from a Windows path (a backslash there would be read as an escape)" do
+    glob_pattern(Path.windows("C:\\w\\cui\\src/**/*.cr")).should eq("C:/w/cui/src/**/*.cr")
+    glob_pattern(Path.windows("C:\\w\\cui\\spec\\rendering/../../src/**/*.cr")).should eq("C:/w/cui/spec/rendering/../../src/**/*.cr")
+    glob_pattern(Path.posix("src/a\\*b.cr")).should eq("src/a\\*b.cr") # on Linux an escape stays one
+  end
+
+  it "makes a tree-relative key in / form from a Windows path, as the lints' \"src/...\" literals are" do
+    tree_relative(Path.windows("C:/w/cui/src/core/widget.cr"), Path.windows("C:\\w\\cui")).should eq("src/core/widget.cr")
+    tree_relative(Path.posix("/w/cui/src/core/widget.cr"), Path.posix("/w/cui")).should eq("src/core/widget.cr")
+  end
+
   it "registers no suite-wide hook from a spec file" do
     # `Spec.before_each` and its kin register on Spec's ROOT context, wherever they are written - inside a describe
     # too - so a file that silences warnings "for this file" silences them for every example in the binary. The plain

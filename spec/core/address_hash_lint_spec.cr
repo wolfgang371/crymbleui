@@ -34,7 +34,7 @@ describe "address-hash lint" do
   it "keys no Set or Hash in src/ by address but where listed: no compare_by_identity, no object_id key" do
     root = File.expand_path("../..", __DIR__)
     uses = src_glob(File.join(root, "src/**/*.cr")).flat_map do |file|
-      address_hash_uses(root, Path[file].relative_to(root).to_s)
+      address_hash_uses(root, tree_relative(Path[file], Path[root])) # "src/...", the list's keys, on Windows too
     end
     by_file = uses.group_by(&.split(':').first)
     findings = by_file.compact_map do |file, lines|
