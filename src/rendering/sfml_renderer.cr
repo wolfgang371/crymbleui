@@ -41,6 +41,9 @@ module CrymbleUI
     @width : Int32
     @height : Int32
     @title : String
+    # The style the OS window is created with (ensure_window): SFML's default, without Resize for a window that is not
+    # resizable (no resize border, no maximize button). Fixed at creation: SFML cannot change a window's style.
+    getter window_style : UInt32
 
     # Target framerate for smooth rendering without lag
     TARGET_FPS = 60
@@ -54,6 +57,7 @@ module CrymbleUI
       height : Int32 = 600,
       title : String = "CrymbleUI Application",
       font_path : String? = nil,
+      resizable : Bool = true,
     )
       # Load font from memory (embedded at compile time) or from file if provided
       @font_path = font_path # Store for reloading on zoom
@@ -68,16 +72,23 @@ module CrymbleUI
       @width = width
       @height = height
       @title = title
+      @window_style = resizable ? SF::Style::Default : SF::Style::Titlebar | SF::Style::Close
 
       # Scheduler, shortcut and focus managers, input dispatch, frame ledger (WindowRenderer)
       super()
+    end
+
+    # The renderer for the app whose built root is `window` (CrymbleUI.run): its title, size and resizability open
+    # the OS window.
+    def self.for(window : Window) : SFMLRenderer
+      new(width: window.width, height: window.height, title: window.title, resizable: window.resizable)
     end
 
     # The GUI resources, once: the window, its cursors, the global font and clipboard. Called by
     # start, so whoever opens the window - run, or a start + tick host - makes it on the thread it then runs on.
     private def ensure_window : Nil
       return if @window
-      window = @window = SF::RenderWindow.new(SF::VideoMode.new(@width.to_u32, @height.to_u32), @title)
+      window = @window = SF::RenderWindow.new(SF::VideoMode.new(@width.to_u32, @height.to_u32), @title, @window_style)
       window.vertical_sync_enabled = false # otherwise there is always a lag between mouse cursor and e.g. dragged panels
       # On Windows, SFML's framerate limiter uses Sleep() with 15.6ms
       # default granularity, causing severe input lag and dropped events.

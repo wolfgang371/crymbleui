@@ -391,14 +391,20 @@ module CrymbleUI
 
             # Create a window with title, size and content defined in block
             #
+            # `resizable: false` opens the OS window at `width` x `height` without a resize border or a maximize
+            # button. It is read when the window opens: a later build that changes it changes nothing. A size the
+            # window manager imposes anyway (a tiling one) is laid out as any resize is. In the browser it has no
+            # effect (there is no OS window).
+            #
             # Example:
             #   window("My App", 800, 600) do
             #     vstack do
             #       text("Hello")
             #     end
             #   end
-            def window(title : String, width : Int32, height : Int32, id : String? = nil, &block) : Window
-                win = Window.new(title, width, height, id: id)
+            #   window("Fixed", 400, 300, resizable: false) { text("Hello") }
+            def window(title : String, width : Int32, height : Int32, id : String? = nil, resizable : Bool = true, &block) : Window
+                win = Window.new(title, width, height, id: id, resizable: resizable)
                 with_container(win) { yield } # widgets created in the block are added via add_child()
                 win
             end

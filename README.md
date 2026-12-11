@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Live demo](https://img.shields.io/badge/demo-try%20it%20in%20your%20browser-2ea44f)](https://wolfgang371.github.io/crymbleui/)
 
-**Version 1.12.1**
+**Version 1.13.0**
 
 A nice and fast GUI framework for Crystal.
 Declarative and reactive.
@@ -29,8 +29,8 @@ CrymbleUI is fully AI generated.
 Its first line of code emerged 2.11.2025, 19:46.
 
 Currently it has:
-- src/: ~46208 LOC
-- spec/: ~130006 LOC
+- src/: ~46225 LOC
+- spec/: ~130088 LOC
 
 ## Used by
 
@@ -126,6 +126,11 @@ Then run:
 source lib/crymble-ui/setup.sh
 crystal run src/hello.cr
 ```
+
+`setup.sh` selects the SFML 3 libraries crymble-ui ships. Source it in the same shell before every build and every
+run (on Windows: `lib\crymble-ui\setup.bat`). Without it the linker takes whatever CSFML the system has: a
+CSFML 2 stops the build with `undefined symbol: sfView_setScissor`, no CSFML at all with `cannot find -lcsfml-graphics`,
+and a program started in a shell without it with `libcsfml-graphics.so.3.0: cannot open shared object file`.
 
 ## Examples
 

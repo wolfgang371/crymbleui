@@ -146,6 +146,8 @@ which answers per flavour. An app under a copyleft licence decides its own sourc
   Ctrl+Shift+N/T/W (documented browser behaviour, not measured: synthetic keys never reach the browser's own
   accelerators). The page lists which of the app's shortcuts - its registered ones and crymble-ui's built-ins -
   are among them; giving them other keys is the app's business. F5, F11 and F12 are left to the browser.
+- **Window size.** There is no OS window: the canvas follows the page's box, so `window`'s width and height do not
+  apply and `resizable: false` is accepted and has no effect.
 - **macOS.** Cmd shortcuts are not mapped to Ctrl ones; Cmd+key types nothing.
 - **Clipboard.** Ctrl+C / Ctrl+X write the system clipboard; Ctrl+V / Shift+Insert paste from it (the browser's
   paste event). A paste the app starts without a key (a menu item reading the clipboard) gets the text last

@@ -95,11 +95,7 @@ module CrymbleUI
             title: window_widget.title)
           renderer.start(app)
         {% else %}
-          renderer = @@renderer = SFMLRenderer.new(
-              width: window_widget.width,
-              height: window_widget.height,
-              title: window_widget.title
-          )
+          renderer = @@renderer = SFMLRenderer.for(window_widget)
 
           # Run the application
           renderer.run(app)

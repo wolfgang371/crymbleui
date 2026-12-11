@@ -18,6 +18,10 @@ module CrymbleUI
         # The size it is asked to open at - what its measure answers on an unbounded axis
         reactive_property width : Int32
         reactive_property height : Int32
+        # Whether the user may resize the OS window (its resize border and maximize button). Read once, when the window
+        # opens (CrymbleUI.run): the window's style is fixed at creation, so a rebuild that changes it changes nothing on
+        # screen - like width and height. The browser has no OS window: there it has no effect.
+        getter resizable : Bool
 
         # Root layer for non-layered widgets (text, buttons, etc.)
         getter root_layer : Layer?
@@ -46,7 +50,7 @@ module CrymbleUI
             @overlays
         end
 
-        def initialize(title : String, width : Int32, height : Int32, id : String? = nil)
+        def initialize(title : String, width : Int32, height : Int32, id : String? = nil, @resizable : Bool = true)
             @title = Source(String).new(title)
             @width = Source(Int32).new(width)
             @height = Source(Int32).new(height)
