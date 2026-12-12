@@ -247,3 +247,7 @@ commit (its page names the release tag) and force-pushes it as a single orphan c
 `gh-pages` branch - the page always shows the latest release. Once, by hand: GitHub > Settings > Pages > serve the
 `gh-pages` branch. A machine that publishes needs the toolchain (`bin/crymble-web setup`); without it the hook
 says so and leaves `gh-pages` as it was - run `.publish.after-push.sh <tag>` by hand after the setup.
+`scripts/publish.sh --check` tells beforehand, without a side effect, whether this machine has everything a release
+needs (one numbered list, a fix per point) and, in a list of its own, whether it has the toolchain for the showcase:
+a missing toolchain is reported but stops no release, as the hook above is optional. Every release runs that check
+first.

@@ -1,0 +1,89 @@
+name: Static SFML set (baseline)
+
+# Rebuilds the baseline static SFML/CSFML set (locallib/{sfml3,csfml3}/lib/linux-glibc2.35-static/: static,
+# position-independent SFML 3.0.0 and CSFML 3.0.0-rc.3, graphics, window and system) from its pinned sources with
+# tools/build-static-sfml-linux.sh in an ubuntu:22.04 container (glibc 2.35, GCC 11), verifies it, and COMPARES it with
+# the vendored archives: the member lists and the defined-symbol lists of each archive must be equal (the verdict);
+# whether the bytes are equal too is reported, not judged. The built set, its BUILD-INFO.txt and the build logs are
+# uploaded as the artefact `static-set-linux-glibc2.35`. This is the proof that the vendored binaries are what the
+# script builds; crymbleui's own build does not use the set (it links the shared set in lib/linux/).
+#
+# Started by hand only (Actions -> Static SFML set (baseline) -> Run workflow): it downloads and builds SFML, which no
+# push needs.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  static-set:
+    name: "static SFML + CSFML on ubuntu:22.04, compared with locallib"
+    runs-on: ubuntu-24.04
+    container: ubuntu:22.04
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      # Nothing is written into the workspace before the checkout (it empties it). The image has no git: the checkout
+      # then downloads the tree as a tarball, which needs tar and gzip. The build packages come from the script.
+      - name: What the checkout needs (apt)
+        run: |
+          set -euo pipefail
+          apt-get update
+          apt-get install -y --no-install-recommends tar gzip ca-certificates
+
+      - uses: actions/checkout@v4
+
+      # the output outside the workspace; the script refuses unless this is the baseline (glibc 2.35, gcc 11)
+      - name: Build and verify the set
+        id: build
+        run: |
+          set -euo pipefail
+          bash tools/build-static-sfml-linux.sh build --install-deps \
+            --out "$RUNNER_TEMP/static-set" --work "$RUNNER_TEMP/static-set.work"
+
+      - name: Compare with the vendored set
+        id: compare
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set -euo pipefail
+          # the vendored side is verified first: the comparison below is a diff of tool output, and two unreadable
+          # archives would compare as equal
+          bash tools/build-static-sfml-linux.sh verify \
+            locallib/sfml3/lib/linux-glibc2.35-static locallib/csfml3/lib/linux-glibc2.35-static |
+            tee "$RUNNER_TEMP/verify-vendored.txt"
+          bash tools/build-static-sfml-linux.sh compare "$RUNNER_TEMP/static-set" \
+            locallib/sfml3/lib/linux-glibc2.35-static locallib/csfml3/lib/linux-glibc2.35-static |
+            tee "$RUNNER_TEMP/compare.txt"
+
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo "### Static SFML set: build ${{ steps.build.outcome }}, compare ${{ steps.compare.outcome }}"
+            echo '```'
+            cat "$RUNNER_TEMP/static-set/BUILD-INFO.txt" 2> /dev/null || echo "(no BUILD-INFO.txt: the build did not finish)"
+            cat "$RUNNER_TEMP/static-set/SHA256SUMS" 2> /dev/null || true
+            cat "$RUNNER_TEMP/compare.txt" 2> /dev/null || echo "(no comparison)"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # upload-artifact reads the workspace: copy the set and the logs there
+      - name: Collect the set and the logs
+        if: always()
+        run: |
+          mkdir -p out/logs
+          cp -R "$RUNNER_TEMP/static-set" out/ 2> /dev/null || true
+          cp "$RUNNER_TEMP"/static-set.work/*.log "$RUNNER_TEMP"/static-set.work/sources.txt out/logs/ 2> /dev/null || true
+          cp "$RUNNER_TEMP/compare.txt" out/logs/ 2> /dev/null || true
+          cp "$RUNNER_TEMP/verify-vendored.txt" out/logs/ 2> /dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: static-set-linux-glibc2.35
+          path: out/

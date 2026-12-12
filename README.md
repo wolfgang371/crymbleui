@@ -7,7 +7,7 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 [![Live demo](https://img.shields.io/badge/demo-try%20it%20in%20your%20browser-2ea44f)](https://wolfgang371.github.io/crymbleui/)
 
-**Version 1.13.0**
+**Version 1.13.1**
 
 A nice and fast GUI framework for Crystal.
 Declarative and reactive.
@@ -30,7 +30,7 @@ Its first line of code emerged 2.11.2025, 19:46.
 
 Currently it has:
 - src/: ~46225 LOC
-- spec/: ~130088 LOC
+- spec/: ~130157 LOC
 
 ## Used by
 
