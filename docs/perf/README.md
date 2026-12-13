@@ -123,11 +123,15 @@ decisions - not a software rasterizer's.
   instead of becoming headroom. ledger.* and renderer.* are deterministic: gated exactly, everywhere. cpu.instructions
   and cpu.gc_bytes follow the build: gated only where the build signature in budgets.yml matches (compiler and LLVM
   version, --release, glibc, the measuring process's probes below; for cpu.instructions also the counter - callgrind's
-  version and emulated CPU - and the window's libraries; the host's CPU model is not compared). For a consumer such as core the signature also names the crymble-ui it was
-  built against (what shards recorded, else the path dependency's commit + "-dirty" and a hash of its staged,
-  unstaged and untracked changes; "unknown" when neither reads): another crymble-ui than the budgets' - or an unknown
-  one - gates NO column, "rebase core against the published crymble-ui" (a consumer's CI never gates against an
-  unpublished library) - elsewhere reported with the reason (CI's compiler is `latest`). Without
+  version and emulated CPU - and the window's libraries; the host's CPU model is not compared). For a consumer such as
+  core the signature also names the crymble-ui it was built against (`tools/scorecard.sh --library-id` prints it):
+  when lib/crymble-ui IS the root of a git checkout (a path dependency, a link to a checkout, a nested clone), that
+  checkout's commit + "-dirty" and a hash of its staged, unstaged and untracked changes; only else - a shards install,
+  also one reached through a link - what shards recorded in lib/.shards.info (a stale install can leave that file
+  beside a link to a checkout, naming another commit than the files); "unknown" when neither reads): another
+  crymble-ui than the budgets' - or an unknown one - gates NO column, "rebase core against the published crymble-ui"
+  (a consumer's CI never gates against an unpublished library) - elsewhere reported with the reason (CI's compiler is
+  `latest`). Without
   callgrind (`--no-cpu`) the instructions are not read and reported as such; a scenario is not INVALID for it.
 - The scorecard shows each counter per cycle and per step (per cycle / the scenario's steps); an `--arm` adds its
   value per cycle as a column beside the default's, never gated.

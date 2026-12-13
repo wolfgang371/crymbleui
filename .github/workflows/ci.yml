@@ -200,14 +200,21 @@ jobs:
 
       - name: Scorecard under callgrind (the gated instruction count)
         timeout-minutes: 45
+        # The scorecard's exit is kept, not fatal at once, so that it and the instruction rows are printed and uploaded
+        # either way. A run that stops before its check (a failed build, no valgrind: exit 1 or 2) leaves the
+        # committed perf/scorecard.md behind, so the card is judged only when this run wrote it.
         run: |
           source setup.sh
-          set +e
-          tools/scorecard.sh
-          echo "scorecard exit $?" | tee temp/scorecard/exit.txt
+          mkdir -p temp/scorecard
+          touch temp/scorecard-parity.start
+          tools/scorecard.sh && status=0 || status=$?
+          echo "scorecard exit $status" | tee temp/scorecard/exit.txt
+          [ perf/scorecard.md -nt temp/scorecard-parity.start ] ||
+            { echo "no fresh perf/scorecard.md: the scorecard stopped before its check" >&2; exit 1; }
           grep -E 'cpu\.instructions' perf/scorecard.md
-          # the job's verdict: every gated row ok, and the instructions gated at all (not "ungated: another build")
-          ! grep -E 'OVER|UNDER|INVALID|MISSING' perf/scorecard.md &&
+          # the job's verdict: the scorecard green, every gated row ok, and the instructions gated at all (not
+          # "ungated: another build")
+          [ "$status" -eq 0 ] && ! grep -E 'OVER|UNDER|INVALID|MISSING' perf/scorecard.md &&
             ! grep -E '\| cpu\.instructions \|.*ungated' perf/scorecard.md
 
       - name: Upload the parity results

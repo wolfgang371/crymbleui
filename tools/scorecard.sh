@@ -25,6 +25,8 @@
 #   --arm NAME=FLAGS                   (repeatable) an extra arm built with FLAGS: its columns beside the default's,
 #                                      per cycle, never gated (M1's full-redraw arms)
 #   --plant NAME                       build the DEFAULT with -Dscorecard_plant_NAME (gated) - CI's planted run
+#   --library-id                       print the crymble-ui identity this run would sign and check (library_id below;
+#                                      "" when scoring crymble-ui itself) and exit 0 - nothing built or measured
 set -uo pipefail
 # bash 5.1 or later: the measuring processes are reaped by `wait -n -p`
 [ "${BASH_VERSINFO[0]}" -gt 5 ] || { [ "${BASH_VERSINFO[0]}" -eq 5 ] && [ "${BASH_VERSINFO[1]}" -ge 1 ]; } ||
@@ -48,6 +50,7 @@ while [ $# -gt 0 ]; do
       done
       ARMS+=("$2"); shift 2 ;;
     --plant) PLANT="$2"; shift 2 ;;
+    --library-id) MODE=library_id; shift ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -56,25 +59,49 @@ done
 cd "$ROOT" || exit 2
 source setup.sh > /dev/null 2>&1
 
-# The crymble-ui this build is made against (a consumer's scorecard): what shards recorded for a git dependency, else
-# the path dependency's commit + "-dirty" and a hash of its changes (tracked and untracked); "unknown" when neither
-# reads. Empty when scoring crymble-ui itself.
-library_id() {
+# The crymble-ui this build is made against (a consumer's scorecard): the files lib/crymble-ui holds. When it IS the
+# root of a git checkout (a path dependency, a link to a checkout, a nested clone, a submodule) it is named by that
+# checkout's HEAD, plus "-dirty" and a hash of its changes (tracked and untracked). Otherwise - a shards install, also
+# one reached through a link into another tree, where git answers for the enclosing repository and not the library -
+# by the commit shards recorded in lib/.shards.info, a file the build never reads: a stale one an old install left
+# beside a link to a checkout named another commit than the files, so the checkout comes first. "unknown" when
+# neither reads. Empty when scoring crymble-ui itself. (bin/crymble-web's `revision()` holds the same one-line root
+# test: it runs from an app's bin/ and cannot source this file in every install, so the line is kept in both.)
+# Git's location environment (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, ... - the list `git rev-parse --local-env-vars`
+# names; a git hook sets GIT_DIR) would point every call below at the caller's repository, and a hook's GIT_DIR named
+# the consumer's HEAD: it is cleared, in this function's subshell only (the rest of the script labels the scored tree,
+# which a caller's GIT_DIR names). When lib/crymble-ui holds a .git but git refuses it (another user's checkout:
+# "dubious ownership"), "unknown" and the cause on stderr - never the .shards.info, which may be stale; without git
+# installed the .shards.info is all there is.
+library_id() (
   [ -e lib/crymble-ui ] || { echo ""; return; }
-  local sha
-  sha=$(grep -A3 '^  crymble-ui:' lib/.shards.info 2>/dev/null | grep -oE '[0-9a-f]{40}' | head -1)
-  if [ -z "$sha" ] && git -C lib/crymble-ui/ rev-parse --show-toplevel > /dev/null 2>&1 &&
-     [ "$(git -C lib/crymble-ui/ rev-parse --show-toplevel)" != "$(git rev-parse --show-toplevel 2>/dev/null)" ]; then
+  local sha="" top="" refusal=""
+  if command -v git > /dev/null 2>&1; then
+    # shellcheck disable=SC2046 # one variable name per word
+    unset $(git rev-parse --local-env-vars)
+    top=$(git -C lib/crymble-ui/ rev-parse --show-toplevel 2>&1) || { refusal=$top; top=""; }
+  fi
+  if [ -n "$refusal" ] && [ -e lib/crymble-ui/.git ]; then
+    { echo "scorecard: git cannot read the checkout in lib/crymble-ui, so the crymble-ui identity reads \"unknown\":"
+      echo "  ${refusal%%$'\n'*}"
+      echo "  if it is another user's checkout: git config --global --add safe.directory <path of the checkout>"
+    } >&2
+    echo unknown; return
+  fi
+  if [ -n "$top" ] && [ "$top" = "$(cd lib/crymble-ui && pwd -P)" ]; then
     sha=$(git -C lib/crymble-ui/ rev-parse HEAD)
     local changes
     # staged and unstaged edits (diff HEAD) and the untracked files' contents
     changes=$( { git -C lib/crymble-ui/ diff HEAD; git -C lib/crymble-ui/ ls-files --others --exclude-standard -z |
                  (cd lib/crymble-ui/ && xargs -0 -r cat); } | sha256sum | cut -c1-12)
     [ -n "$(git -C lib/crymble-ui/ status --porcelain)" ] && sha="$sha-dirty-$changes"
+  else
+    sha=$(grep -A3 '^  crymble-ui:' lib/.shards.info 2> /dev/null | grep -oE '[0-9a-f]{40}' | head -1)
   fi
   echo "${sha:-unknown}"
-}
+)
 export SCORECARD_LIBRARY; SCORECARD_LIBRARY=$(library_id)
+[ "$MODE" != library_id ] || { echo "$SCORECARD_LIBRARY"; exit 0; }
 
 WORK=temp/scorecard; mkdir -p "$WORK" perf
 
@@ -196,8 +223,12 @@ start_build() { # start_build NAME SLOT [FLAGS...] -> $WORK/bin_NAME, in the bac
   echo 'require "../../tools/scorecard/scorecard"' > "$main"
   "$SELF/scorecard/build.sh" "$main" "$WORK/bin_$name" "$@" > "$WORK/build_$name.log" 2>&1 &
 }
-build_failed() { # build_failed NAME: why, from its log
-  echo "== BUILD FAILED ($1): $WORK/build_$1.log" >&2; tail -5 "$WORK/build_$1.log" >&2
+build_failed() { # build_failed NAME STATUS: why, from its log - which says at least the status (a compiler that wrote
+  # nothing, or whose output did not reach the file: a snap compiler started under a snap's AppArmor profile finds the
+  # inherited log replaced by /dev/null, the gate of 2026-12-13 read an empty log)
+  local log="$WORK/build_$1.log"
+  [ -s "$log" ] || echo "build.sh exit $2, and no word of the compiler's reached this log" >> "$log"
+  echo "== BUILD FAILED ($1): $log (build.sh exit $2)" >&2; tail -5 "$log" >&2
 }
 build() { # build NAME [FLAGS...] -> $WORK/bin_NAME, waited for (slot 0); exit 2 when it failed
   build_all "$1=${*:2}"
@@ -232,7 +263,7 @@ build_all() { # build_all NAME=FLAGS... -> $WORK/bin_NAME each; exit 2 when any 
     for ((k = 0; k < BUILD_JOBS; k++)); do
       pid="${slots[$k]:-}"
       if [ -n "$pid" ] && ! jobs -rp | grep -x "$pid" > /dev/null; then
-        wait "$pid" || { build_failed "${names[$k]}"; failed=1; }
+        wait "$pid" || { build_failed "${names[$k]}" $?; failed=1; }
         pid=""; slots[k]=""
       fi
       if [ -n "$pid" ]; then running=$((running + 1)); elif [ -z "$free" ]; then free=$k; fi

@@ -225,6 +225,84 @@ Its reach is "compiled and selected": an example that calls `pending!` at run ti
 An arm for a platform no runner builds (macOS, which is not supported) is a hole like any other: test a platform's
 behaviour as a value every runner passes (as `Shortcut::MAC` is), not behind a target flag.
 
+## Running CI's steps locally: tools/gate-plan.sh
+
+`tools/gate-plan.sh` (tools/gate_plan.cr) runs the gate steps of .github/workflows/ci.yml exactly as ci.yml writes
+them, read through the same reader as the coverage check above. tools/cv-coherency.sh and tools/export-spec.sh read
+their commands through it. One copy is left elsewhere, by the owner's decision (plan D4 (a): `--controls` stays outside
+the tool): `tools/scorecard.sh --controls` runs the plant spec's command (`crystal spec -Dscorecard_plant_noop
+spec/testing/scorecard_plants_spec.cr`) itself - an open backlog item.
+
+`--list` prints every step: GATE (runs here), SETUP (CI's machine), REPLACED (the Linux job's scorecard runs as the
+by-hand `scorecard-parity` job writes it, under callgrind - the one replacement, declared), BY-HAND (a job whose `if:`
+holds `github.event_name == 'workflow_dispatch'`), OTHER-PLATFORM (the Windows job), and PRIVATE-TREE (the release-tree
+run, where tools/export-spec.sh - export-ignored - is missing: listed, never run). A step of an unknown shape, any
+other job condition, a matrix, or a second gate step in the parity job makes it refuse to plan (exit 3) rather than
+leave a step out or run it differently.
+
+The memory class of a step is its measured cost: `whole-suite` (`--heavy-wrapper`) unless the latest record of the
+step's own command in temp/gate-plan/costs.tsv - keyed by its text, shell and env and by `crystal --version`, so a
+changed command is unmeasured again - ran green and peaked at or under `--small-cap-mb N`; then `small`
+(`--light-wrapper`). N is the largest MEASURED peak a small step may have, chosen by the caller (none given: no step
+is small). The record does not know whether a run found the compiler's cache warm or cold, and a cold compile peaks
+higher (this repository's whole suite: about 1.55 times its warm peak), and the recorded peak is the step's largest
+single process, while a step that nests a compiler holds more at once (measured on one step here: about 1.4 times).
+N leaves the light wrapper's budget both: a budget of B MiB takes N at most B / (1.55 x 1.4), less a margin. An N
+as large as the budget itself means a small step can exceed it: killed and red behind a wrapper that caps, the
+budget silently overdrawn behind one that only reserves. A fresh clone has no record, so every step runs
+whole-suite the first time. The record is keyed by the compiler too: a call whose PATH finds another `crystal` than
+the run's (`CRYSTAL_STOCK=1` set for one and not the other) has no record of its own, and its note says so ("recorded
+with X, this call uses Y"). A record line that cannot be read (cut short, or two run together) makes the whole record
+untrusted for that run, with one line on stderr: every step runs whole-suite until the line is mended or removed.
+Each step runs through the meter (tools/gate_plan/meter.cr, built into temp/gate-plan/), so its recorded peak is its
+own: the largest resident set of any single process of its tree (getrusage of the meter's children: exact for every
+process its parent waited for). It is not the step's total: where two large processes live at once, their sum
+exceeds it. The record's time is the step's end as the meter wrote it (the tool reads no clock of its own); where the
+meter wrote nothing - its wrapper ended first - the record's time and peak are both "-". The meter is built again
+whenever its source differs from the copy kept beside the binary, so a meter of another output format never runs.
+
+The wrappers are whatever the caller hands in: the tool does not know what they do. Whether a wrapper contains a
+step's memory - a cap that kills the step when it exceeds it - or only reserves a share of the machine is the
+wrapper's property, not the tool's; a run its wrapper killed is red like any other.
+
+`--dry-run` prints the exact command lines; `--run` runs them one after another, each behind the wrapper of its class,
+reports every red step with its exit code while running the rest (`--stop-on-failure` stops instead) and names every
+listed step it did not run, with the reason; naming steps (`JOB/NAME`, as `--list` prints them) runs only those. A
+second run in the same tree at once is refused (exit 75, temp/gate-plan/lock). For example, with no wrapper at all:
+
+    tools/gate-plan.sh --run --heavy-wrapper "" --light-wrapper "" "linux/Measuring build arms (tagged slow, run anyway)"
+
+The time limit of a step is ci.yml's own `timeout-minutes` - the step's, else its job's, else GitHub's default for a
+job, 360 minutes; the release-tree run takes its whole-suite step's - times `--timeout-factor F` (default 1; a slower
+machine hands in more). A step still running at its limit is killed with its whole process tree by the meter (which
+is the tree's child subreaper and kills every descendant, however deep: a compiler in a systemd scope of its own, a job
+in a process group of its own), reported and recorded as "timed out after N s", and the remaining steps still run.
+The limit counts from the step's start: a wrapper's wait for memory before it is not in it. `--list` and `--dry-run`
+show each step's limit, and mark one ci.yml does not name: "limit 21600 s (GitHub's default: ci.yml names none)" -
+six hours is no hang guard; whether ci.yml gains a limit there is the owner's decision (backlog). The first real gate
+through the tool (2026-12-13) showed why: a step hung for 3.5 hours.
+
+The tool runs as a program of its own: tools/gate-plan.sh builds it into temp/gate-plan/ at every call and runs it,
+never with `crystal run`. The snap's compiler runs its program under the snap's AppArmor profile, which every step
+would inherit; a snap command a step starts (shards, the stock crystal) then finds each file the step opened for it
+replaced by /dev/null - on 2026-12-13 the release-tree run's `shards install` hung that way, and the scorecard's
+build failed with an empty log. Run mode refuses under such a profile (exit 3) and says so: the process runs under
+the profile it names, steps started from it would lose their files, start it from a shell outside the snap (and,
+when it was not started as the program the script builds - `crystal run` -, through tools/gate-plan.sh). A shell that
+is itself under a snap's profile (a snap IDE's terminal) is refused alike: start the script outside the snap.
+
+The exit codes: 0 every step run green; 1 a step red or not run; 2 a usage error; 3 refused (ci.yml unreadable for
+the gate, or run mode under a snap's profile); 4 the tool does not build (tools/gate-plan.sh: the compiler's message,
+then "gate-plan: the tool does not build" on stderr); 75 another run in this tree. A step the meter ended at its
+limit exits 124 inside the run (reported as "timed out after N s"); the tool's own code is then 1.
+
+Where it is not GitHub: a step runs with GitHub's flags for its shell - `bash -e -c TEXT` for a step with no `shell:`
+(GitHub: `bash -e {0}`), `bash --noprofile --norc -eo pipefail -c TEXT` for `shell: bash` - but from `-c`, not from a
+script file; in this machine's environment (no GITHUB_* variables, no CI=true, `crystal` as found on PATH); and a
+job's `timeout-minutes` bounds each of its steps alone (on GitHub, their sum). The scorecard step (`scorecard-parity/Scorecard under callgrind`)
+needs valgrind and the compiler whose build perf/budgets.yml's signature names (the stock one): with another compiler
+its `cpu.instructions` row reads "ungated (...)" and the step is red by design.
+
 ## Mutation triage (retired)
 
 Whether a spec goes red when the code it guards breaks was once measured by a mutation triage tool (break the

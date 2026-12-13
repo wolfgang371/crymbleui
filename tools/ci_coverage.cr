@@ -131,19 +131,27 @@ module CiCoverage
           # bash with -e fails the step at a failing command: GitHub's default on Linux, and `shell: bash` anywhere
           shell = step["shell"]?.try(&.as_s) || (platform.includes?("linux") ? "bash" : "the runner's default")
           raise Unreadable.new("ci.yml: a step of job #{name} runs crystal spec in shell #{shell}") unless shell == "bash"
-          # and the step holds nothing but what is read here: any other line (control flow, a shell setting, a trap, an
-          # export) may change what the commands build or hide their exit code
-          script.gsub(/\\\r?\n/, " ").each_line do |line|
-            next if line.blank? || line.lstrip.starts_with?('#') || line.lstrip.starts_with?("crystal spec")
-            if (words = line.split).size == 2 && words[0] == "source" && (path = words[1]) =~ LITERAL_WORD
-              sourced(path, read.call(path) || raise Unreadable.new("ci.yml: a step of job #{name} sources #{path}, which is not read"))
-              next
-            end
-            raise Unreadable.new("ci.yml: a step of job #{name} runs crystal spec beside #{line.strip.inspect}, a line it " \
-                                 "does not read (control flow, a shell setting, an export)")
+          spec_step_lines(script, name) do |path|
+            sourced(path, read.call(path) || raise Unreadable.new("ci.yml: a step of job #{name} sources #{path}, which is not read"))
           end
         end.map { |(flags, paths, tags)| Job.new(name, platform | flags | Set{"debug"}, paths, tags) }
       end
+    end
+  end
+
+  # A step that runs crystal spec holds nothing but what is read: its `crystal spec` commands, comments, blank lines
+  # and `source FILE` (yielded). Any other line (control flow, a shell setting, a trap, an export) may change what the
+  # commands build or hide their exit code - and a list line left over by a missing continuation is one, too.
+  private def self.spec_step_lines(script : String, job : String, & : String ->) : Nil
+    script.gsub(/\\\r?\n/, " ").each_line do |line|
+      next if line.blank? || line.lstrip.starts_with?('#') || line.lstrip.starts_with?("crystal spec")
+      if (words = line.split).size == 2 && words[0] == "source" && (path = words[1]) =~ LITERAL_WORD
+        yield path
+        next
+      end
+      raise Unreadable.new("ci.yml: a step of job #{job} runs crystal spec beside #{line.strip.inspect}, a line it " \
+                           "does not read (control flow, a shell setting, an export, a list line whose continuation " \
+                           "is missing)")
     end
   end
 
@@ -265,6 +273,90 @@ module CiCoverage
     raise Unreadable.new("ci.yml: an unclosed quote in #{line.strip.inspect} is no plain literal") if quote
     words << word.to_s if started
     words
+  end
+
+  # --- the step view (the gate tool's, tools/gate_plan.cr) ----------------------------------------------------------
+
+  # What a step is to the gate: a GATE step holds a command of a gate shape (it builds or tests what CI checks); a
+  # SETUP step prepares CI's machine (`uses:`, or every command of a set-up shape); any other is OTHER, which the gate
+  # refuses where it would have to run it (a new gate step must never be taken for set-up and left out)
+  enum StepKind
+    Gate
+    Setup
+    Other
+  end
+
+  # The first words of a gate command, and of a set-up command (docs/plans/gate_plan.md, 3.1: closed lists)
+  GATE_SHAPES  = [%w(crystal spec), %w(crystal build), %w(shards build), %w(tools/scorecard.sh), %w(bin/crymble-x87-scan)]
+  SETUP_SHAPES = [%w(sudo apt-get), %w(sudo snap), %w(shards install), %w(crystal --version)]
+
+  # One step of a job as ci.yml writes it: `run` its text (nil: a `uses:` step), `env` the workflow's, the job's and the
+  # step's `env:` in that order (a later one wins at run time), `job_node` and `node` the YAML read, `spec_commands`
+  # the words after `crystal spec` of each such command line, quotes removed (read as the coverage check reads them)
+  record Step, job : String, name : String, run : String?, env : Array({String, String}), job_credited : Bool,
+    job_node : YAML::Any, node : YAML::Any, spec_commands : Array(Array(String)) do
+    def id : String
+      "#{job}/#{name}"
+    end
+
+    # Its command lines: continuations joined, one blank between words, comments and blank lines left out
+    def lines : Array(String)
+      (run || "").gsub(/\\\r?\n/, " ").lines.map(&.split.join(" ")).reject { |l| l.empty? || l.starts_with?('#') }
+    end
+
+    # The gate shapes its lines hold
+    def shapes : Set(Array(String))
+      lines.compact_map { |l| words = l.split; GATE_SHAPES.find { |s| words[0, s.size] == s } }.to_set
+    end
+
+    def kind : StepKind
+      return StepKind::Setup if node["uses"]? && run.nil?
+      return StepKind::Other if run.nil?
+      return StepKind::Gate unless shapes.empty?
+      setup = lines.all? { |l| words = l.split; SETUP_SHAPES.any? { |s| words[0, s.size] == s } }
+      setup && !lines.empty? ? StepKind::Setup : StepKind::Other
+    end
+
+    # A `crystal spec` command naming no path, or the spec directory itself, compiles the whole suite
+    def whole_suite? : Bool
+      spec_commands.any? do |words|
+        paths = (words.index("--").try { |i| words[0, i] } || words).select(&.starts_with?("spec"))
+        paths.empty? || paths.any? { |p| p.rstrip('/') == "spec" }
+      end
+    end
+
+    # The target flags of its runner (nil: an image whose flags are not known)
+    def platform : Set(String)?
+      runs_on = job_node["runs-on"]?.try(&.as_s?) || return nil
+      RUNNER_FLAGS.find { |image, _| runs_on.starts_with?(image) }.try(&.[1])
+    end
+  end
+
+  # Every step of every job of `ci`, in ci.yml's order
+  def self.steps(ci : String) : Array(Step)
+    doc = YAML.parse(ci)
+    raise Unreadable.new("ci.yml: workflow `defaults` change how every step runs") if doc["defaults"]?
+    workflow_env = env_of(doc)
+    defs = doc["jobs"].as_h.to_h { |k, v| {k.as_s, v} }
+    defs.flat_map do |job, node|
+      credited = credited?(job, defs)
+      job_env = workflow_env + env_of(node)
+      (node["steps"]?.try(&.as_a?) || [] of YAML::Any).map_with_index do |step, i|
+        run = step["run"]?.try(&.as_s)
+        name = step["name"]?.try(&.as_s) || step["uses"]?.try(&.as_s) || "step #{i + 1}"
+        spec = run.try do |text|
+          next [] of Array(String) if commands(text).empty? # refuses what the coverage check cannot read
+          spec_step_lines(text, job) { }                     # and a line beside a crystal spec it cannot read
+          text.gsub(/\\\r?\n/, " ").lines.select { |l| l.includes?("crystal spec") && !l.lstrip.starts_with?('#') }
+            .map { |l| shell_words(l)[2..] }
+        end
+        Step.new(job, name, run, job_env + env_of(step), credited, node, step, spec || [] of Array(String))
+      end
+    end
+  end
+
+  private def self.env_of(node : YAML::Any) : Array({String, String})
+    node["env"]?.try(&.as_h?).try(&.map { |k, v| {k.as_s, v.raw.to_s} }) || [] of {String, String}
   end
 
   # --- the units -----------------------------------------------------------------------------------------------------
